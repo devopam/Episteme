@@ -49,7 +49,7 @@ $$;
 -- ---------------------------------------------------------------------------
 -- The owner's SELECT on episteme: exactly the relations below
 -- ---------------------------------------------------------------------------
--- c_read: every relation that a function body of migration 0015 reads
+-- c_read: every relation that a function body of the API migrations (0015 to 0019) reads
 -- (FROM/JOIN episteme.<name>, including the dynamic SQL); a test derives the same list
 -- from the migration. Partitioned tables need the grant on the parent only: a query
 -- through the parent does not check the partitions' privileges, and no function names a
@@ -66,7 +66,8 @@ $$;
 DO $$
 DECLARE
     c_read constant text[] := ARRAY[
-        'article_body', 'article_chemicals', 'article_cites', 'article_mesh', 'articles',
+        'article_body', 'article_chemicals', 'article_cites', 'article_mesh',
+        'article_passage', 'articles',
         'code_current', 'faers_event_quarter', 'faers_moiety_quarter',
         'faers_moiety_quarter_outcome', 'faers_quarter_totals', 'faers_term',
         'label_section', 'label_substance', 'mesh_qualifier', 'mesh_term',

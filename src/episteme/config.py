@@ -346,6 +346,19 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     "suggest": (10, 50),
     # Not a row cap: hnsw.ef_search that the vector arm of suggest sets for its own call.
     "suggest_ef_search": (200, 200),
+    # Not a row cap: search_passages keeps this many BM25 candidates per tier (passages
+    # of full-text articles; PubMed abstracts) for the re-rank.
+    "bm25_candidates": (200, 1000),
+    # Not a row cap: search_passages reads at most this many passages (or abstracts) per
+    # tier by BM25 score before the every-descriptor check.
+    "passage_scan": (2000, 10000),
+    # Passages shown per article by the search_passages tool (question_mcp).
+    "passages_per_article": (3, 10),
+    # Articles returned by the search_passages tool (question_mcp).
+    "max_articles": (20, 100),
+    # Not a row cap: narrower MeSH descriptors that search_passages adds in all when
+    # include_narrower is set.
+    "narrower_max": (50, 200),
 }
 _API_LIMIT_PREFIX = "EPISTEME_API_LIMIT_"
 

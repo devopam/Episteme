@@ -1,0 +1,251 @@
+"""Migration 0019 (article_passage, abstract_doc, descriptor_tsquery, search_passages,
+article_passages, the passage limit families): text checks (non-pg) and an idempotent
+apply after 0018 (pg: episteme_test only, needs the pg_textsearch extension)."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+from episteme import config
+from episteme.ops import gate_migrations
+
+_DB_DIR = Path(__file__).resolve().parents[2] / "src/episteme/data/db"
+_MIGRATIONS = _DB_DIR / "migrations"
+_MIGRATION_0018 = _MIGRATIONS / "0018_question_terms.sql"
+_MIGRATION = _MIGRATIONS / "0019_passages.sql"
+_NEW_FAMILIES = {
+    "bm25_candidates",
+    "passage_scan",
+    "passages_per_article",
+    "max_articles",
+    "narrower_max",
+}
+_FUNCTION = re.compile(
+    r"CREATE OR REPLACE FUNCTION (episteme_api(?:_internal)?\.\w+)\((.*?)\$\$(.*?)\$\$;", re.S
+)
+
+
+def _functions(path: Path) -> dict[str, str]:
+    return {m.group(1): m.group(0) for m in _FUNCTION.finditer(path.read_text(encoding="utf-8"))}
+
+
+def _header(text: str) -> str:
+    return text.split("$$", 1)[0]
+
+
+def _body(text: str) -> str:
+    return text.split("$$", 1)[1]
+
+
+# ---------------------------------------------------------------------------
+# non-pg
+# ---------------------------------------------------------------------------
+def test_0019_text_uses_abstract_doc_in_query():
+    """The abstract tier filters and ranks on the index expression abstract_doc(title,
+    abstract) (the BM25 index of article_body_pubmed is built on it)."""
+    fns = _functions(_MIGRATION)
+    doc = fns["episteme_api_internal.abstract_doc"]
+    assert "IMMUTABLE" in _header(doc) and "SECURITY DEFINER" not in _header(doc)
+    assert "coalesce(title, '') || ' ' || coalesce(abstract, '')" in _body(doc)
+    body = _body(fns["episteme_api.search_passages"])
+    expr = "episteme_api_internal.abstract_doc(b.title, b.abstract)"
+    assert body.count(f"{expr} @@") == 1
+    # Ranked with the same expression (score and ORDER BY).
+    assert body.count(f"{expr} OPERATOR(") == 2
+    assert "b.source = ''pubmed''" in body
+    assert "episteme.article_body_pubmed_abstract_bm25_idx" in body
+    assert "episteme.article_passage_bm25_idx" in body
+
+
+def test_0019_sets_text_search_config():
+    """search_passages filters with @@ through a BM25 index: the function sets the text
+    search configuration of the index (pg_textsearch rejects a mismatch)."""
+    fns = _functions(_MIGRATION)
+    header = _header(fns["episteme_api.search_passages"])
+    assert "SET default_text_search_config = 'pg_catalog.english'" in header
+    for name, text in fns.items():
+        if " @@ " in _body(text) and "episteme.article_passage" in _body(text):
+            assert "SET default_text_search_config = 'pg_catalog.english'" in _header(text), name
+
+
+def test_0019_seeded_limits_equal_config():
+    text = _MIGRATION.read_text(encoding="utf-8")
+    block = re.search(
+        r"INSERT INTO episteme_api_internal\.result_limit.*?VALUES(.*?)ON CONFLICT", text, re.S
+    )
+    assert block, "0019 must seed result_limit"
+    seeded = {
+        m.group(1): (int(m.group(2)), int(m.group(3)))
+        for m in re.finditer(r"\('(\w+)',\s*(\d+),\s*(\d+)\)", block.group(1))
+    }
+    assert set(seeded) == _NEW_FAMILIES
+    for family, values in seeded.items():
+        assert values == config.API_RESULT_LIMITS[family], family
+    assert config.API_RESULT_LIMITS["bm25_candidates"] == (200, 1000)
+    assert config.API_RESULT_LIMITS["passage_scan"] == (2000, 10000)
+    assert config.API_RESULT_LIMITS["passages_per_article"] == (3, 10)
+    assert config.API_RESULT_LIMITS["max_articles"] == (20, 100)
+    assert config.API_RESULT_LIMITS["narrower_max"] == (50, 200)
+
+
+def test_0019_is_one_transaction_with_table_and_extension_guard():
+    text = _MIGRATION.read_text(encoding="utf-8")
+    assert text.count("BEGIN;") == 1 and text.rstrip().endswith("COMMIT;")
+    assert "0019 needs the pg_textsearch extension" in text
+    assert "CREATE TABLE IF NOT EXISTS episteme.article_passage (" in text
+    assert re.search(
+        r"kind\s+text NOT NULL CHECK \(kind IN \('title', 'abstract', 'paragraph', "
+        r"'caption', 'table'\)\)",
+        text,
+    )
+    assert "PRIMARY KEY (article_id, ord)" in text
+    assert "ON episteme.article_passage (source_file)" in text
+    # The BM25 indexes are built by an operator tool, never by the migration (the header
+    # comment names them).
+    code = "\n".join(line.split("--", 1)[0] for line in text.splitlines())
+    assert (
+        "USING bm25" not in code and "CREATE INDEX IF NOT EXISTS article_passage_bm25" not in code
+    )
+
+
+def test_0019_gate_marker():
+    assert gate_migrations.MIGRATION_MARKERS["0019_passages.sql"] == [
+        "table:episteme.article_passage",
+        "function:episteme_api.search_passages(text[], boolean)",
+    ]
+
+
+def test_schema_sql_carries_the_0019_bodies_and_table():
+    new = _functions(_MIGRATION)
+    assert {
+        "episteme_api_internal.abstract_doc",
+        "episteme_api_internal.descriptor_tsquery",
+        "episteme_api_internal.article_meta",
+        "episteme_api_internal.search_terms",
+        "episteme_api.search_passages",
+        "episteme_api.article_passages",
+    } <= set(new)
+    schema_text = (_DB_DIR / "schema.sql").read_text(encoding="utf-8")
+    schema = _functions(_DB_DIR / "schema.sql")
+    for name, text in new.items():
+        assert schema.get(name) == text, name
+        assert schema_text.count(f"CREATE OR REPLACE FUNCTION {name}(") == 1, name
+    assert "CREATE TABLE IF NOT EXISTS episteme.article_passage (" in schema_text
+    assert "ON episteme.article_passage (source_file)" in schema_text
+
+
+def test_0019_functions_follow_the_0015_rules():
+    """search_path pg_catalog, pg_temp everywhere; a function that reads an episteme table
+    is SECURITY DEFINER and STABLE; the pg_textsearch names (<@>, to_bm25query) are
+    qualified with the extension schema (search_path holds pg_catalog only)."""
+    for name, text in _functions(_MIGRATION).items():
+        header, body = _header(text), _body(text)
+        assert "SET search_path = pg_catalog, pg_temp" in header, name
+        if re.search(r"\bepisteme\.[a-z]", body):
+            assert "SECURITY DEFINER" in header and "STABLE" in header, name
+        assert len(re.findall(r"<@>", body)) == len(re.findall(r"OPERATOR\(%1\$s\.<@>\)", body))
+        assert len(re.findall(r"to_bm25query", body)) == len(
+            re.findall(r"%1\$s\.to_bm25query", body)
+        )
+
+
+def test_search_terms_calls_descriptor_tsquery():
+    """search_terms builds each descriptor's query with descriptor_tsquery; the helper
+    holds the 0018 loop (term order, the 1000-character cut, the empty-query and repeat
+    skips)."""
+    fns = _functions(_MIGRATION)
+    body = _body(fns["episteme_api_internal.search_terms"])
+    assert "v_q := episteme_api_internal.descriptor_tsquery(v_ui);" in body
+    assert "websearch_to_tsquery" not in body
+    helper = fns["episteme_api_internal.descriptor_tsquery"]
+    assert "RETURNS tsquery" in _header(helper)
+    hbody = _body(helper)
+    for piece in (
+        'ORDER BY t.term_norm COLLATE "C", t.term COLLATE "C"',
+        "pg_catalog.websearch_to_tsquery(",
+        "pg_catalog.left(v_term, 1000)",
+        "pg_catalog.numnode(v_one) = 0",
+        "pg_catalog.querytree(v_one) = 'T'",
+        "v_one::text = ANY (v_seen)",
+    ):
+        assert piece in hbody, piece
+    # The rest of the 0018 body is unchanged: the 0018 body without its term loop equals
+    # the 0019 body without the helper call.
+    old = _body(_functions(_MIGRATION_0018)["episteme_api_internal.search_terms"])
+    old_loop = re.search(r"\n        v_q := NULL;\n.*?        END LOOP;\n", old, re.S)
+    assert old_loop
+    old_rest = old.replace(old_loop.group(0), "\n")
+    new_rest = body.replace(
+        "\n        v_q := episteme_api_internal.descriptor_tsquery(v_ui);\n", "\n"
+    )
+    strip = re.compile(r"^    v_(term|one|seen)\s.*\n", re.M)
+    assert strip.sub("", old_rest) == new_rest
+
+
+def test_search_passages_note_texts():
+    body = _body(_functions(_MIGRATION)["episteme_api.search_passages"])
+    for piece in (
+        "'no searchable terms: '",
+        "'not run: time budget; search with fewer terms'",
+        "'missing index: '",
+        "'capped: first %s passages by BM25'",
+        "'capped: narrower descriptors, first %s added'",
+        "'unknown descriptor: '",
+        "'at most %s descriptors per search'",
+        "'no descriptors given'",
+        "'terms used: %s %s; query: %s'",
+    ):
+        assert piece in body, piece
+    # Ties: article_id then ord.
+    assert 'p.article_id COLLATE "C", p.ord' in body
+
+
+def test_grants_read_list_has_article_passage():
+    text = (_DB_DIR / "grants/0015_api_tables.sql").read_text(encoding="utf-8")
+    assert "'article_passage'" in text
+
+
+def test_extensions_sql_creates_pg_textsearch():
+    text = (_DB_DIR / "extensions.sql").read_text(encoding="utf-8")
+    assert "CREATE EXTENSION IF NOT EXISTS pg_textsearch;" in text
+
+
+# ---------------------------------------------------------------------------
+# pg
+# ---------------------------------------------------------------------------
+@pytest.mark.pg
+def test_0019_idempotent(pg_conn):
+    with pg_conn.cursor() as cur:
+        for name in (
+            "0015_api_layer.sql",
+            "0016_api_perf.sql",
+            "0017_api_no_timeouts.sql",
+            "0018_question_terms.sql",
+        ):
+            cur.execute((_MIGRATIONS / name).read_text(encoding="utf-8"))
+        cur.execute(_MIGRATION.read_text(encoding="utf-8"))
+        cur.execute(_MIGRATION.read_text(encoding="utf-8"))
+        cur.execute(
+            "SELECT to_regclass('episteme.article_passage') IS NOT NULL, "
+            "to_regprocedure('episteme_api.search_passages(text[], boolean)') IS NOT NULL, "
+            "to_regprocedure('episteme_api.article_passages(text)') IS NOT NULL"
+        )
+        assert cur.fetchone() == (True, True, True)
+        cur.execute(
+            "SELECT family, default_limit, max_limit FROM episteme_api_internal.result_limit "
+            "WHERE family = ANY (%s)",
+            (sorted(_NEW_FAMILIES),),
+        )
+        rows = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
+        cur.execute(
+            "SELECT p.proconfig FROM pg_proc p "
+            "WHERE p.oid = 'episteme_api.search_passages(text[], boolean)'::regprocedure"
+        )
+        (settings,) = cur.fetchone()
+    pg_conn.commit()
+    for family in _NEW_FAMILIES:
+        assert rows[family] == config.API_RESULT_LIMITS[family], family
+    assert "default_text_search_config=pg_catalog.english" in settings

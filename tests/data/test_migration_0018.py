@@ -85,12 +85,18 @@ def test_schema_sql_carries_the_0018_function_bodies():
     assert _VECTOR_ONLY <= set(new)
     schema_text = (_DB_DIR / "schema.sql").read_text(encoding="utf-8")
     schema = _functions(_DB_DIR / "schema.sql")
+    # 0019 replaces search_terms (descriptor_tsquery); schema.sql carries the 0019 body
+    # (checked there).
+    later = _functions(_DB_DIR / "migrations/0019_passages.sql")
+    assert "episteme_api_internal.search_terms" in later
     for name, text in new.items():
         if name in _VECTOR_ONLY:
             assert name not in schema, name
             continue
-        assert schema.get(name) == text, name
         assert schema_text.count(f"CREATE OR REPLACE FUNCTION {name}(") == 1, name
+        if name in later:
+            continue
+        assert schema.get(name) == text, name
     assert "episteme_api_internal.term_row AS (" in schema_text
     assert "halfvec" not in schema_text
 
