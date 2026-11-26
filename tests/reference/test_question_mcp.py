@@ -816,6 +816,8 @@ def test_rerank_budget_falls_back_whole(tmp_path):
     assert [a["article_id"] for a in out["articles"]] == ["PMC1", "PMC2", "PUB3"]
     assert [p["ord"] for p in out["articles"][0]["passages"]] == [1, 2]
     assert all(p["score"] == p["bm25_score"] for a in out["articles"] for p in a["passages"])
+    # One budget for both tiers: the abstract candidate was in the same scoring call.
+    assert scorer.calls[0][1][-1] == "PUB3:0"
 
 
 def test_rerank_deadline_is_budget_after_start(tmp_path):
@@ -827,17 +829,45 @@ def test_rerank_deadline_is_budget_after_start(tmp_path):
 
 
 def test_rerank_max_caps_pairs(tmp_path):
-    # Controller ruling R1: only the first rerank_max candidates (SQL order) are scored and
-    # shown; the rest are dropped with a capped note.
+    # Controller ruling R1b: rerank_max applies per tier. The first rerank_max candidates
+    # of each tier (BM25 order) are scored and shown; the rest of each tier are dropped
+    # with a capped note naming the tier.
+    scorer = FakeScorer()
+    svc, db, cid = _confirmed(tmp_path, scorer=scorer, rerank_max=2)
+    db.envelope = _envelope(
+        rows=[
+            _passage("PMC1", 1, 9.0),
+            _passage("PMC2", 4, 7.0),
+            _passage("PMC3", 9, 6.0),
+            _passage("PUB4", 0, 30.0, tier="abstract"),
+            _passage("PUB5", 0, 20.0, tier="abstract"),
+            _passage("PUB6", 0, 10.0, tier="abstract"),
+        ]
+    )
+    out = svc.search_passages(cid)
+    assert len(scorer.calls) == 1  # one deadline covers both tiers
+    _, passages, _ = scorer.calls[0]
+    assert passages == ["PMC1:1", "PMC2:4", "PUB4:0", "PUB5:0"]
+    assert [a["article_id"] for a in out["articles"]] == ["PMC2", "PMC1", "PUB4", "PUB5"]
+    notes = out["provenance"]["notes"]
+    assert "capped: rerank_max 2 (full_text)" in notes
+    assert "capped: rerank_max 2 (abstract)" in notes
+    assert out["provenance"]["reranked"] is True
+
+
+def test_abstract_tier_survives_a_full_full_text_tier(tmp_path):
+    # The full-text tier alone reaches rerank_max: the abstract tier is still scored and
+    # shown, after the full-text tier.
     scorer = FakeScorer()
     svc, _, cid = _confirmed(tmp_path, scorer=scorer, rerank_max=2)
     out = svc.search_passages(cid)
     _, passages, _ = scorer.calls[0]
-    assert passages == ["PMC1:1", "PMC2:4"]
-    assert [a["article_id"] for a in out["articles"]] == ["PMC2", "PMC1"]
-    assert [len(a["passages"]) for a in out["articles"]] == [1, 1]
-    assert "capped: rerank_max 2" in out["provenance"]["notes"]
-    assert out["provenance"]["reranked"] is True
+    assert passages == ["PMC1:1", "PMC2:4", "PUB3:0"]
+    assert [a["article_id"] for a in out["articles"]] == ["PMC2", "PMC1", "PUB3"]
+    assert [a["tier"] for a in out["articles"]] == ["full_text", "full_text", "abstract"]
+    notes = out["provenance"]["notes"]
+    assert "capped: rerank_max 2 (full_text)" in notes
+    assert not any(n.startswith("capped: rerank_max 2 (abstract)") for n in notes)
 
 
 def test_search_passages_log_line(tmp_path):

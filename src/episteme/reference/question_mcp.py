@@ -13,9 +13,10 @@ Tools (stdio):
 * ``search_passages(confirmation_id, include_narrower, max_articles)`` uses the terms the
   person accepted for that id (kept in memory by ``search_confirmed``; a restart forgets
   them: ``not_confirmed``). It calls ``episteme_api.search_passages`` (BM25 candidates,
-  two strict tiers) and re-ranks the first ``rerank_max`` candidates against the question
-  with the MedCPT cross-encoder (loaded on first use) within ``rerank_budget_ms``; a late
-  batch gives the BM25 order for all of them and the note ``not reranked: budget``.
+  two strict tiers) and re-ranks the first ``rerank_max`` candidates of each tier against
+  the question with the MedCPT cross-encoder (loaded on first use) within one
+  ``rerank_budget_ms``; a late batch gives the BM25 order for all of them (both tiers) and
+  the note ``not reranked: budget``.
 
 Every MedCPT suggestion carries its basis: ``model`` and ``model_revision`` (the
 document-side revision stored with the vectors), ``score`` and ``mesh_release``. Exact terms
@@ -666,12 +667,13 @@ class QuestionService:
         after its confirmation checks.
 
         Calls ``episteme_api.search_passages``; a ``not run:`` note gives status
-        ``not_run`` and no articles. Else the first ``rerank_max`` candidates (SQL order:
-        full-text tier, then abstract tier, each by BM25) are kept, the rest dropped with
-        the note ``capped: rerank_max <n>`` (never a mix of cross-encoder and BM25 scores
-        in one ordering). The cross-encoder scores them against ``question`` within
-        ``rerank_budget_ms``; when a batch would start after it, every candidate keeps
-        its BM25 score and the note ``not reranked: budget`` is added. Returns
+        ``not_run`` and no articles. Else the first ``rerank_max`` candidates of EACH tier
+        (full-text, abstract; each in BM25 order) are kept, the rest of a tier dropped
+        with the note ``capped: rerank_max <n> (<tier>)`` (never a mix of cross-encoder
+        and BM25 scores in one ordering). The cross-encoder scores both tiers against
+        ``question`` in one call under one ``rerank_budget_ms``; when a batch would start
+        after it, every candidate of both tiers keeps its BM25 score and the note
+        ``not reranked: budget`` is added. Returns
         ``{status, articles, provenance, stats}``; ``stats`` (counts and timings) is for
         the log only, so the result itself stays repeatable."""
         limits = self._limits()
@@ -700,9 +702,19 @@ class QuestionService:
         candidates = 0 if not_run else len(rows)
         if not_run:
             rows = []
-        if len(rows) > rerank_max:
-            rows = rows[:rerank_max]
-            notes_extra.append(f"capped: rerank_max {rerank_max}")
+        # Ruling R1b: rerank_max per tier, each tier in its SQL (BM25) order. The tiers
+        # stay strictly ordered, so cross-encoder scores are compared within a tier only.
+        kept: list[dict[str, Any]] = []
+        for tier in ("full_text", "abstract"):
+            tier_rows = [r for r in rows if r.get("tier") == tier]
+            if len(tier_rows) > rerank_max:
+                tier_rows = tier_rows[:rerank_max]
+                notes_extra.append(f"capped: rerank_max {rerank_max} ({tier})")
+            kept.extend(tier_rows)
+        unknown = [r for r in rows if r.get("tier") not in ("full_text", "abstract")]
+        if unknown:
+            raise RuntimeError(f"search_passages returned an unknown tier: {unknown[0]['tier']}")
+        rows = kept
 
         scores: list[float] | None = None
         rerank_ms = 0.0
