@@ -27,6 +27,7 @@ STAGES = {
     "enrich",
     "serialize",
     "embed",
+    "passages",
 }
 DISPATCHER_FLAGS = {
     "--dry-run",
@@ -50,8 +51,8 @@ VALUE_FLAGS = {
     "--zip",
     "--budget-s",
 }
-# stages that honour --max-files (extract/serialize/download) or forward it (all)
-MAX_FILES_STAGES = {"download", "extract", "serialize", "all"}
+# stages that honour --max-files (extract/serialize/download/passages) or forward it (all)
+MAX_FILES_STAGES = {"download", "extract", "serialize", "passages", "all"}
 # downloads that accept --max-files but ignore it (hf download resumes by itself)
 MAX_FILES_IGNORED = {"apollo", "guidelines", "hf_corpus"}
 _RUN = (REPO / "scripts" / "data" / "run_pipeline.sh").read_text(encoding="utf-8")
@@ -113,7 +114,16 @@ def _allowed(src: str, stage: str) -> bool:
     if src not in wrapper_table():
         return False
     if src == "pmc":
-        return stage in {"download", "extract", "load", "graph", "materialize", "enrich", "all"}
+        return stage in {
+            "download",
+            "extract",
+            "load",
+            "graph",
+            "materialize",
+            "enrich",
+            "passages",
+            "all",
+        }
     if stage in ("download", "all"):
         return True
     if stage == "extract":

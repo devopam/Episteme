@@ -16,7 +16,7 @@ fi
 [ -n "$PY" ] || die "python not found (set PYTHON=/path/to/python)"
 
 usage() {
-    echo "usage: $0 <source> <all|download|extract|load|graph|materialize|enrich|serialize|embed> [--dry-run] [--force] [--reason REASON] [--max-files N] [--bulk] [--no-wait] [--skip-unit NAME --reason REASON] [--sample] [--skip-gate --reason REASON] [--allow-partial --reason REASON] [--zip PATH]" >&2
+    echo "usage: $0 <source> <all|download|extract|load|graph|materialize|enrich|serialize|embed|passages> [--dry-run] [--force] [--reason REASON] [--max-files N] [--bulk] [--no-wait] [--skip-unit NAME --reason REASON] [--sample] [--skip-gate --reason REASON] [--allow-partial --reason REASON] [--zip PATH]" >&2
     echo "       $0 corpus materialize   # alias: writes the same 03_corpus shard as 'pmc materialize'" >&2
     exit 2
 }
@@ -267,7 +267,7 @@ if [ "$SOURCE" != "corpus" ] && [ "$SOURCE" != "openfda_faers" ] && [ -z "${WRAP
 fi
 
 case "$STAGE" in
-    all|download|extract|load|graph|materialize|enrich|serialize|embed) ;;
+    all|download|extract|load|graph|materialize|enrich|serialize|embed|passages) ;;
     *) usage ;;
 esac
 
@@ -281,7 +281,7 @@ fi
 # `all` is in the list too: it runs a write stage, so the review wants the
 # combination refused outright, not run download-only and silently partial.
 case "$STAGE" in
-    extract|load|graph|enrich|materialize|serialize|embed|all)
+    extract|load|graph|enrich|materialize|serialize|embed|passages|all)
         [ "${EPISTEME_DRY_RUN:-0}" != "1" ] \
             || die "$SOURCE $STAGE writes the DB — --dry-run is supported on 'download' only" 3 ;;
 esac
@@ -326,6 +326,9 @@ if [ "$SOURCE" != "pmc" ] && [ "$SOURCE" != "corpus" ]; then
             embedw="$HERE/$SRC_DIR/embed_$SOURCE.sh"
             [ -f "$embedw" ] || die "wrapper not found: $embedw (not yet implemented?)" 3
             ;;
+        passages)
+            die "passages is wired for pmc only" 3
+            ;;
         serialize)
             _is_structured "$SOURCE" || die "$SOURCE $STAGE is not in SP4 — SP2 (literature) territory" 3
             structw="$HERE/$SRC_DIR/serialize_$SOURCE.sh"
@@ -363,6 +366,10 @@ fi
 if [ "$SOURCE" = "pmc" ]; then
     case "$STAGE" in
         download|extract|load|graph|materialize|enrich|all) ;;
+        passages)
+            passw="$HERE/pmc/passages_pmc.sh"
+            [ -f "$passw" ] || die "wrapper not found: $passw (not yet implemented?)" 3
+            ;;
         # Message distinguished from the belt-and-braces case-arm below on
         # purpose: a dispatch test asserting only "not wired" would still
         # pass if this early guard were ever deleted (the case-arm alone
@@ -534,7 +541,7 @@ export EPISTEME_STOP_FILE
 _lock_kind() {
     case "$1" in
         download) echo download ;;
-        extract|serialize|load|graph|enrich|materialize|embed) echo heavy ;;
+        extract|serialize|load|graph|enrich|materialize|embed|passages) echo heavy ;;
     esac
 }
 LOCK_KIND=""     # the lock this run holds now (acquired or re-entered)
@@ -786,6 +793,10 @@ fi
 # table-driven wrappers instead read EPISTEME_DRY_RUN from the environment.
 [ "${EPISTEME_DRY_RUN:-0}" = "1" ] && download_args+=(--dry-run)
 [ "$FORCE" = "1" ] && extract_args+=(--force)
+# pmc passages: --max-files N counts XML files (not id buckets); --force re-does every bucket.
+passages_args=()
+[ -n "$MAX_FILES" ] && passages_args+=(--max-files "$MAX_FILES")
+[ "$FORCE" = "1" ] && passages_args+=(--force)
 
 # --skip-unit NAME ... --reason R: forwarded to the one named stage only
 # (extract, serialize or load; the validation above rejects every other use).
@@ -984,6 +995,8 @@ if [ "$SOURCE" = "pmc" ]; then
         graph)       run_stage graph "$HERE/pmc/graph_pmc.sh" "${graph_args[@]}" ;;
         materialize) run_stage materialize "$HERE/materialize_corpus.sh" ;;
         enrich)      run_stage enrich "$HERE/pmc/enrich_pmc.sh" ;;
+        # Not part of `all`: run it after `pmc load` (it reads the loaded article ids).
+        passages)    run_stage passages "$HERE/pmc/passages_pmc.sh" "${passages_args[@]+"${passages_args[@]}"}" ;;
         all)
             run_stage download "$HERE/pmc/download_pmc.sh" "${download_args[@]}"
             run_stage extract "$HERE/pmc/extract_pmc.sh" "${extract_args[@]}"

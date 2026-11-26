@@ -392,7 +392,7 @@ bash scripts/data/run_pipeline.sh <source> <stage> [--dry-run] [--force] [--reas
 bash scripts/data/run_pipeline.sh corpus materialize
 ```
 
-Stages: `all`, `download`, `extract`, `load`, `graph`, `materialize`, `enrich`, `serialize`. Sources are the keys of the `WRAPPER` table in `scripts/data/run_pipeline.sh` (all listed in `docs/12-source-inventory.md`), plus the alias `corpus` (materialize only).
+Stages: `all`, `download`, `extract`, `load`, `graph`, `materialize`, `enrich`, `serialize`, `embed` (`mesh` only, section 5.20), `passages` (`pmc` only, section 5.1). Sources are the keys of the `WRAPPER` table in `scripts/data/run_pipeline.sh` (all listed in `docs/12-source-inventory.md`), plus the alias `corpus` (materialize only).
 
 Order of checks: usage (no source or stage: exit 2), then `EPISTEME_ACTOR` (exit 2), then argument validation (`--force` without `--reason`: exit 2; `--skip-unit` without `--reason`: exit 2; `--skip-unit` with any stage other than `extract`, `serialize` or `load` (for example `all` or `graph`), or with the `load` stage of `europepmc_id_mappings` or `cdisc_ct`: exit 2; `--skip-gate` without `--reason`, or with `--sample`: exit 2; `--sample` with any stage other than `extract`, `serialize` or `load`, or with `--bulk`, `--force`, `--dry-run`, `--max-files` or `--skip-unit`: exit 2; `--sample` without `PGDATABASE_SECONDARY`: exit 2), then an unknown source (exit 3; these dispatcher checks are the only place rc 2 and 3 come from, except the `--bulk` index drop and rebuild (section 4.7); a wrapper's own failures, including a missing endpoint key, surface as rc 1), an unrecognised stage word (usage, exit 2) and an unwired combination (exit 3; a `--dry-run` of a gated stage stops here, before any gate check), then the sample gate (section 4.9: a full run of a gated stage without a valid pass exits 2; a `--sample` run checks its rules, its sample staging and the migrations of the secondary database), then, for a single stage, the stage lock (section 4.8: a busy lock under `--no-wait` exits 75), then the audit bracket and the stage. All validation happens before any audit row, so a rejected command leaves no dangling `run_start`. A refusal by the lock also leaves no `run_start`.
 
@@ -415,6 +415,8 @@ Tokens the dispatcher does not recognise are not dropped: they are forwarded to 
 | `europepmc_abstracts`, `hf_corpus`, `cdisc_bc`, `cdisc_usdm` | yes | no | no | no | no | no | no | download only |
 | `ich`, `meddra_ptc`, `ema_guidance` | yes | no | no | no | no | no | no | download only (section 5.17) |
 | `corpus` (alias) | no | no | no | no | no | no | yes | not allowed |
+
+Two stages are wired for one source each and are not part of `all`: `mesh embed` (section 5.20) and `pmc passages` (section 5.1, PMC passages). Any other source exits 3 (`embed is wired for mesh only`, `passages is wired for pmc only`).
 
 Any combination not marked yes exits 3 with a message such as `chembl extract is not in SP2 - SP4 (structured serialize)`. Row counts and table effects: `docs/09-extraction-contract.md`.
 
@@ -448,6 +450,7 @@ Every non-dry run records `run_start` and, on completion, `run_end`, both with o
 | `load` | `--force --reason R`; with `--skip-unit`, also each `--skip-unit NAME` (and `--reason R` once) |
 | `graph` | `--force --reason R` when forced (reloads files whose graph hash is unchanged; `pubmed` only acts on it) |
 | `enrich`, `materialize` | nothing |
+| `passages` (`pmc`) | `--max-files N` (N XML files, not buckets), `--force` |
 
 ### 4.6 Bulk-load mode (`--bulk` on `load` and `graph`)
 
@@ -619,7 +622,7 @@ One heavy job runs at a time on this machine. A download may run beside a heavy 
 | Stage | Lock |
 |---|---|
 | `download` | the download lock |
-| `extract`, `serialize`, `load`, `graph`, `enrich`, `materialize` (also `corpus materialize`) | the heavy lock |
+| `extract`, `serialize`, `load`, `graph`, `enrich`, `materialize` (also `corpus materialize`), `embed`, `passages` | the heavy lock |
 
 - `migrate_database.sh` and `bulk_load_indexes.sh drop` or `rebuild` also take the heavy lock. `bulk_load_indexes.sh status` takes none.
 - A `--dry-run` takes no lock and writes no status.
@@ -1015,6 +1018,21 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh pmc download --dry-ru
 
 # full pipeline including corpus materialization and OpenMetadata manifest (unbounded)
 PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh pmc all
+```
+
+**PMC passages (`pmc passages`).** The stage parses the JATS XML under `<raw>/pmc/oa_comm/xml/` into passages (title, abstract parts, body paragraphs, figure and table captions, tables) and loads them into `episteme.article_passage` (migration 0019). Run it after `pmc load`: a file whose article (`pmcid:PMC<id>` in `article_body`, source `pmc`) is not loaded is counted as `missing_articles` and not loaded. It is not part of `pmc all`. It takes the heavy lock and the advisory lock. The sample gate has no rule for it: use `--max-files`, not `--sample`.
+
+- **Unit.** The PMC id bucket of the extract stage (`pmc_b0021`). Only the highest version of each PMC id is read. Each bucket is one transaction: delete the passages of the bucket's files (by `source_file` = `input_key` of the file, now or at the last run, or by the article id, so a new version replaces the old one), copy the new rows, one `load_commit` audit row (object `pmc passages <bucket>`), commit. The bucket marker is written after the commit, under `<processed>/_ops/pmc_passages/` (apart from the extract markers).
+- **Resume and redo.** A bucket with a marker and the same fingerprint (`input_key`, size and mtime of each XML file) is skipped. A changed, added or removed file redoes the bucket. A bucket that had missing articles is done again when one of them is loaded later. `--force` redoes every bucket. The run stops at the first failed bucket; run it again to resume.
+- **Failed files.** A file that does not parse gets a failed marker (its `input_key`) and is listed in `<processed>/_ops/pmc_passages/failed_inputs.json`; its bucket still loads. A file that parses but holds no title, abstract or body text is counted as `no_passages`, not failed.
+- **Flags.** `--max-files N` reads the first N XML files in bucket order (not N buckets); the last bucket is then partial, and a later full run redoes it. Run directly, the module also takes `--sample` (N files, default 200, spread over the buckets, plus the largest file) and `--report` (parse only, print counts, write nothing, no database).
+- **Words per passage.** `EPISTEME_PASSAGE_MIN_WORDS` (default 20) and `EPISTEME_PASSAGE_MAX_WORDS` (default 300).
+
+```bash
+# a 200-file sample on the test database
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh pmc passages --max-files 200
+# parse only (no database, no writes)
+python -m episteme.data.pmc.load_passages --report --sample --max-files 200
 ```
 
 Optional `NCBI_API_KEY` (section 1.2) for higher ESearch limits (fallback path only). `pmc enrich` writes the OpenMetadata manifest; ingest happens only if `OM_HOST` is set (otherwise the manifest file only).
