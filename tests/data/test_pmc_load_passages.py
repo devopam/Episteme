@@ -49,15 +49,16 @@ class FakeDb:
     def lookup(self, ids: list[str]) -> set[str]:
         return {i for i in ids if i in self.known}
 
-    def write(self, bucket_key, delete_keys, delete_ids, rows, summary) -> int:
+    def write(self, bucket_key, rows, plan) -> int:
         rows = list(rows)
+        pl = plan()
         self.writes.append(
             {
                 "bucket": bucket_key,
-                "delete_keys": list(delete_keys),
-                "delete_ids": list(delete_ids),
+                "delete_keys": list(pl["delete_keys"]),
+                "delete_ids": list(pl["delete_ids"]),
                 "rows": rows,
-                "summary": summary(),
+                "summary": pl["summary"],
             }
         )
         return len(rows)
@@ -157,6 +158,61 @@ def test_partial_run_keeps_rows_of_unread_files(tmp_path):
     # (on disk, not read) are not deleted.
     _run(raw, processed, db, max_files=1)
     assert db.writes[1]["delete_keys"] == ["xml__PMC22.1.xml"]
+
+
+def test_width_change_never_deletes_keys_of_another_bucket(tmp_path, monkeypatch):
+    raw, processed = tmp_path / "raw", tmp_path / "processed"
+    monkeypatch.setattr(lp, "bucket_ids", lambda: 10)
+    _write(raw, "PMC5.1.xml", _jats("A"))  # bucket 0 at width 10
+    _write(raw, "PMC15.1.xml", _jats("B"))  # bucket 1 at width 10
+    db = FakeDb({"pmcid:PMC5", "pmcid:PMC15"})
+    _run(raw, processed, db)
+    # Another width is refused before anything is written.
+    monkeypatch.setattr(lp, "bucket_ids", lambda: 20)
+    with pytest.raises(RuntimeError, match="bucket width"):
+        _run(raw, processed, db)
+    assert len(db.writes) == 2
+    # With the guard file removed, a re-run at width 20 puts both files in bucket 0; the
+    # old bucket-1 marker names PMC15, which is on disk: no bucket deletes another's key.
+    (checkpoint_markers.ops_root(processed, lp.OPS_SOURCE) / "bucket_width.json").unlink()
+    _write(raw, "PMC25.1.xml", _jats("C"))  # bucket 1 at width 20
+    db.known.add("pmcid:PMC25")
+    _run(raw, processed, db)
+    by_bucket = {w["bucket"]: w for w in db.writes[2:]}
+    assert set(by_bucket["pmc_b0000"]["delete_keys"]) == {"xml__PMC5.1.xml", "xml__PMC15.1.xml"}
+    assert by_bucket["pmc_b0001"]["delete_keys"] == ["xml__PMC25.1.xml"]
+
+
+def test_failed_file_keeps_its_old_passages(tmp_path):
+    raw, processed = tmp_path / "raw", tmp_path / "processed"
+    good = _write(raw, "PMC24.1.xml", _jats("A"))
+    _write(raw, "PMC26.1.xml", _jats("B"))
+    db = FakeDb({"pmcid:PMC24", "pmcid:PMC26"})
+    _run(raw, processed, db)
+    # The file goes bad (a broken rewrite or a read error): its rows are not deleted.
+    good.write_text("<article><front>cut", encoding="utf-8")
+    st = good.stat()
+    os.utime(good, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
+    res = _run(raw, processed, db)
+    assert res["failed_inputs"] == 1
+    w = db.writes[1]
+    assert w["delete_keys"] == ["xml__PMC26.1.xml"]
+    assert w["delete_ids"] == ["pmcid:PMC26"]
+
+
+def test_read_error_counts_as_failed(tmp_path, monkeypatch):
+    raw, processed = tmp_path / "raw", tmp_path / "processed"
+    _write(raw, "PMC27.1.xml", _jats("A"))
+    db = FakeDb({"pmcid:PMC27"})
+    monkeypatch.setattr(lp, "parse_jats_passages", lambda *a, **k: [])
+
+    def unreadable(path):
+        raise OSError("device not ready")
+
+    monkeypatch.setattr(lp.ET, "parse", unreadable)
+    res = _run(raw, processed, db)
+    assert res["failed_inputs"] == 1
+    assert db.writes[0]["delete_keys"] == [] and db.writes[0]["delete_ids"] == []
 
 
 def test_unknown_pmcid_counted_not_loaded(tmp_path):

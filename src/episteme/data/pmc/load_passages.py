@@ -14,10 +14,11 @@ extract stage). Per bucket:
 2. Parse each file with ``parse_jats_passages``. A file that does not parse is listed in
    the failed inputs and gets a failed marker; a file that parses but holds no title,
    abstract or body text is counted as ``no_passages``.
-3. One transaction: ``DELETE`` the passages whose ``source_file`` is an input key of this
-   bucket (now or at the last completed run) or whose ``article_id`` is an article of this
-   bucket (a new version has a new input key), ``COPY`` the new rows, one ``load_commit``
-   audit row, commit.
+3. One transaction: ``COPY`` the new rows into a session temp table, ``DELETE`` the
+   passages whose ``source_file`` is an input key of this bucket (now, or at the last
+   completed run when that file is no longer on disk) or whose ``article_id`` is an
+   article of this bucket (a new version has a new input key), ``INSERT`` the new rows,
+   one ``load_commit`` audit row, commit. A file that failed keeps its old passages.
 4. After the commit: the bucket success marker under ``_ops/pmc_passages/`` (its
    ``inputs`` is the fingerprint ``[input_key, size, mtime_ns]`` of the files read).
 
@@ -82,9 +83,9 @@ _COLUMNS = "article_id, source, ord, section_path, kind, text, n_words, source_f
 
 Row = tuple[str, str, int, str, str, str, int, str]
 LookupIds = Callable[[list[str]], set[str]]
-WriteBucket = Callable[
-    [str, list[str], list[str], Iterable[Row], Callable[[], dict[str, Any]]], int
-]
+# write_bucket(bucket_key, rows, plan): ``plan()`` is called after ``rows`` is consumed and
+# returns ``{"delete_keys", "delete_ids", "summary"}`` (a failed file is known only then).
+WriteBucket = Callable[[str, Iterable[Row], Callable[[], dict[str, Any]]], int]
 
 
 def bucket_of(pmc_id: int) -> int:
@@ -191,6 +192,25 @@ def fingerprint(inputs: list[XmlInput]) -> list[list]:
     return entries
 
 
+def check_width(processed_dir: Path) -> int:
+    """Store the bucket width at the first run; refuse a run at another width before
+    anything is written. Another width gives other bucket keys, so every marker would
+    name other files."""
+    width = bucket_ids()
+    path = ops_root(processed_dir, OPS_SOURCE) / "bucket_width.json"
+    if not path.is_file():
+        write_marker(path, {"bucket_ids": width})
+        return width
+    stored = int(json.loads(path.read_text(encoding="utf-8"))["bucket_ids"])
+    if stored != width:
+        raise RuntimeError(
+            f"PMC bucket width is {width} (EPISTEME_PMC_BUCKET_IDS) but the passage markers "
+            f"under {path.parent} were written at {stored}. Set the width back to {stored}, "
+            f"or delete {path.parent} and run with --force."
+        )
+    return width
+
+
 def _parse_error(path: Path) -> str | None:
     """For a file that gave no passages: the parse error, or ``None`` when it parses
     (it holds no title, abstract or body text)."""
@@ -223,10 +243,12 @@ def process_bucket(
     lookup_ids: LookupIds,
     write_bucket: WriteBucket,
     force: bool = False,
-    keep_keys: frozenset[str] = frozenset(),
+    on_disk: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    """Load the passages of one bucket. ``keep_keys``: input keys of this bucket's files
-    on disk that this run does not read (``--max-files``, ``--sample``); their rows stay.
+    """Load the passages of one bucket. ``on_disk``: the input keys of every file this run
+    discovered (all buckets). A key of the last run of this bucket that is still on disk is
+    never deleted here: in this bucket it is read again (or not read on purpose by
+    ``--max-files`` / ``--sample``), in another bucket (after a width change) it is not ours.
     Never raises for a bucket error: the result has ``ok`` False and the bucket gets a
     failed marker."""
     t0 = time.time()
@@ -246,10 +268,10 @@ def process_bucket(
         known = lookup_ids(ids)
         # Keys of the last run whose file is gone (or superseded) lose their rows too.
         old_keys = [str(e[0]) for e in done["inputs"]] if done is not None else []
-        old_keys = [k for k in old_keys if k not in keep_keys]
-        delete_keys = list(dict.fromkeys([x.key for x in inputs] + old_keys))
+        old_keys = [k for k in old_keys if k not in on_disk]
 
         failed: list[dict[str, str]] = []
+        failed_keys: set[str] = set()  # every failed file (``failed`` is capped)
         missing_ids: list[str] = []
         counts: Counter[str] = Counter()
         kinds: Counter[str] = Counter()
@@ -264,7 +286,9 @@ def process_bucket(
                     err = _parse_error(x.path)
                     if err is not None:
                         counts["failed"] += 1
-                        failed.append({"file": x.key, "error": err})
+                        failed_keys.add(x.key)
+                        if len(failed) < _FAILED_LISTED:
+                            failed.append({"file": x.key, "error": err})
                         mark_failed(
                             processed_dir, OPS_SOURCE, x.key, error_class="parse_error", message=err
                         )
@@ -300,7 +324,19 @@ def process_bucket(
                 "max_words": max_words,
             }
 
-        n_rows = write_bucket(key, delete_keys, ids, rows(), summary)
+        def plan() -> dict[str, Any]:
+            # A file that failed (bad XML or a read error) keeps the rows it had.
+            bad = {f["file"] for f in failed} | failed_keys
+            bad_ids = {x.article_id for x in inputs if x.key in bad}
+            return {
+                "delete_keys": list(
+                    dict.fromkeys([x.key for x in inputs if x.key not in bad] + old_keys)
+                ),
+                "delete_ids": [i for i in ids if i not in bad_ids],
+                "summary": summary(),
+            }
+
+        n_rows = write_bucket(key, rows(), plan)
         stats = {
             **summary(),
             "failed_files": failed[:_FAILED_LISTED],
@@ -345,11 +381,8 @@ def load_passages(
     every = group_inputs(discover_xml_files(raw_dir), raw_dir)
     inputs = _pick(every, max_files, sample)
     buckets = by_bucket(inputs)
-    picked = {x.key for x in inputs}
-    unread: dict[str, set[str]] = {}
-    for x in every:
-        if x.key not in picked:
-            unread.setdefault(bucket_key(bucket_of(x.pmc_id)), set()).add(x.key)
+    on_disk = frozenset(x.key for x in every)
+    check_width(processed_dir)
     keys = list(buckets)
     if skip_units:
         from episteme.ops import skip
@@ -372,7 +405,7 @@ def load_passages(
             lookup_ids=lookup_ids,
             write_bucket=write_bucket,
             force=force,
-            keep_keys=frozenset(unread.get(k, ())),
+            on_disk=on_disk,
         )
         results.append(r)
         if verbose:
@@ -472,35 +505,41 @@ def db_lookup(conn: Any) -> LookupIds:
 
 
 def db_writer(conn: Any, *, run_id: str | None) -> WriteBucket:
-    """One transaction per bucket: DELETE, COPY, the ``load_commit`` audit row, commit."""
+    """One transaction per bucket: COPY into a session temp table, DELETE the old passages
+    (failed files excluded; known only after the parse), INSERT from the temp table, the
+    ``load_commit`` audit row, commit."""
 
-    def write(
-        key: str,
-        delete_keys: list[str],
-        delete_ids: list[str],
-        rows: Iterable[Row],
-        summary: Callable[[], dict[str, Any]],
-    ) -> int:
+    def write(key: str, rows: Iterable[Row], plan: Callable[[], dict[str, Any]]) -> int:
         n = 0
         with audit_trail.deferred_mirror(conn):
             try:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "DELETE FROM episteme.article_passage WHERE source = %s "
-                        "AND (source_file = ANY(%s) OR article_id = ANY(%s))",
-                        (SOURCE, delete_keys, delete_ids),
+                        "CREATE TEMP TABLE IF NOT EXISTS passage_load "
+                        "(LIKE episteme.article_passage INCLUDING DEFAULTS) ON COMMIT DELETE ROWS"
                     )
-                    deleted = cur.rowcount
-                    with cur.copy(f"COPY episteme.article_passage ({_COLUMNS}) FROM STDIN") as cp:
+                    cur.execute("TRUNCATE passage_load")
+                    with cur.copy(f"COPY passage_load ({_COLUMNS}) FROM STDIN") as cp:
                         for row in rows:
                             cp.write_row(row)
                             n += 1
+                    pl = plan()
+                    cur.execute(
+                        "DELETE FROM episteme.article_passage WHERE source = %s "
+                        "AND (source_file = ANY(%s) OR article_id = ANY(%s))",
+                        (SOURCE, pl["delete_keys"], pl["delete_ids"]),
+                    )
+                    deleted = cur.rowcount
+                    cur.execute(
+                        f"INSERT INTO episteme.article_passage ({_COLUMNS}) "
+                        f"SELECT {_COLUMNS} FROM passage_load"
+                    )
                 audit_trail.record(
                     "load_commit",
                     conn=conn,
                     object=f"{SOURCE} passages {key}",
                     rows_affected=n,
-                    new_value={**summary(), "deleted": deleted},
+                    new_value={**pl["summary"], "deleted": deleted},
                     run_id=run_id,
                 )
                 audit_trail.commit(conn)
@@ -568,20 +607,24 @@ def _main(args: argparse.Namespace, holder: list) -> int:
     print(f"source={SOURCE} stage={STAGE} raw_dir={raw_dir.resolve()}")
     with connection() as conn:
         holder[0] = conn
-        res = load_passages(
-            raw_dir,
-            args.processed_dir,
-            min_words=min_words,
-            max_words=max_words,
-            lookup_ids=db_lookup(conn),
-            write_bucket=db_writer(conn, run_id=run_id),
-            max_files=args.max_files,
-            sample=args.sample,
-            force=args.force,
-            skip_units=args.skip_unit,
-            skip_reason=args.reason,
-            verbose=args.verbose,
-        )
+        try:
+            res = load_passages(
+                raw_dir,
+                args.processed_dir,
+                min_words=min_words,
+                max_words=max_words,
+                lookup_ids=db_lookup(conn),
+                write_bucket=db_writer(conn, run_id=run_id),
+                max_files=args.max_files,
+                sample=args.sample,
+                force=args.force,
+                skip_units=args.skip_unit,
+                skip_reason=args.reason,
+                verbose=args.verbose,
+            )
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
     if res["files"] == 0 and not args.skip_unit:
         print(f"ERROR: no PMC*.xml under {raw_dir / 'xml'}", file=sys.stderr)
         return 1
