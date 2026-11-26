@@ -398,8 +398,8 @@ $$;
 --   * Abstract tier: the same on article_body source 'pubmed' with
 --     abstract_doc(title, abstract) (index article_body_pubmed_abstract_bm25_idx; a full
 --     set gives 'capped: first <n> abstracts by BM25'); the abstract must match every
---     q_i. A record whose PMID or PMCID belongs to a PMC article with passages is not
---     shown (it is a full-text article). One row per record: ord 0, section_path
+--     q_i. A record whose PMID or PMCID belongs to an article of the returned full-text
+--     tier is not shown again. One row per record: ord 0, section_path
 --     'Abstract', kind 'abstract', text the abstract (the title when there is none).
 --   * A missing or invalid BM25 index, or no pg_textsearch: note 'missing index:
 --     <name>' and that tier is empty (never a sequential scan).
@@ -468,6 +468,8 @@ DECLARE
     v_releases  jsonb := '{}'::jsonb;
     v_rel       text;
     v_src       text;
+    v_ft_pmids  text[];
+    v_ft_pmcids text[];
 BEGIN
     v_settings := pg_catalog.jsonb_build_object(
         'bm25_candidates', v_cands,
@@ -663,8 +665,15 @@ BEGIN
                            SELECT 1 FROM unnest(v_q_uis, v_qs) AS q(ui, tq)
                             WHERE NOT (q.ui = ANY (g.covered))
                               AND NOT EXISTS (
-                                  SELECT 1 FROM episteme.article_passage p2
-                                   WHERE p2.article_id = g.article_id AND p2.text @@ q.tq))
+                                  -- The article's passages through the primary key (OFFSET 0
+                                  -- keeps the match out of the scan: no BM25 Boolean scan of
+                                  -- every passage that matches q_i).
+                                  SELECT 1
+                                    FROM (SELECT p2.text FROM episteme.article_passage p2
+                                           WHERE p2.article_id = g.article_id
+                                          OFFSET 0) p3
+                                   WHERE pg_catalog.to_tsvector('english'::pg_catalog.regconfig,
+                                                                p3.text) @@ q.tq))
                 ), r AS (
                     SELECT m.*
                       FROM m JOIN ok ON ok.article_id = m.article_id
@@ -691,7 +700,17 @@ BEGIN
         END IF;
 
         -- Abstract tier: scan, then every q_i in the same abstract, without the PubMed
-        -- records of full-text articles.
+        -- records of the articles in the returned full-text tier.
+        SELECT pg_catalog.array_agg(DISTINCT x.e ->> 'pmid')
+                   FILTER (WHERE x.e ->> 'pmid' IS NOT NULL),
+               pg_catalog.array_agg(DISTINCT coalesce(x.e ->> 'pmcid',
+                   CASE WHEN x.e ->> 'article_id' LIKE 'pmcid:%'
+                        THEN pg_catalog.substr(x.e ->> 'article_id', 7) END))
+                   FILTER (WHERE coalesce(x.e ->> 'pmcid', x.e ->> 'article_id') IS NOT NULL)
+          INTO v_ft_pmids, v_ft_pmcids
+          FROM pg_catalog.jsonb_array_elements(v_ft_rows) AS x(e);
+        v_ft_pmids := coalesce(v_ft_pmids, ARRAY[]::text[]);
+        v_ft_pmcids := coalesce(v_ft_pmcids, ARRAY[]::text[]);
         IF v_abs_ok THEN
             IF pg_catalog.clock_timestamp() >= v_deadline THEN
                 v_notes := v_notes || 'not run: time budget; search with fewer terms'::text;
@@ -753,14 +772,8 @@ BEGIN
                 ), k AS (
                     SELECT r.*
                       FROM r
-                     WHERE NOT (r.pmcid IS NOT NULL AND EXISTS (
-                                SELECT 1 FROM episteme.article_passage p
-                                 WHERE p.article_id = 'pmcid:' || r.pmcid))
-                       AND NOT (r.pmid IS NOT NULL AND EXISTS (
-                                SELECT 1 FROM episteme.articles a
-                                 WHERE a.pmid = r.pmid AND a.source = 'pmc'
-                                   AND EXISTS (SELECT 1 FROM episteme.article_passage p
-                                                WHERE p.article_id = a.id)))
+                     WHERE NOT coalesce(r.pmid = ANY (v_ft_pmids), false)
+                       AND NOT coalesce(r.pmcid = ANY (v_ft_pmcids), false)
                      ORDER BY r.score DESC, r.article_id COLLATE "C"
                      LIMIT v_cands
                 )

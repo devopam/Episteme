@@ -203,6 +203,24 @@ def test_search_passages_note_texts():
     assert 'p.article_id COLLATE "C", p.ord' in body
 
 
+def test_search_passages_article_check_and_dedup_shape():
+    """The article-level check reads the article's passages through the primary key
+    (OFFSET 0 keeps the match out of the scan); the abstract tier drops only the records
+    of articles in the returned full-text tier."""
+    body = _body(_functions(_MIGRATION)["episteme_api.search_passages"])
+    assert "p2.text @@" not in body
+    assert "WHERE p2.article_id = g.article_id\n" in body and "OFFSET 0) p3" in body
+    assert "jsonb_array_elements(v_ft_rows)" in body
+    assert "r.pmid = ANY (v_ft_pmids)" in body and "r.pmcid = ANY (v_ft_pmcids)" in body
+    assert "FROM episteme.articles a" not in body
+
+
+def test_roles_file_lets_the_pipeline_evaluate_abstract_doc():
+    text = (_DB_DIR / "grants/0015_api_roles.sql").read_text(encoding="utf-8")
+    m = re.search(r"c_app constant text\[\] := ARRAY\[(.*?)\];", text, re.S)
+    assert m and "'abstract_doc'" in m.group(1)
+
+
 def test_grants_read_list_has_article_passage():
     text = (_DB_DIR / "grants/0015_api_tables.sql").read_text(encoding="utf-8")
     assert "'article_passage'" in text

@@ -53,7 +53,7 @@ _PASSAGES = [
 # (pmcid, pmid, title)
 _PMC = [
     ("PMC1", "12", "Zymoquartz syndrome in adults"),
-    ("PMC2", None, "Zymoquartz syndrome in a child"),
+    ("PMC2", "14", "Zymoquartz syndrome in a child"),
     ("PMC3", None, "Velmorian fever outbreak"),
 ]
 # (pmid, pmcid, title, abstract)
@@ -61,6 +61,9 @@ _PUBMED = [
     ("11", None, "Abstract only", "Zymoquartz syndrome treated with flurbinex."),
     ("12", "PMC1", "Zymoquartz syndrome in adults", "Zymoquartz syndrome and flurbinex."),
     ("13", None, "One term only", "Zymoquartz syndrome without the drug."),
+    # PMC2's PubMed record: PMC2's passages name A only (not in the [A, B] full-text
+    # result), its abstract names A and B.
+    ("14", "PMC2", "Zymoquartz syndrome in a child", "Zymoquartz syndrome and flurbinex."),
 ]
 
 
@@ -236,8 +239,8 @@ def test_search_passages_tiers_full_text_first(db):
     out = _call(db, [_A, _B])
     tiers = [r["tier"] for r in out["rows"]]
     assert tiers == sorted(tiers, key=lambda t: t != "full_text")
-    assert _ids(out, "abstract") == ["pmid:11"]
-    abstract = [r for r in out["rows"] if r["tier"] == "abstract"][0]
+    assert sorted(_ids(out, "abstract")) == ["pmid:11", "pmid:14"]
+    abstract = [r for r in out["rows"] if r["article_id"] == "pmid:11"][0]
     assert abstract["section_path"] == "Abstract" and abstract["kind"] == "abstract"
     assert abstract["text"] == "Zymoquartz syndrome treated with flurbinex."
     assert abstract["matched_descriptors"] == [_A, _B]
@@ -250,13 +253,21 @@ def test_search_passages_tiers_full_text_first(db):
 
 
 def test_search_passages_pubmed_dedup(db):
-    """pmid:12 is PMC1's PubMed record: PMC1 has passages, so pmid:12 is not shown in the
-    abstract tier; PMC1 is in the full-text tier."""
+    """pmid:12 is PMC1's PubMed record and PMC1 is in the full-text tier: pmid:12 is not
+    shown again. pmid:14 is PMC2's record; PMC2 has passages but is not in the [A, B]
+    full-text result (A only), so pmid:14 is shown in the abstract tier."""
     out = _call(db, [_A, _B])
     assert "pmid:12" not in _ids(out)
     assert "pmcid:PMC1" in _ids(out, "full_text")
+    assert "pmcid:PMC2" not in _ids(out)
+    assert "pmid:14" in _ids(out, "abstract")
     # pmid:13 matches A only: the abstract must match every descriptor.
     assert "pmid:13" not in _ids(out)
+    # With [A] alone PMC2 is in the full-text result: pmid:14 (and pmid:12) are dropped.
+    only_a = _call(db, [_A])
+    assert {"pmcid:PMC1", "pmcid:PMC2"} <= set(_ids(only_a, "full_text"))
+    assert not {"pmid:12", "pmid:14"} & set(_ids(only_a))
+    assert {"pmid:11", "pmid:13"} <= set(_ids(only_a, "abstract"))
 
 
 def test_search_passages_empty_tsquery_descriptor(db):
@@ -487,3 +498,26 @@ def test_reader_can_call_search_passages(db):
     assert cols == [True, True, False] and table is False
     assert _ids(as_reader, "full_text") and _ids(as_reader, "abstract")
     assert len(passages["rows"]) == 4
+
+
+def test_pipeline_role_writes_pubmed_with_the_abstract_index(db):
+    """episteme_app (the PubMed loader) writes article_body_pubmed while the abstract BM25
+    index exists: it evaluates abstract_doc (c_app of the roles file). Rolled back."""
+    su_dsn = _su_dsn()
+    with psycopg.connect(su_dsn, autocommit=False) as su:
+        su.execute((DB_DIR / "grants" / "0015_api_roles.sql").read_text(encoding="utf-8"))
+        su.commit()
+        if su.execute("SELECT to_regrole('episteme_app') IS NULL").fetchone()[0]:
+            pytest.skip("role episteme_app does not exist")
+        assert su.execute(f"SELECT to_regclass('{_ABS_IDX}') IS NOT NULL").fetchone()[0]
+        su.execute("SET ROLE episteme_app")
+        su.execute(
+            "INSERT INTO episteme.article_body (article_id, source, year, title, abstract) "
+            "VALUES ('pmid:99', 'pubmed', 2021, 'Written by the loader', "
+            "'Zymoquartz syndrome abstract.')"
+        )
+        su.execute(
+            "UPDATE episteme.article_body SET abstract = 'Flurbinex abstract.' "
+            "WHERE article_id = 'pmid:99' AND source = 'pubmed'"
+        )
+        su.rollback()
