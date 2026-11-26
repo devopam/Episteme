@@ -101,3 +101,44 @@ BEGIN
     END LOOP;
 END
 $$;
+
+-- ---------------------------------------------------------------------------
+-- The owner's column reads on a partition that has a BM25 index (migration 0019)
+-- ---------------------------------------------------------------------------
+-- pg_textsearch checks SELECT on the relation of the BM25 index it reads, not on the
+-- parent the query names. The abstract index is on the partition article_body_pubmed
+-- over abstract_doc(title, abstract), so search_passages (owner's rights) needs SELECT on
+-- exactly those two columns. The table-level SELECT list above stays without partitions.
+-- c_bm25_cols: '<relation>.<column>'. Column grants of the owner off this list are
+-- revoked. A relation that does not exist yet (0007 creates article_body_pubmed) is
+-- skipped (run the file again after its migration).
+DO $$
+DECLARE
+    c_bm25_cols constant text[] := ARRAY[
+        'article_body_pubmed.title', 'article_body_pubmed.abstract'];
+    r record;
+    t text;
+BEGIN
+    IF to_regrole('episteme_api_owner') IS NULL THEN
+        RETURN;
+    END IF;
+    FOR r IN
+        SELECT c.oid::regclass AS rel, a.attname
+          FROM pg_attribute a
+          JOIN pg_class c ON c.oid = a.attrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'episteme' AND NOT a.attisdropped
+           AND NOT ((c.relname || '.' || a.attname) = ANY (c_bm25_cols))
+           AND EXISTS (SELECT 1 FROM aclexplode(a.attacl) x
+                        WHERE x.grantee = 'episteme_api_owner'::regrole)
+    LOOP
+        EXECUTE format('REVOKE ALL (%I) ON %s FROM episteme_api_owner', r.attname, r.rel);
+    END LOOP;
+    FOREACH t IN ARRAY c_bm25_cols LOOP
+        IF to_regclass(format('episteme.%I', split_part(t, '.', 1))) IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT (%I) ON episteme.%I TO episteme_api_owner',
+                           split_part(t, '.', 2), split_part(t, '.', 1));
+        END IF;
+    END LOOP;
+END
+$$;

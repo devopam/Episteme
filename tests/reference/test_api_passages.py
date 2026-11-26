@@ -470,5 +470,20 @@ def test_reader_can_call_search_passages(db):
             su.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
             su.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
     assert as_reader == _call(db, [_A, _B], include_narrower=True)
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT has_column_privilege('episteme_api_owner', "
+            "'episteme.article_body_pubmed', c, 'SELECT') FROM unnest(ARRAY['title', "
+            "'abstract', 'body_text']) AS c"
+        )
+        cols = [r[0] for r in cur.fetchall()]
+        cur.execute(
+            "SELECT has_table_privilege('episteme_api_owner', "
+            "'episteme.article_body_pubmed', 'SELECT')"
+        )
+        (table,) = cur.fetchone()
+    db.rollback()
+    # Only the two columns of the abstract index expression, no table-level read.
+    assert cols == [True, True, False] and table is False
     assert _ids(as_reader, "full_text") and _ids(as_reader, "abstract")
     assert len(passages["rows"]) == 4

@@ -206,6 +206,15 @@ def test_search_passages_note_texts():
 def test_grants_read_list_has_article_passage():
     text = (_DB_DIR / "grants/0015_api_tables.sql").read_text(encoding="utf-8")
     assert "'article_passage'" in text
+    # pg_textsearch checks SELECT on the indexed partition: the owner reads the two
+    # columns of the abstract index expression there, nothing else of the partition.
+    m = re.search(r"c_bm25_cols constant text\[\] := ARRAY\[(.*?)\];", text, re.S)
+    assert m, "grants file has no c_bm25_cols"
+    assert set(re.findall(r"'([a-z_0-9.]+)'", m.group(1))) == {
+        "article_body_pubmed.title",
+        "article_body_pubmed.abstract",
+    }
+    assert "GRANT SELECT (%I) ON episteme.%I TO episteme_api_owner" in text
 
 
 def test_extensions_sql_creates_pg_textsearch():
