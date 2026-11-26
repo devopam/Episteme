@@ -191,13 +191,20 @@ def _spec_name(model_id: str) -> str:
     return "<name>"
 
 
+CROSS_NAME = "cross"  # the passage re-rank cross-encoder (not a TERM_MODELS entry)
+
+
 def download_models(name: str = "medcpt") -> None:
-    """Fetch the encoders of ``TERM_MODELS[name]`` at the pinned revisions into the
-    Hugging Face cache (one download when query and document model are the same)."""
+    """Fetch the encoders of ``TERM_MODELS[name]`` (or the cross-encoder for ``"cross"``)
+    at the pinned revisions into the Hugging Face cache (one download when query and
+    document model are the same)."""
     from huggingface_hub import snapshot_download
 
-    spec = TERM_MODELS[name]
-    pairs = [(spec.query_model, spec.query_revision), (spec.doc_model, spec.doc_revision)]
+    if name == CROSS_NAME:
+        pairs = [(config.MEDCPT_CROSS_MODEL, config.MEDCPT_CROSS_REVISION)]
+    else:
+        spec = TERM_MODELS[name]
+        pairs = [(spec.query_model, spec.query_revision), (spec.doc_model, spec.doc_revision)]
     for model_id, revision in dict.fromkeys(pairs):
         snapshot_download(repo_id=model_id, revision=revision)
         print(f"downloaded {model_id}@{revision}")
@@ -214,9 +221,10 @@ def main(argv: list[str] | None = None) -> int:
     elif args != ["download"]:
         print(_USAGE, file=sys.stderr)
         return 2
-    if name not in TERM_MODELS:
+    known = sorted([*TERM_MODELS, CROSS_NAME])
+    if name not in known:
         print(
-            f"unknown model {name!r}; known: {', '.join(sorted(TERM_MODELS))}",
+            f"unknown model {name!r}; known: {', '.join(known)}",
             file=sys.stderr,
         )
         return 2

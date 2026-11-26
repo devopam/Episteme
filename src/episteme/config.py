@@ -81,6 +81,14 @@ def _get_int(name: str, default: int) -> int:
         raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
 
 
+def _get_positive_int(name: str, default: int) -> int:
+    """A positive integer setting: a non-integer or a value below 1 raises ``ConfigError``."""
+    value = _get_int(name, default)
+    if value < 1:
+        raise ConfigError(f"{name} must be an integer >= 1, got {value}")
+    return value
+
+
 def _get_non_negative_int_or_default(name: str, default: int) -> int:
     """Like ``_get_positive_int_or_default`` but 0 is allowed (for example "no
     timeout"): a non-integer or a negative value logs a warning and returns ``default``."""
@@ -164,6 +172,15 @@ MEDCPT_QUERY_MODEL = "ncbi/MedCPT-Query-Encoder"
 MEDCPT_QUERY_REVISION = "d83a36cc6b8e3a5c5e9d9d6ba156808c1643dcbc"
 MEDCPT_ARTICLE_MODEL = "ncbi/MedCPT-Article-Encoder"
 MEDCPT_ARTICLE_REVISION = "d05a736da4bb84ee4057b7f7999485be6ed85465"
+# MedCPT cross-encoder (passage re-rank). Pinned revision; loaded from the local cache only.
+MEDCPT_CROSS_MODEL = "ncbi/MedCPT-Cross-Encoder"
+MEDCPT_CROSS_REVISION = "71caf65d4927987813984f54c284405a13fcca49"
+# Passage search: words per passage (EPISTEME_PASSAGE_MIN_WORDS / _MAX_WORDS), candidates
+# sent to the re-rank (EPISTEME_RERANK_MAX) and its time budget (EPISTEME_RERANK_BUDGET_MS).
+DEFAULT_PASSAGE_MIN_WORDS = 20
+DEFAULT_PASSAGE_MAX_WORDS = 300
+DEFAULT_RERANK_MAX = 200
+DEFAULT_RERANK_BUDGET_MS = 8000
 # Bake-off candidate (MIT licence). Symmetric model: one id and revision for both sides.
 BGE_BASE_MODEL = "BAAI/bge-base-en-v1.5"
 BGE_BASE_REVISION = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
@@ -676,6 +693,10 @@ class Settings:
     harness_max_tool_calls: int = DEFAULT_HARNESS_MAX_TOOL_CALLS
     medcpt_threads: int = DEFAULT_MEDCPT_THREADS
     medcpt_batch: int = DEFAULT_MEDCPT_BATCH
+    passage_min_words: int = DEFAULT_PASSAGE_MIN_WORDS
+    passage_max_words: int = DEFAULT_PASSAGE_MAX_WORDS
+    rerank_max: int = DEFAULT_RERANK_MAX
+    rerank_budget_ms: int = DEFAULT_RERANK_BUDGET_MS
     harness_max_candidates: int = DEFAULT_HARNESS_MAX_CANDIDATES
     harness_request_timeout_s: int = DEFAULT_HARNESS_REQUEST_TIMEOUT_S
     bench_tenant: str = DEFAULT_BENCH_TENANT
@@ -963,6 +984,14 @@ def get_settings() -> Settings:
             "EPISTEME_MEDCPT_THREADS", DEFAULT_MEDCPT_THREADS
         ),
         medcpt_batch=_get_positive_int_or_default("EPISTEME_MEDCPT_BATCH", DEFAULT_MEDCPT_BATCH),
+        passage_min_words=_get_positive_int(
+            "EPISTEME_PASSAGE_MIN_WORDS", DEFAULT_PASSAGE_MIN_WORDS
+        ),
+        passage_max_words=_get_positive_int(
+            "EPISTEME_PASSAGE_MAX_WORDS", DEFAULT_PASSAGE_MAX_WORDS
+        ),
+        rerank_max=_get_positive_int("EPISTEME_RERANK_MAX", DEFAULT_RERANK_MAX),
+        rerank_budget_ms=_get_positive_int("EPISTEME_RERANK_BUDGET_MS", DEFAULT_RERANK_BUDGET_MS),
         harness_max_tool_calls=_get_positive_int_or_default(
             "EPISTEME_HARNESS_MAX_TOOL_CALLS", DEFAULT_HARNESS_MAX_TOOL_CALLS
         ),

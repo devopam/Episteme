@@ -1,0 +1,90 @@
+"""MedCPT cross-encoder (NCBI): scores (question, passage) pairs for passage re-rank.
+
+Construction never downloads: the model loads from the local Hugging Face cache at a
+pinned revision. Only ``medcpt.download_models("cross")`` downloads. The score is the
+single logit of the model; a higher score means a more relevant passage.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from typing import Any
+
+import torch
+from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+from episteme import config
+
+MAX_LENGTH = 512
+
+
+class CrossEncoderScorer:
+    def __init__(self, tokenizer: Any, model: Any, model_id: str, revision: str) -> None:
+        self._tokenizer = tokenizer
+        self._model = model
+        self.model = model_id
+        self.revision = revision
+        if hasattr(model, "eval"):
+            model.eval()
+
+    @classmethod
+    def load(cls) -> CrossEncoderScorer:
+        model_id, revision = config.MEDCPT_CROSS_MODEL, config.MEDCPT_CROSS_REVISION
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(
+                model_id, revision=revision, local_files_only=True
+            )
+            model = AutoModelForSequenceClassification.from_pretrained(
+                model_id, revision=revision, local_files_only=True
+            )
+        except OSError as exc:
+            raise RuntimeError(
+                f"model {model_id}@{revision} is not in the Hugging Face cache; run "
+                "`python -m episteme.reference.medcpt download --model cross` "
+                "(runbook 5.20.2)"
+            ) from exc
+        return cls(tokenizer, model, model_id, revision)
+
+    def _score_batch(self, question: str, passages: list[str]) -> list[float]:
+        torch.set_num_threads(config.get_settings().medcpt_threads)
+        with torch.no_grad():
+            enc = self._tokenizer(
+                [question] * len(passages),
+                passages,
+                truncation="only_second",
+                padding=True,
+                max_length=MAX_LENGTH,
+                return_tensors="pt",
+            )
+            logits = self._model(**enc).logits
+        return [float(x) for x in logits.reshape(-1).tolist()]
+
+    def score(self, question: str, passages: list[str]) -> list[float]:
+        """One score per passage, in the order of ``passages``."""
+        if not passages:
+            return []
+        step = config.get_settings().medcpt_batch
+        out: list[float] = []
+        for start in range(0, len(passages), step):
+            out.extend(self._score_batch(question, passages[start : start + step]))
+        return out
+
+    def score_batches(
+        self,
+        question: str,
+        passages: list[str],
+        deadline: float,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> list[float] | None:
+        """Like ``score``, but ``None`` when a batch would start after ``deadline``
+        (a ``clock()`` value): never a partial list."""
+        if not passages:
+            return []
+        step = config.get_settings().medcpt_batch
+        out: list[float] = []
+        for start in range(0, len(passages), step):
+            if clock() > deadline:
+                return None
+            out.extend(self._score_batch(question, passages[start : start + step]))
+        return out

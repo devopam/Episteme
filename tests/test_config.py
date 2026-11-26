@@ -291,3 +291,42 @@ def test_no_wait_default_is_false(fresh_config):
 
 def test_no_wait_is_read(fresh_config):
     assert fresh_config("EPISTEME_NO_WAIT=1\n").get_settings().no_wait is True
+
+
+_PASSAGE_DEFAULTS = {
+    "passage_min_words": 20,
+    "passage_max_words": 300,
+    "rerank_max": 200,
+    "rerank_budget_ms": 8000,
+}
+_PASSAGE_ENV = {
+    "passage_min_words": "EPISTEME_PASSAGE_MIN_WORDS",
+    "passage_max_words": "EPISTEME_PASSAGE_MAX_WORDS",
+    "rerank_max": "EPISTEME_RERANK_MAX",
+    "rerank_budget_ms": "EPISTEME_RERANK_BUDGET_MS",
+}
+
+
+def test_passage_settings_defaults(fresh_config):
+    cfg = fresh_config("")
+    s = cfg.get_settings()
+    for field, value in _PASSAGE_DEFAULTS.items():
+        assert getattr(s, field) == value
+    assert cfg.MEDCPT_CROSS_MODEL == "ncbi/MedCPT-Cross-Encoder"
+    assert cfg.MEDCPT_CROSS_REVISION == "71caf65d4927987813984f54c284405a13fcca49"
+
+
+def test_passage_settings_env_override(fresh_config):
+    text = "".join(f"{env}=7\n" for env in _PASSAGE_ENV.values())
+    cfg = fresh_config(text)
+    s = cfg.get_settings()
+    for field in _PASSAGE_ENV:
+        assert getattr(s, field) == 7
+
+
+@pytest.mark.parametrize("field", sorted(_PASSAGE_ENV))
+@pytest.mark.parametrize("bad", ["0", "-3", "abc"])
+def test_passage_settings_reject_non_positive(fresh_config, field, bad):
+    cfg = fresh_config(f"{_PASSAGE_ENV[field]}={bad}\n")
+    with pytest.raises(cfg.ConfigError):
+        cfg.get_settings()
