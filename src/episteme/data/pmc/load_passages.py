@@ -92,6 +92,13 @@ def bucket_of(pmc_id: int) -> int:
     return pmc_id // bucket_ids()
 
 
+def article_id_of_key(key: str) -> str | None:
+    """``pmcid:PMC<id>`` of an input key (its last ``__`` part is the file name), or
+    ``None`` when the name is not ``PMC<id>.<version>.xml``."""
+    m = _XML_RE.match(key.rsplit("__", 1)[-1])
+    return f"pmcid:PMC{m.group(1)}" if m else None
+
+
 def file_key(path: Path, raw_dir: Path) -> str:
     """The input key of one XML file: ``source_file`` of its rows and its marker name."""
     return input_key(path, raw_dir)
@@ -328,9 +335,11 @@ def process_bucket(
             # A file that failed (bad XML or a read error) keeps the rows it had.
             bad = {f["file"] for f in failed} | failed_keys
             bad_ids = {x.article_id for x in inputs if x.key in bad}
+            # An older version of a failed article (its key is gone from disk) keeps its rows.
+            old = [k for k in old_keys if article_id_of_key(k) not in bad_ids]
             return {
                 "delete_keys": list(
-                    dict.fromkeys([x.key for x in inputs if x.key not in bad] + old_keys)
+                    dict.fromkeys([x.key for x in inputs if x.key not in bad] + old)
                 ),
                 "delete_ids": [i for i in ids if i not in bad_ids],
                 "summary": summary(),

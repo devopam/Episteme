@@ -200,6 +200,29 @@ def test_failed_file_keeps_its_old_passages(tmp_path):
     assert w["delete_ids"] == ["pmcid:PMC26"]
 
 
+def test_failed_new_version_keeps_old_version_rows(tmp_path):
+    raw, processed = tmp_path / "raw", tmp_path / "processed"
+    _write(raw, "PMC28.1.xml", _jats("Old"))
+    _write(raw, "PMC29.1.xml", _jats("Other"))
+    db = FakeDb({"pmcid:PMC28", "pmcid:PMC29"})
+    _run(raw, processed, db)
+    # A new version arrives broken: the rows of version 1 stay (neither key nor id deleted).
+    _write(raw, "PMC28.2.xml", "<article><front>cut")
+    res = _run(raw, processed, db)
+    assert res["failed_inputs"] == 1
+    w = db.writes[1]
+    assert "xml__PMC28.1.xml" not in w["delete_keys"]
+    assert "xml__PMC28.2.xml" not in w["delete_keys"]
+    assert "pmcid:PMC28" not in w["delete_ids"]
+    assert w["delete_keys"] == ["xml__PMC29.1.xml"]
+
+
+def test_article_id_of_key():
+    assert lp.article_id_of_key("xml__batch_a__PMC176545.3.xml") == "pmcid:PMC176545"
+    assert lp.article_id_of_key("PMC7.1.xml") == "pmcid:PMC7"
+    assert lp.article_id_of_key("xml__notes.txt") is None
+
+
 def test_read_error_counts_as_failed(tmp_path, monkeypatch):
     raw, processed = tmp_path / "raw", tmp_path / "processed"
     _write(raw, "PMC27.1.xml", _jats("A"))
