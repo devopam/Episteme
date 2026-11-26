@@ -214,6 +214,7 @@ DEFAULT_REPACK_LOCK_TIMEOUT_S = 60
 # timeout. CREATE INDEX CONCURRENTLY waits for older transactions in its last phase; a
 # timeout there throws away the whole build (and leaves an INVALID index).
 DEFAULT_FTS_LOCK_TIMEOUT_S = 0
+DEFAULT_BM25_MAINTENANCE_WORK_MEM = "1GB"
 # statement_timeout of the SQL lookup API reader role (episteme_api_reader), in seconds;
 # `api_settings sync` sets it on the role. 0 = no timeout. A second guard after the row caps.
 DEFAULT_API_READER_STATEMENT_TIMEOUT_S = 30
@@ -638,6 +639,8 @@ class Settings:
     repack_lock_timeout_s: int = DEFAULT_REPACK_LOCK_TIMEOUT_S
     # Lock wait of CREATE INDEX CONCURRENTLY in fts_index (EPISTEME_FTS_LOCK_TIMEOUT_S).
     fts_lock_timeout_s: int = DEFAULT_FTS_LOCK_TIMEOUT_S
+    # maintenance_work_mem of a BM25 index build in bm25_index (EPISTEME_BM25_MAINTENANCE_WORK_MEM).
+    bm25_maintenance_work_mem: str = DEFAULT_BM25_MAINTENANCE_WORK_MEM
     # statement_timeout of episteme_api_reader (EPISTEME_API_READER_STATEMENT_TIMEOUT_S).
     api_reader_statement_timeout_s: int = DEFAULT_API_READER_STATEMENT_TIMEOUT_S
     # episteme_api_reader's password (EPISTEME_API_READER_PASSWORD); the operator sets the
@@ -884,6 +887,8 @@ def get_settings() -> Settings:
         fts_lock_timeout_s=_get_non_negative_int_or_default(
             "EPISTEME_FTS_LOCK_TIMEOUT_S", DEFAULT_FTS_LOCK_TIMEOUT_S
         ),
+        bm25_maintenance_work_mem=_get_size_or_none("EPISTEME_BM25_MAINTENANCE_WORK_MEM")
+        or DEFAULT_BM25_MAINTENANCE_WORK_MEM,
         api_reader_statement_timeout_s=_get_non_negative_int_or_default(
             "EPISTEME_API_READER_STATEMENT_TIMEOUT_S", DEFAULT_API_READER_STATEMENT_TIMEOUT_S
         ),
