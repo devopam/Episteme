@@ -161,3 +161,7 @@ def test_0017_applies_after_0016_and_again(pg_conn):
     pg_conn.commit()
     for family in _NEW_FAMILIES:
         assert rows[family] == config.API_RESULT_LIMITS[family], family
+    # 0016 seeded 10000; 0017 lowers it to the config value (2000).
+    assert (
+        rows["search_rank_chars"] == config.API_RESULT_LIMITS["search_rank_chars"] == (2000, 2000)
+    )

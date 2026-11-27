@@ -3202,8 +3202,11 @@ BEGIN
             RETURN NEXT v_row;
             CONTINUE;
         END IF;
-        v_row.note := pg_catalog.format('terms used: %s %s; query: %s',
-                                        v_ui, coalesce(v_name, ''), v_q::text);
+        v_row.note := pg_catalog.format('terms used: %s%s; query: %s',
+                                        v_ui,
+                                        CASE WHEN coalesce(v_name, '') = '' THEN ''
+                                             ELSE ' ' || v_name END,
+                                        v_q::text);
         RETURN NEXT v_row;
         v_q_uis := v_q_uis || v_ui;
         v_qs := v_qs || v_q;
@@ -3752,8 +3755,11 @@ BEGIN
              WHERE t.descriptor_ui = v_ui AND t.term_kind = 'name'
              ORDER BY t.term COLLATE "C"
              LIMIT 1;
-            v_notes := v_notes || pg_catalog.format('terms used: %s %s; query: %s',
-                                                    v_ui, coalesce(v_name, ''), v_q::text);
+            v_notes := v_notes || pg_catalog.format('terms used: %s%s; query: %s',
+                                                    v_ui,
+                                                    CASE WHEN coalesce(v_name, '') = '' THEN ''
+                                                         ELSE ' ' || v_name END,
+                                                    v_q::text);
             IF pg_catalog.cardinality(v_here) > 0 THEN
                 v_added := v_added || pg_catalog.jsonb_build_object(v_ui, pg_catalog.to_jsonb(v_here));
                 v_notes := v_notes || pg_catalog.format('narrower added to %s: %s',

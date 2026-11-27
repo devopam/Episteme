@@ -187,7 +187,20 @@ def test_search_terms_calls_descriptor_tsquery():
         "\n        v_q := episteme_api_internal.descriptor_tsquery(v_ui);\n", "\n"
     )
     strip = re.compile(r"^    v_(term|one|seen)\s.*\n", re.M)
-    assert strip.sub("", old_rest) == new_rest
+    # The one change outside the loop: the `terms used` note (no stray space).
+    old_note = (
+        "pg_catalog.format('terms used: %s %s; query: %s',\n"
+        "                                        v_ui, coalesce(v_name, ''), v_q::text);"
+    )
+    new_note = (
+        "pg_catalog.format('terms used: %s%s; query: %s',\n"
+        "                                        v_ui,\n"
+        "                                        CASE WHEN coalesce(v_name, '') = '' THEN ''\n"
+        "                                             ELSE ' ' || v_name END,\n"
+        "                                        v_q::text);"
+    )
+    assert old_note in old_rest and new_note in new_rest
+    assert strip.sub("", old_rest).replace(old_note, new_note) == new_rest
 
 
 def test_bm25_chunks_shape():
@@ -297,7 +310,7 @@ def test_search_passages_note_texts():
         "'unknown descriptor: '",
         "'at most %s descriptors per search'",
         "'no descriptors given'",
-        "'terms used: %s %s; query: %s'",
+        "'terms used: %s%s; query: %s'",
     ):
         assert piece in body, piece
     # Ties: article_id then ord.
@@ -377,3 +390,13 @@ def test_0019_idempotent(pg_conn):
     for family in _NEW_FAMILIES:
         assert rows[family] == config.API_RESULT_LIMITS[family], family
     assert "default_text_search_config=pg_catalog.english" in settings
+
+
+def test_terms_used_note_has_no_stray_space():
+    """A descriptor without a name row gives `terms used: <UI>; query: ...`, with no space
+    before the semicolon (the name part, with its leading space, is dropped)."""
+    for name in ("episteme_api_internal.search_terms", "episteme_api.search_passages"):
+        body = _functions(_MIGRATION)[name]
+        assert "'terms used: %s %s; query: %s'" not in body, name
+        assert "'terms used: %s%s; query: %s'" in body, name
+        assert "' ' || v_name" in body, name
