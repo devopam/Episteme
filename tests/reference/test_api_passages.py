@@ -57,6 +57,7 @@ _PASSAGES = [
     ("pmcid:PMC9", 1, "Body", "paragraph", "Velq37 morandite and velq38 morandite again."),
     ("pmcid:PMC9", 2, "Body", "paragraph", "Morandite alone, without the prefix word."),
     ("pmcid:PMC9", 3, "Body", "paragraph", "Velq21 is named here without the other word."),
+    ("pmcid:PMC9", 4, "Body", "paragraph", "Flurbinex was not used in these samples."),
     ("pmcid:PMC8", 0, "Body", "paragraph", "A velq39 morandite case."),
 ]
 # (pmcid, pmid, title)
@@ -653,5 +654,15 @@ def test_search_passages_over_64_operands_same_rows_as_reference(db):
     db.rollback()
     assert out["provenance"]["query"] == whole
     assert len(chunks) == 2
+    # Two descriptors, several chunks, the article-level AND: PMC9 names _BIG in one
+    # passage and _B in another (passes); PMC8 names _BIG only (fails).
+    both = _call(db, [_BIG, _B])
+    assert both["provenance"]["index_chunks"] >= 2
+    assert _ids(both, "full_text") == ["pmcid:PMC9"]
+    rows = {
+        r["ord"]: r["matched_descriptors"] for r in both["rows"] if r["article_id"] == "pmcid:PMC9"
+    }
+    assert rows == {0: [_BIG], 1: [_BIG], 4: [_B]}
+    assert both == _call(db, [_BIG, _B])
     for plan in plans:
         assert "Index Scan using article_passage_bm25_idx" in plan, plan

@@ -3643,7 +3643,7 @@ DECLARE
     v_c_ords    int[];
     v_c_scores  float8[];
     v_full_scan boolean;
-    r           record;
+    v_r         record;
 BEGIN
     v_settings := pg_catalog.jsonb_build_object(
         'bm25_candidates', v_cands,
@@ -3698,12 +3698,12 @@ BEGIN
                 v_term_uis := v_term_uis || v_ui;
             END IF;
             -- The OR-branches of the BM25 filter: the term queries of the descriptor.
-            FOR r IN
+            FOR v_r IN
                 SELECT d.query
                   FROM episteme_api_internal.descriptor_term_queries(v_ui) AS d
                  ORDER BY d.n
             LOOP
-                v_br := v_br || r.query;
+                v_br := v_br || v_r.query;
                 v_br_ui := v_br_ui || v_ui;
             END LOOP;
             v_here := ARRAY[]::text[];
@@ -3725,12 +3725,12 @@ BEGIN
                     v_qc := episteme_api_internal.descriptor_tsquery(v_child);
                     CONTINUE WHEN v_qc IS NULL;
                     v_q := v_q || v_qc;
-                    FOR r IN
+                    FOR v_r IN
                         SELECT d.query
                           FROM episteme_api_internal.descriptor_term_queries(v_child) AS d
                          ORDER BY d.n
                     LOOP
-                        v_br := v_br || r.query;
+                        v_br := v_br || v_r.query;
                         v_br_ui := v_br_ui || v_child;
                     END LOOP;
                     v_n_added := v_n_added + 1;
@@ -3764,8 +3764,8 @@ BEGIN
             EXIT work;
         END IF;
 
-        FOR k IN 1 .. pg_catalog.cardinality(v_qs) LOOP
-            v_q_any := CASE WHEN v_q_any IS NULL THEN v_qs[k] ELSE v_q_any || v_qs[k] END;
+        FOR qn IN 1 .. pg_catalog.cardinality(v_qs) LOOP
+            v_q_any := CASE WHEN v_q_any IS NULL THEN v_qs[qn] ELSE v_q_any || v_qs[qn] END;
         END LOOP;
         SELECT pg_catalog.string_agg(w.word, ' ' ORDER BY w.word COLLATE "C") INTO v_rank
           FROM (SELECT pg_catalog.min(x.word COLLATE "C") AS word
@@ -3785,19 +3785,19 @@ BEGIN
         -- term query that alone has more than 64 operands (not searched, noted). Each
         -- chunk gives its first passage_scan rows by the same ranking; the first
         -- passage_scan of their union are the first passage_scan of the whole filter.
-        FOR r IN
+        FOR v_r IN
             SELECT c.chunk, c.branch, c.query
               FROM episteme_api_internal.bm25_chunks(v_br) AS c
              ORDER BY c.chunk, c.branch
         LOOP
-            IF r.chunk = 0 THEN
-                IF NOT (v_br_ui[r.branch] = ANY (v_big)) THEN
-                    v_big := v_big || v_br_ui[r.branch];
+            IF v_r.chunk = 0 THEN
+                IF NOT (v_br_ui[v_r.branch] = ANY (v_big)) THEN
+                    v_big := v_big || v_br_ui[v_r.branch];
                     v_notes := v_notes || pg_catalog.format(
-                        'not searched: a term of %s has more than 64 words', v_br_ui[r.branch]);
+                        'not searched: a term of %s has more than 64 words', v_br_ui[v_r.branch]);
                 END IF;
             ELSE
-                v_chunks := v_chunks || r.query;
+                v_chunks := v_chunks || v_r.query;
             END IF;
         END LOOP;
 

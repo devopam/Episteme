@@ -220,6 +220,68 @@ def test_search_passages_scans_per_chunk():
     assert "'not searched: a term of %s has more than 64 words'" in body
 
 
+def _declared(body: str) -> set[str]:
+    """The PL/pgSQL variables of a body (its DECLARE block) and its integer FOR loops."""
+    names: set[str] = set()
+    if "DECLARE" in body:
+        block = body.split("DECLARE", 1)[1].split("\nBEGIN", 1)[0]
+        names |= set(re.findall(r"^\s+(\w+)\s", block, re.M))
+    names |= set(re.findall(r"\bFOR (\w+) IN\b", body))
+    return names
+
+
+def _sql_names(body: str) -> set[str]:
+    """CTE names and table or column aliases of the SQL in a body."""
+    names = set(re.findall(r"(?:WITH|,)\s+(\w+) AS \(", body))
+    names |= set(re.findall(r"\bAS (\w+)\b", body))
+    names |= set(re.findall(r"\) (\w+)\b(?! AS)", body))
+    names |= set(re.findall(r"\b(?:FROM|JOIN) [\w.]+ (\w+)\b", body))
+    return names
+
+
+_SQL_WORDS = {
+    "ON",
+    "WHERE",
+    "ORDER",
+    "GROUP",
+    "LIMIT",
+    "CROSS",
+    "LEFT",
+    "JOIN",
+    "OFFSET",
+    "WITH",
+    "THEN",
+    "ELSE",
+    "END",
+    "AND",
+    "OR",
+    "LOOP",
+    "INTO",
+    "FROM",
+    "IS",
+    "true",
+    "false",
+    "text",
+    "int",
+    "tsquery",
+    "jsonb",
+    "boolean",
+    "real",
+}
+
+
+def test_0019_variables_do_not_shadow_sql_names():
+    """A PL/pgSQL variable named like a CTE or an alias of the SQL in the same body
+    captures the qualified references (round-3 failure: the loop record r hid the CTE r:
+    'record "r" has no field "article_id"')."""
+    for name, text in _functions(_MIGRATION).items():
+        body = _body(text)
+        if "LANGUAGE plpgsql" not in _header(text):
+            continue
+        clash = (_declared(body) & _sql_names(body)) - _SQL_WORDS
+        assert clash == set(), (name, sorted(clash))
+
+
 def test_search_passages_note_texts():
     body = _body(_functions(_MIGRATION)["episteme_api.search_passages"])
     for piece in (
