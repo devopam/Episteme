@@ -3408,6 +3408,10 @@ $$;
 --   * Absorption: a branch B is dropped when another branch A has only '&' operators,
 --     every lexeme of A is in B, and B has no '|' or '!' (B then implies A). Of two '&'
 --     branches with the same lexemes, the one with the smaller text (COLLATE "C") stays.
+--     An absorber has at most 64 operands (it is searched); a branch with a prefix (:*)
+--     or weighted lexeme neither absorbs nor is absorbed (websearch_to_tsquery gives
+--     none). Such lexemes count as operands here (pg_textsearch does not count them:
+--     the chunks are then smaller than needed, never larger).
 --   * Chunks: the kept branches in text order (COLLATE "C"), filled up to 64 operands:
 --     rows chunk = 1, 2, ..., branch NULL, query the OR of the chunk, operands its count.
 --   * A branch with more than 64 operands fits no chunk: one row chunk 0, branch its
@@ -3446,14 +3450,16 @@ BEGIN
         ), g AS (
             SELECT f.k, f.q, f.t, f.lex, f.ops,
                    f.rest !~ '[|!<]' AS pure,
-                   f.rest !~ '[|!]' AS conj
+                   f.rest !~ '[|!]' AS conj,
+                   f.rest !~ ':' AS plain
               FROM f
         )
         SELECT g.k, g.q, g.t, g.ops
           FROM g
          WHERE NOT EXISTS (
                SELECT 1 FROM g a
-                WHERE a.pure AND g.conj AND a.t <> g.t AND a.lex <@ g.lex
+                WHERE a.pure AND g.conj AND a.plain AND g.plain AND a.ops <= c_max
+                  AND a.t <> g.t AND a.lex <@ g.lex
                   AND (NOT (g.lex <@ a.lex) OR NOT g.pure
                        OR a.t COLLATE "C" < g.t COLLATE "C"))
          ORDER BY g.t COLLATE "C"
@@ -3868,7 +3874,9 @@ BEGIN
                          ORDER BY pg_catalog.max(u.sc) DESC, u.a COLLATE "C", u.o
                          LIMIT v_scan) s;
             END IF;
-            IF v_full_scan THEN
+            -- A full chunk, or a merged union that the merge LIMIT cut: one scan of q_any
+            -- would have returned a full set.
+            IF v_full_scan OR coalesce(pg_catalog.cardinality(v_ids), 0) >= v_scan THEN
                 v_capped := v_capped || pg_catalog.format('capped: first %s passages by BM25', v_scan);
             END IF;
             IF coalesce(pg_catalog.cardinality(v_ids), 0) > 0 THEN
@@ -3998,7 +4006,7 @@ BEGIN
                          ORDER BY pg_catalog.max(u.sc) DESC, u.a COLLATE "C"
                          LIMIT v_scan) s;
             END IF;
-            IF v_full_scan THEN
+            IF v_full_scan OR coalesce(pg_catalog.cardinality(v_ids), 0) >= v_scan THEN
                 v_capped := v_capped || pg_catalog.format('capped: first %s abstracts by BM25', v_scan);
             END IF;
             IF coalesce(pg_catalog.cardinality(v_ids), 0) > 0 THEN

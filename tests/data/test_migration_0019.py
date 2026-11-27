@@ -201,7 +201,9 @@ def test_bm25_chunks_shape():
     assert "c_max  constant int := 64;" in body
     assert "c_lex  constant text := '''(?:[^'']|'''')*''';" in body
     assert "f.rest !~ '[|!<]' AS pure" in body and "f.rest !~ '[|!]' AS conj" in body
-    assert "a.pure AND g.conj AND a.t <> g.t AND a.lex <@ g.lex" in body
+    assert "f.rest !~ ':' AS plain" in body
+    assert "a.pure AND g.conj AND a.plain AND g.plain AND a.ops <= c_max" in body
+    assert "AND a.t <> g.t AND a.lex <@ g.lex" in body
     assert 'ORDER BY g.t COLLATE "C"' in body
     assert "IF r.ops > c_max THEN" in body and "v_ops + r.ops > c_max" in body
     assert not re.search(r"\bepisteme\.[a-z]", body)
@@ -218,6 +220,8 @@ def test_search_passages_scans_per_chunk():
     assert "'query', v_q_any::text" in body
     assert "'index_chunks', pg_catalog.cardinality(v_chunks)" in body
     assert "'not searched: a term of %s has more than 64 words'" in body
+    # The capped note also covers a merged union cut by the merge LIMIT.
+    assert body.count("IF v_full_scan OR coalesce(pg_catalog.cardinality(v_ids), 0) >= v_scan") == 2
 
 
 def _declared(body: str) -> set[str]:

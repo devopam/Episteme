@@ -666,3 +666,38 @@ def test_search_passages_over_64_operands_same_rows_as_reference(db):
     assert both == _call(db, [_BIG, _B])
     for plan in plans:
         assert "Index Scan using article_passage_bm25_idx" in plan, plan
+
+
+def test_search_passages_capped_after_chunk_merge(db):
+    """_BIG's chunks match 1 and 2 passages: each below passage_scan 3, their union 3.
+    One scan of the whole query would return a full set of 3, so the capped note is
+    given; with passage_scan 4 it is not."""
+    _set_limit(db, "passage_scan", 3)
+    try:
+        capped = _call(db, [_BIG])
+    finally:
+        api_settings.sync(db)
+    assert capped["provenance"]["index_chunks"] == 2
+    assert "capped: first 3 passages by BM25" in capped["notes"]
+    assert len([r for r in capped["rows"] if r["tier"] == "full_text"]) == 3
+    _set_limit(db, "passage_scan", 4)
+    try:
+        roomy = _call(db, [_BIG])
+    finally:
+        api_settings.sync(db)
+    assert not [n for n in roomy["notes"] if n.startswith("capped: first")]
+
+
+def test_bm25_chunks_absorber_guards(seeded):
+    """An absorber with more than 64 operands (it is not searched) and a prefix or
+    weighted branch do not absorb; a prefix branch is not absorbed either."""
+    small = "'a' & 'b' & 'c'"
+    big = " & ".join(["'a'"] * 65)  # 65 operands, lexemes {a}
+    rows = _chunks(seeded, [big, small])
+    assert [(r[0], r[3]) for r in rows] == [(0, 65), (1, 3)]
+    rows = _chunks(seeded, ["'a':* & 'b'", "'a' & 'b' & 'c'"])
+    assert [r[3] for r in rows] == [5]
+    rows = _chunks(seeded, ["'a' & 'b'", "'a' & 'b':* & 'c'"])
+    assert [r[3] for r in rows] == [5]
+    rows = _chunks(seeded, ["'a':B & 'b'", "'a' & 'b' & 'c'"])
+    assert [r[3] for r in rows] == [5]
