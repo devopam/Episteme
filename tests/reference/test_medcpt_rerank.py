@@ -29,8 +29,10 @@ class FakeModel:
         return type("Out", (), {"logits": inputs["input_ids"]})()
 
 
-def _batch(monkeypatch, size):
-    fake = type("S", (), {"medcpt_batch": size, "medcpt_threads": 1})()
+def _batch(monkeypatch, size, max_tokens=256):
+    fake = type(
+        "S", (), {"medcpt_batch": size, "medcpt_threads": 1, "rerank_max_tokens": max_tokens}
+    )()
     monkeypatch.setattr(config, "get_settings", lambda: fake)
 
 
@@ -39,14 +41,15 @@ def _scorer():
     return CrossEncoderScorer(tok, model, "m", "r"), tok, model
 
 
-def test_score_keeps_order():
+def test_score_keeps_order(monkeypatch):
+    _batch(monkeypatch, 32, max_tokens=123)
     scorer, tok, _ = _scorer()
     out = scorer.score("q", ["aaa", "a", "aa"])
     assert out == [3.0, 1.0, 2.0]
     (questions, passages), kw = tok.calls[0]
     assert questions == ["q", "q", "q"] and passages == ["aaa", "a", "aa"]
     assert kw["truncation"] == "only_second"
-    assert kw["max_length"] == 512
+    assert kw["max_length"] == 123  # the rerank_max_tokens setting
 
 
 def test_attributes():
@@ -108,3 +111,59 @@ def test_download_cross_fetches_pinned_revision(monkeypatch, capsys):
     assert seen == [
         {"repo_id": config.MEDCPT_CROSS_MODEL, "revision": config.MEDCPT_CROSS_REVISION}
     ]
+
+
+def test_load_is_offline(monkeypatch):
+    # The load passes local_files_only and use_safetensors=False, and runs inside
+    # config.hf_offline_load(): no Hub call, no safetensors auto-conversion thread.
+    import os
+
+    from episteme.reference import medcpt_rerank
+
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("DISABLE_SAFETENSORS_CONVERSION", raising=False)
+    seen: list[tuple[str, tuple, dict, dict]] = []
+
+    def recorder(name):
+        def from_pretrained(*args, **kwargs):
+            env = {k: os.environ.get(k) for k in config.HF_OFFLINE_LOAD_ENV}
+            seen.append((name, args, kwargs, env))
+            return FakeTokenizer() if name == "tokenizer" else FakeModel()
+
+        return from_pretrained
+
+    monkeypatch.setattr(medcpt_rerank.AutoTokenizer, "from_pretrained", recorder("tokenizer"))
+    monkeypatch.setattr(
+        medcpt_rerank.AutoModelForSequenceClassification, "from_pretrained", recorder("model")
+    )
+    scorer = CrossEncoderScorer.load()
+    assert (scorer.model, scorer.revision) == (
+        config.MEDCPT_CROSS_MODEL,
+        config.MEDCPT_CROSS_REVISION,
+    )
+    offline = {"HF_HUB_OFFLINE": "1", "DISABLE_SAFETENSORS_CONVERSION": "1"}
+    (tname, targs, tkw, tenv), (mname, margs, mkw, menv) = seen
+    assert (tname, mname) == ("tokenizer", "model")
+    assert targs == margs == (config.MEDCPT_CROSS_MODEL,)
+    assert tkw == {"revision": config.MEDCPT_CROSS_REVISION, "local_files_only": True}
+    assert mkw == {
+        "revision": config.MEDCPT_CROSS_REVISION,
+        "local_files_only": True,
+        "use_safetensors": False,
+    }
+    assert tenv == menv == offline
+    # The previous environment is back after the load.
+    assert "HF_HUB_OFFLINE" not in os.environ
+    assert "DISABLE_SAFETENSORS_CONVERSION" not in os.environ
+
+
+def test_hf_offline_load_restores_previous_values(monkeypatch):
+    import os
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    monkeypatch.delenv("DISABLE_SAFETENSORS_CONVERSION", raising=False)
+    with config.hf_offline_load():
+        assert os.environ["HF_HUB_OFFLINE"] == "1"
+        assert os.environ["DISABLE_SAFETENSORS_CONVERSION"] == "1"
+    assert os.environ["HF_HUB_OFFLINE"] == "0"
+    assert "DISABLE_SAFETENSORS_CONVERSION" not in os.environ

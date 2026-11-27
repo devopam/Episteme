@@ -12,6 +12,8 @@ from __future__ import annotations
 import logging
 import math
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -175,12 +177,20 @@ MEDCPT_ARTICLE_REVISION = "d05a736da4bb84ee4057b7f7999485be6ed85465"
 # MedCPT cross-encoder (passage re-rank). Pinned revision; loaded from the local cache only.
 MEDCPT_CROSS_MODEL = "ncbi/MedCPT-Cross-Encoder"
 MEDCPT_CROSS_REVISION = "71caf65d4927987813984f54c284405a13fcca49"
-# Passage search: words per passage (EPISTEME_PASSAGE_MIN_WORDS / _MAX_WORDS), candidates
-# sent to the re-rank (EPISTEME_RERANK_MAX) and its time budget (EPISTEME_RERANK_BUDGET_MS).
+# Passage search: words per passage (EPISTEME_PASSAGE_MIN_WORDS / _MAX_WORDS), the top
+# BM25 candidates per tier that the cross-encoder re-ranks (EPISTEME_RERANK_MAX), the token
+# length of one (question, passage) pair (EPISTEME_RERANK_MAX_TOKENS) and the re-rank time
+# budget (EPISTEME_RERANK_BUDGET_MS). Owner decision 2026-11-27: top 10 at 256 tokens fits
+# the budget on the laptop CPU (about 3 pairs/s); raise them on faster hardware.
 DEFAULT_PASSAGE_MIN_WORDS = 20
 DEFAULT_PASSAGE_MAX_WORDS = 300
-DEFAULT_RERANK_MAX = 200
+DEFAULT_RERANK_MAX = 10
+DEFAULT_RERANK_MAX_TOKENS = 256
 DEFAULT_RERANK_BUDGET_MS = 8000
+# Environment of a Hugging Face model load from the local cache: offline mode, and no
+# safetensors auto-conversion (transformers otherwise starts a thread that contacts the
+# Hub for a .bin-only snapshot, even with local_files_only).
+HF_OFFLINE_LOAD_ENV = {"HF_HUB_OFFLINE": "1", "DISABLE_SAFETENSORS_CONVERSION": "1"}
 # Bake-off candidate (MIT licence). Symmetric model: one id and revision for both sides.
 BGE_BASE_MODEL = "BAAI/bge-base-en-v1.5"
 BGE_BASE_REVISION = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
@@ -712,6 +722,7 @@ class Settings:
     passage_min_words: int = DEFAULT_PASSAGE_MIN_WORDS
     passage_max_words: int = DEFAULT_PASSAGE_MAX_WORDS
     rerank_max: int = DEFAULT_RERANK_MAX
+    rerank_max_tokens: int = DEFAULT_RERANK_MAX_TOKENS
     rerank_budget_ms: int = DEFAULT_RERANK_BUDGET_MS
     harness_max_candidates: int = DEFAULT_HARNESS_MAX_CANDIDATES
     harness_request_timeout_s: int = DEFAULT_HARNESS_REQUEST_TIMEOUT_S
@@ -735,6 +746,24 @@ class Settings:
             f"host={self.pg_host} port={self.pg_port} dbname={self.pg_database} "
             f"user={self.pg_user} password={self.pg_password}"
         )
+
+
+@contextmanager
+def hf_offline_load() -> Iterator[None]:
+    """Set ``HF_OFFLINE_LOAD_ENV`` for the duration of a model load from the local
+    cache, then restore the previous values. ``HF_HUB_OFFLINE`` reaches code that reads
+    it at call time; ``DISABLE_SAFETENSORS_CONVERSION`` stops the transformers
+    auto-conversion thread (it is read at call time)."""
+    saved = {k: os.environ.get(k) for k in HF_OFFLINE_LOAD_ENV}
+    os.environ.update(HF_OFFLINE_LOAD_ENV)
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 @lru_cache(maxsize=1)
@@ -1009,6 +1038,9 @@ def get_settings() -> Settings:
             "EPISTEME_PASSAGE_MAX_WORDS", DEFAULT_PASSAGE_MAX_WORDS
         ),
         rerank_max=_get_positive_int("EPISTEME_RERANK_MAX", DEFAULT_RERANK_MAX),
+        rerank_max_tokens=_get_positive_int(
+            "EPISTEME_RERANK_MAX_TOKENS", DEFAULT_RERANK_MAX_TOKENS
+        ),
         rerank_budget_ms=_get_positive_int("EPISTEME_RERANK_BUDGET_MS", DEFAULT_RERANK_BUDGET_MS),
         harness_max_tool_calls=_get_positive_int_or_default(
             "EPISTEME_HARNESS_MAX_TOOL_CALLS", DEFAULT_HARNESS_MAX_TOOL_CALLS

@@ -1,8 +1,11 @@
 """MedCPT cross-encoder (NCBI): scores (question, passage) pairs for passage re-rank.
 
-Construction never downloads: the model loads from the local Hugging Face cache at a
-pinned revision. Only ``medcpt.download_models("cross")`` downloads. The score is the
-single logit of the model; a higher score means a more relevant passage.
+Construction never downloads or contacts the Hub: the model loads from the local Hugging
+Face cache at a pinned revision (``local_files_only``, ``use_safetensors=False`` because the
+snapshot has ``pytorch_model.bin`` only, and ``config.hf_offline_load()`` so transformers
+starts no safetensors auto-conversion). Only ``medcpt.download_models("cross")``
+downloads. The score is the single logit of the model; a higher score means a more
+relevant passage. A pair is cut to ``rerank_max_tokens`` tokens (the passage side).
 """
 
 from __future__ import annotations
@@ -15,8 +18,6 @@ import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from episteme import config
-
-MAX_LENGTH = 512
 
 
 class CrossEncoderScorer:
@@ -32,12 +33,13 @@ class CrossEncoderScorer:
     def load(cls) -> CrossEncoderScorer:
         model_id, revision = config.MEDCPT_CROSS_MODEL, config.MEDCPT_CROSS_REVISION
         try:
-            tokenizer = AutoTokenizer.from_pretrained(
-                model_id, revision=revision, local_files_only=True
-            )
-            model = AutoModelForSequenceClassification.from_pretrained(
-                model_id, revision=revision, local_files_only=True
-            )
+            with config.hf_offline_load():
+                tokenizer = AutoTokenizer.from_pretrained(
+                    model_id, revision=revision, local_files_only=True
+                )
+                model = AutoModelForSequenceClassification.from_pretrained(
+                    model_id, revision=revision, local_files_only=True, use_safetensors=False
+                )
         except OSError as exc:
             raise RuntimeError(
                 f"model {model_id}@{revision} is not in the Hugging Face cache; run "
@@ -47,14 +49,15 @@ class CrossEncoderScorer:
         return cls(tokenizer, model, model_id, revision)
 
     def _score_batch(self, question: str, passages: list[str]) -> list[float]:
-        torch.set_num_threads(config.get_settings().medcpt_threads)
+        settings = config.get_settings()
+        torch.set_num_threads(settings.medcpt_threads)
         with torch.no_grad():
             enc = self._tokenizer(
                 [question] * len(passages),
                 passages,
                 truncation="only_second",
                 padding=True,
-                max_length=MAX_LENGTH,
+                max_length=settings.rerank_max_tokens,
                 return_tensors="pt",
             )
             logits = self._model(**enc).logits

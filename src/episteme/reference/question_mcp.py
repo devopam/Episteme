@@ -13,10 +13,11 @@ Tools (stdio):
 * ``search_passages(confirmation_id, include_narrower, max_articles)`` uses the terms the
   person accepted for that id (kept in memory by ``search_confirmed``; a restart forgets
   them: ``not_confirmed``). It calls ``episteme_api.search_passages`` (BM25 candidates,
-  two strict tiers) and re-ranks the first ``rerank_max`` candidates of each tier against
-  the question with the MedCPT cross-encoder (loaded on first use) within one
-  ``rerank_budget_ms``; a late batch gives the BM25 order for all of them (both tiers) and
-  the note ``not reranked: budget``.
+  two strict tiers). In each tier the top ``rerank_max`` candidates by BM25 are re-ranked
+  against the question with the MedCPT cross-encoder (loaded on first use, outside the
+  budget; pairs cut to ``rerank_max_tokens``); the rest of the tier follows in BM25 order.
+  One ``rerank_budget_ms`` covers both tiers; a late batch gives the BM25 order for the
+  whole result and the note ``not reranked: budget``.
 
 Every MedCPT suggestion carries its basis: ``model`` and ``model_revision`` (the
 document-side revision stored with the vectors), ``score`` and ``mesh_release``. Exact terms
@@ -60,7 +61,7 @@ from mcp.server.mcpserver.resolve import Elicit
 from pydantic import BaseModel, Field, create_model
 
 from episteme import config
-from episteme.reference.passage_results import order_results
+from episteme.reference.passage_results import TIERS, bm25_key, order_results
 
 _LOG = logging.getLogger(__name__)
 
@@ -367,6 +368,7 @@ class QuestionService:
         self._scorer_factory = scorer_factory
         self._scorer: Any = None
         self._scorer_lock = threading.Lock()
+        self._score_lock = threading.Lock()  # one scoring call at a time
         self._clock = clock  # the re-rank deadline only (timings use perf_counter)
         self._settings = settings
         self._limits = limits
@@ -667,15 +669,19 @@ class QuestionService:
         after its confirmation checks.
 
         Calls ``episteme_api.search_passages``; a ``not run:`` note gives status
-        ``not_run`` and no articles. Else the first ``rerank_max`` candidates of EACH tier
-        (full-text, abstract; each in BM25 order) are kept, the rest of a tier dropped
-        with the note ``capped: rerank_max <n> (<tier>)`` (never a mix of cross-encoder
-        and BM25 scores in one ordering). The cross-encoder scores both tiers against
-        ``question`` in one call under one ``rerank_budget_ms``; when a batch would start
-        after it, every candidate of both tiers keeps its BM25 score and the note
-        ``not reranked: budget`` is added. Returns
-        ``{status, articles, provenance, stats}``; ``stats`` (counts and timings) is for
-        the log only, so the result itself stays repeatable."""
+        ``not_run`` and no articles. Else, in each tier (full-text, abstract), the top
+        ``rerank_max`` candidates by BM25 are scored against ``question`` by the
+        cross-encoder (pairs cut to ``rerank_max_tokens`` tokens) and re-ordered by that
+        score; the other candidates of the tier follow in BM25 order (owner decision
+        2026-11-27; ``order_results``). Both tiers are scored in one call under one
+        ``rerank_budget_ms``; when a batch would start after the deadline, the whole
+        result (both tiers) is in BM25 order with the note ``not reranked: budget``,
+        never a partial re-rank. The deadline starts after the scorer is loaded and the
+        scoring lock is held: the model load of the first call is outside the budget.
+        Scoring calls are serialized (concurrent tool calls share the tokenizer, and
+        ``torch.set_num_threads`` is process-wide). Returns ``{status, articles,
+        provenance, stats}``; ``stats`` (counts and timings) is for the log only, so the
+        result itself stays repeatable."""
         limits = self._limits()
         ppa_default, _ = limits["passages_per_article"]
         ma_default, ma_cap = limits["max_articles"]
@@ -689,6 +695,7 @@ class QuestionService:
             notes_extra.append(f"capped: max_articles {ma_cap}")
         settings = self._settings()
         rerank_max = settings.rerank_max
+        max_tokens = settings.rerank_max_tokens
         budget_ms = settings.rerank_budget_ms
 
         t0 = time.perf_counter()
@@ -699,37 +706,39 @@ class QuestionService:
         sql_prov = dict(envelope.get("provenance") or {})
 
         not_run = any(n.startswith(NOT_RUN_PREFIXES) for n in notes)
-        candidates = 0 if not_run else len(rows)
         if not_run:
             rows = []
-        # Ruling R1b: rerank_max per tier, each tier in its SQL (BM25) order. The tiers
-        # stay strictly ordered, so cross-encoder scores are compared within a tier only.
-        kept: list[dict[str, Any]] = []
-        for tier in ("full_text", "abstract"):
-            tier_rows = [r for r in rows if r.get("tier") == tier]
-            if len(tier_rows) > rerank_max:
-                tier_rows = tier_rows[:rerank_max]
-                notes_extra.append(f"capped: rerank_max {rerank_max} ({tier})")
-            kept.extend(tier_rows)
-        unknown = [r for r in rows if r.get("tier") not in ("full_text", "abstract")]
+        unknown = [r for r in rows if r.get("tier") not in TIERS]
         if unknown:
             raise RuntimeError(f"search_passages returned an unknown tier: {unknown[0]['tier']}")
-        rows = kept
-
-        scores: list[float] | None = None
-        rerank_ms = 0.0
-        if rows:
-            scorer = self._get_scorer()
-            t1 = time.perf_counter()
-            deadline = self._clock() + budget_ms / 1000.0
-            scores = scorer.score_batches(
-                question, [r["text"] for r in rows], deadline, clock=self._clock
+        # The top rerank_max of each tier by BM25 (the SQL order) are scored.
+        top: list[int] = []
+        for tier in TIERS:
+            idx = sorted(
+                (i for i, r in enumerate(rows) if r["tier"] == tier),
+                key=lambda i: bm25_key(rows[i]),
             )
-            rerank_ms = round((time.perf_counter() - t1) * 1000, 1)
-            if scores is None:
+            top.extend(idx[:rerank_max])
+
+        scores: list[float | None] | None = None
+        rerank_ms = 0.0
+        if top:
+            scorer = self._get_scorer()  # a first-call load is outside the budget
+            with self._score_lock:
+                t1 = time.perf_counter()
+                deadline = self._clock() + budget_ms / 1000.0
+                top_scores = scorer.score_batches(
+                    question, [rows[i]["text"] for i in top], deadline, clock=self._clock
+                )
+                rerank_ms = round((time.perf_counter() - t1) * 1000, 1)
+            if top_scores is None:
                 notes_extra.append("not reranked: budget")
-            elif len(scores) != len(rows):
-                raise RuntimeError(f"cross-encoder gave {len(scores)} scores for {len(rows)}")
+            elif len(top_scores) != len(top):
+                raise RuntimeError(f"cross-encoder gave {len(top_scores)} scores for {len(top)}")
+            else:
+                scores = [None] * len(rows)
+                for i, sc in zip(top, top_scores, strict=True):
+                    scores[i] = sc
         articles = order_results(
             rows,
             scores,
@@ -746,11 +755,14 @@ class QuestionService:
                 **dict(sql_prov.get("settings") or {}),
                 "include_narrower": include_narrower,
                 "rerank_max": rerank_max,
+                "rerank_max_tokens": max_tokens,
                 "rerank_budget_ms": budget_ms,
                 "passages_per_article": ppa_default,
                 "max_articles": max_articles,
             },
             "reranked": scores is not None,
+            "reranked_top": rerank_max,
+            "rerank_max_tokens": max_tokens,
             "rerank_model": rerank_model,
             "rerank_revision": rerank_revision,
             "notes": notes + notes_extra,
@@ -761,8 +773,8 @@ class QuestionService:
             "provenance": provenance,
             "stats": {
                 "counts": {
-                    "candidates": candidates,
-                    "scored": len(rows) if scores is not None else 0,
+                    "candidates": len(rows),
+                    "scored": len(top) if scores is not None else 0,
                     "articles": len(articles),
                 },
                 "timings_ms": {"sql": sql_ms, "rerank": rerank_ms},

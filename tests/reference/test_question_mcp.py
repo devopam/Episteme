@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -253,7 +255,9 @@ def _service(
         now=lambda: _NOW,
         scorer_factory=scorer_factory,
         clock=clock or FakeClock(),
-        settings=lambda: SimpleNamespace(rerank_max=rerank_max, rerank_budget_ms=budget_ms),
+        settings=lambda: SimpleNamespace(
+            rerank_max=rerank_max, rerank_max_tokens=256, rerank_budget_ms=budget_ms
+        ),
         limits=lambda: dict(_LIMITS),
     )
 
@@ -772,6 +776,8 @@ def test_search_passages_uses_accepted_terms_only(tmp_path):
     assert prov["releases"] == {"pmc": "pmc-2026-01", "pubmed": "pubmed-2026"}
     assert prov["notes"] == [_PASSAGE_QUERY_NOTE]
     assert prov["settings"]["rerank_max"] == 200
+    assert prov["settings"]["rerank_max_tokens"] == 256
+    assert (prov["reranked_top"], prov["rerank_max_tokens"]) == (200, 256)
     assert prov["settings"]["rerank_budget_ms"] == 8000
     assert prov["settings"]["passages_per_article"] == 3
     assert prov["settings"]["max_articles"] == 20
@@ -816,6 +822,7 @@ def test_rerank_budget_falls_back_whole(tmp_path):
     assert [a["article_id"] for a in out["articles"]] == ["PMC1", "PMC2", "PUB3"]
     assert [p["ord"] for p in out["articles"][0]["passages"]] == [1, 2]
     assert all(p["score"] == p["bm25_score"] for a in out["articles"] for p in a["passages"])
+    assert all(p["scored_by"] == "bm25" for a in out["articles"] for p in a["passages"])
     # One budget for both tiers: the abstract candidate was in the same scoring call.
     assert scorer.calls[0][1][-1] == "PUB3:0"
 
@@ -829,9 +836,9 @@ def test_rerank_deadline_is_budget_after_start(tmp_path):
 
 
 def test_rerank_max_caps_pairs(tmp_path):
-    # Controller ruling R1b: rerank_max applies per tier. The first rerank_max candidates
-    # of each tier (BM25 order) are scored and shown; the rest of each tier are dropped
-    # with a capped note naming the tier.
+    # Owner decision 2026-11-27: in each tier only the top rerank_max candidates by BM25
+    # are scored and re-ordered; the rest of the tier follows in BM25 order (not
+    # dropped). No capped note.
     scorer = FakeScorer()
     svc, db, cid = _confirmed(tmp_path, scorer=scorer, rerank_max=2)
     db.envelope = _envelope(
@@ -840,24 +847,39 @@ def test_rerank_max_caps_pairs(tmp_path):
             _passage("PMC2", 4, 7.0),
             _passage("PMC3", 9, 6.0),
             _passage("PUB4", 0, 30.0, tier="abstract"),
-            _passage("PUB5", 0, 20.0, tier="abstract"),
+            _passage("PUB5", 3, 20.0, tier="abstract"),
             _passage("PUB6", 0, 10.0, tier="abstract"),
         ]
     )
     out = svc.search_passages(cid)
     assert len(scorer.calls) == 1  # one deadline covers both tiers
     _, passages, _ = scorer.calls[0]
-    assert passages == ["PMC1:1", "PMC2:4", "PUB4:0", "PUB5:0"]
-    assert [a["article_id"] for a in out["articles"]] == ["PMC2", "PMC1", "PUB4", "PUB5"]
-    notes = out["provenance"]["notes"]
-    assert "capped: rerank_max 2 (full_text)" in notes
-    assert "capped: rerank_max 2 (abstract)" in notes
-    assert out["provenance"]["reranked"] is True
+    assert passages == ["PMC1:1", "PMC2:4", "PUB4:0", "PUB5:3"]
+    assert [a["article_id"] for a in out["articles"]] == [
+        "PMC2",
+        "PMC1",
+        "PMC3",
+        "PUB5",
+        "PUB4",
+        "PUB6",
+    ]
+    by = {a["article_id"]: a["passages"][0]["scored_by"] for a in out["articles"]}
+    assert by == {
+        "PMC2": "cross_encoder",
+        "PMC1": "cross_encoder",
+        "PMC3": "bm25",
+        "PUB5": "cross_encoder",
+        "PUB4": "cross_encoder",
+        "PUB6": "bm25",
+    }
+    prov = out["provenance"]
+    assert not any(n.startswith("capped: rerank_max") for n in prov["notes"])
+    assert (prov["reranked"], prov["reranked_top"], prov["rerank_max_tokens"]) == (True, 2, 256)
 
 
 def test_abstract_tier_survives_a_full_full_text_tier(tmp_path):
     # The full-text tier alone reaches rerank_max: the abstract tier is still scored and
-    # shown, after the full-text tier.
+    # shown after the full-text tier, and the full-text rest follows in BM25 order.
     scorer = FakeScorer()
     svc, _, cid = _confirmed(tmp_path, scorer=scorer, rerank_max=2)
     out = svc.search_passages(cid)
@@ -865,9 +887,46 @@ def test_abstract_tier_survives_a_full_full_text_tier(tmp_path):
     assert passages == ["PMC1:1", "PMC2:4", "PUB3:0"]
     assert [a["article_id"] for a in out["articles"]] == ["PMC2", "PMC1", "PUB3"]
     assert [a["tier"] for a in out["articles"]] == ["full_text", "full_text", "abstract"]
-    notes = out["provenance"]["notes"]
-    assert "capped: rerank_max 2 (full_text)" in notes
-    assert not any(n.startswith("capped: rerank_max 2 (abstract)") for n in notes)
+    assert [(p["ord"], p["scored_by"]) for p in out["articles"][1]["passages"]] == [
+        (1, "cross_encoder"),
+        (2, "bm25"),
+    ]
+    assert out["articles"][2]["passages"][0]["scored_by"] == "cross_encoder"
+
+
+class SlowScorer(FakeScorer):
+    """Records how many scoring calls run at the same time."""
+
+    def __init__(self):
+        super().__init__()
+        self.active = self.peak = 0
+        self.guard = threading.Lock()
+
+    def score_batches(self, question, passages, deadline, clock):
+        with self.guard:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        time.sleep(0.05)
+        try:
+            return super().score_batches(question, passages, deadline, clock)
+        finally:
+            with self.guard:
+                self.active -= 1
+
+
+def test_scoring_calls_are_serialized(tmp_path):
+    scorer = SlowScorer()
+    svc, _, cid = _confirmed(tmp_path, scorer=scorer)
+    results: list[dict] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(svc.search_passages(cid))) for _ in range(4)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(scorer.calls) == 4 and scorer.peak == 1
+    assert all(r == results[0] for r in results)
 
 
 def test_search_passages_log_line(tmp_path):

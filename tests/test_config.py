@@ -296,13 +296,15 @@ def test_no_wait_is_read(fresh_config):
 _PASSAGE_DEFAULTS = {
     "passage_min_words": 20,
     "passage_max_words": 300,
-    "rerank_max": 200,
+    "rerank_max": 10,
+    "rerank_max_tokens": 256,
     "rerank_budget_ms": 8000,
 }
 _PASSAGE_ENV = {
     "passage_min_words": "EPISTEME_PASSAGE_MIN_WORDS",
     "passage_max_words": "EPISTEME_PASSAGE_MAX_WORDS",
     "rerank_max": "EPISTEME_RERANK_MAX",
+    "rerank_max_tokens": "EPISTEME_RERANK_MAX_TOKENS",
     "rerank_budget_ms": "EPISTEME_RERANK_BUDGET_MS",
 }
 
