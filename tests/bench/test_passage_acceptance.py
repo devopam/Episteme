@@ -20,8 +20,16 @@ QUESTIONS = [
 
 def _article(i: int) -> dict:
     return {
-        "identifiers": {"pmid": str(i)},
+        "article_id": i,
+        "source": "pmc",
+        "pmid": str(i),
+        "pmcid": f"PMC{i}",
+        "doi": None,
+        "source_file": "f.xml",
         "title": f"Title {i}",
+        "journal": "J Test",
+        "year": 2020,
+        "license": "cc-by",
         "tier": "full_text",
         "passages": [
             {"section_path": f"Results > Sub{i}", "text": f"text {i}a", "score": 0.9},
@@ -59,6 +67,8 @@ def test_sheet_lists_top3_with_paths(tmp_path: Path) -> None:
         assert f"Title {i}" in sheet
         assert f"Results > Sub{i}" in sheet
         assert f"text {i}a" in sheet
+    assert "PMID 0 | PMC0 | J Test, 2020 | cc-by" in sheet
+    assert "()" not in sheet
     assert "Title 3" not in sheet
     assert "text 0b" not in sheet  # only the top passage
     # Expected UIs are the terms and the question is the re-rank text; two runs each.
@@ -83,3 +93,15 @@ def test_latency_fields_present(tmp_path: Path) -> None:
     assert row["reranked"] is True
     assert row["counts"]["candidates"] == 40
     assert row["repeat_ok"] is True
+
+
+def test_not_reranked_counts_only_questions_with_candidates(tmp_path: Path) -> None:
+    class Empty(FakeService):
+        def _search_passages_for(self, *a):
+            r = super()._search_passages_for(*a)
+            r["articles"] = []
+            r["provenance"]["reranked"] = False
+            r["stats"]["counts"]["candidates"] = 0
+            return r
+
+    assert pa.run(Empty(), QUESTIONS, tmp_path)["not_reranked"] == 0

@@ -32,7 +32,9 @@ from typing import Any
 
 from episteme import config
 
-DEFAULT_ACCEPTANCE = Path("tests/reference/data/question_terms_acceptance.json")
+DEFAULT_ACCEPTANCE = (
+    Path(__file__).resolve().parents[3] / "tests/reference/data/question_terms_acceptance.json"
+)
 TOP_ARTICLES = 3
 
 
@@ -42,6 +44,17 @@ def _call(service: Any, question: dict[str, Any]) -> tuple[dict[str, Any], float
         list(question["expected"]), question["question"], False, None
     )
     return result, round((time.perf_counter() - t0) * 1000, 1)
+
+
+def _article_line(art: dict[str, Any]) -> str:
+    journal = ", ".join(str(art[k]) for k in ("journal", "year") if art.get(k))
+    parts = [
+        f"PMID {art['pmid']}" if art.get("pmid") else "",
+        str(art.get("pmcid") or ""),
+        journal,
+        str(art.get("license") or ""),
+    ]
+    return " | ".join(p for p in parts if p)
 
 
 def _sheet_entry(q: dict[str, Any], result: dict[str, Any]) -> str:
@@ -54,8 +67,8 @@ def _sheet_entry(q: dict[str, Any], result: dict[str, Any]) -> str:
     if not articles:
         lines.append("No articles.")
     for rank, art in enumerate(articles[:TOP_ARTICLES], 1):
-        ids = ", ".join(f"{k} {v}" for k, v in (art.get("identifiers") or {}).items() if v)
-        lines.append(f"{rank}. {art.get('title')} ({ids}) [{art.get('tier')}]")
+        lines.append(f"{rank}. {art.get('title')} [{art.get('tier')}]")
+        lines.append(f"   - {_article_line(art)}")
         passages = art.get("passages") or []
         if passages:
             top = passages[0]
@@ -104,7 +117,9 @@ def run(
     summary = {
         "questions": rows,
         "repeat_failures": sum(1 for r in rows if not r["repeat_ok"]),
-        "not_reranked": sum(1 for r in rows if not r["reranked"]),
+        "not_reranked": sum(
+            1 for r in rows if (r["counts"] or {}).get("candidates") and r["reranked"] is False
+        ),
     }
     (out_dir / "sheet.md").write_text("\n".join(sheet), encoding="utf-8")
     (out_dir / "results.json").write_text(
