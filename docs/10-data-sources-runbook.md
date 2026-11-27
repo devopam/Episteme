@@ -117,7 +117,7 @@ Values are never shown in this document. Put them in `.env` (gitignored) or the 
 | `EPISTEME_API_READER_STATEMENT_TIMEOUT_S`, `EPISTEME_API_LIMIT_<FAMILY>`, `EPISTEME_FTS_LOCK_TIMEOUT_S` | Optional tunables of the SQL lookup API (section 5.19): the reader's `statement_timeout` (default 30 s, 0 = none), the row cap per function family (`<default>,<max>`), and the lock timeout of a full-text index build (default 0 = none). `api_settings sync` copies the first two into the database. |
 | `EPISTEME_QUESTION_LOG_DIR` | Optional. Directory of the search log of the `question_mcp` server (section 5.20.4). Default `<data root>/_question_log`. |
 | `EPISTEME_MEDCPT_THREADS`, `EPISTEME_MEDCPT_BATCH` | Optional tunables of the MedCPT encoders (section 5.20.3): torch threads (default 4) and texts per encoder batch (default 32). |
-| `EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS`, `EPISTEME_RERANK_MAX`, `EPISTEME_RERANK_MAX_TOKENS`, `EPISTEME_RERANK_BUDGET_MS`, `EPISTEME_BM25_MAINTENANCE_WORK_MEM` | Optional tunables of the passage search (section 5.21.8): words per passage (20, 300), the BM25 candidates that the cross-encoder scores for each tier (10), the pair length in tokens (256), the re-rank budget (8000 ms), and the memory of a BM25 build. |
+| `EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS`, `EPISTEME_RERANK_MAX`, `EPISTEME_RERANK_MAX_TOKENS`, `EPISTEME_RERANK_BUDGET_MS`, `EPISTEME_BM25_MAINTENANCE_WORK_MEM` | Optional tunables of the passage search (section 5.21.8): words per passage (20, 300), the BM25 candidates that the cross-encoder scores for each tier (10), the pair length in tokens (256), the re-rank budget (8000 ms), and the memory of a BM25 build (default `1GB`). |
 | `MCPG_ALTER_SYSTEM_ALLOWLIST` | Optional. Comma-separated settings the MCPg admin server may change (default: the section 2.4 settings plus `max_parallel_maintenance_workers`). `scripts/mcpg-episteme.sh` sets `MCPG_ALLOW_ALTER_SYSTEM` itself: on for `--admin`, off otherwise. |
 | `EPISTEME_DATA_ROOT` | Base of the three roots below (default `.`). |
 | `EPISTEME_RAW_ROOT`, `EPISTEME_PROCESSED_ROOT`, `EPISTEME_CORPUS_ROOT` | Default `<data root>/01_raw`, `<data root>/02_processed`, `<data root>/03_corpus`. |
@@ -2216,32 +2216,43 @@ Parts:
 
 #### 5.21.1 Build pg_textsearch on Windows (once)
 
-pg_textsearch 1.6.0 has no Windows build. The `pg19-amd64` asset of the release is a Linux `.deb`. Build from the source tag. Three local fixes are needed:
+pg_textsearch 1.6.0 has no Windows build. The `pg19-amd64` asset of the release is a Linux `.deb`. Build from the source tag. Two build faults need a local fix:
 
-1. Set `CL=/std:c17` in the MSVC build environment. The compiler needs it.
-2. The `Makefile.win` of the tag misses 6 objects: `build_merge`, `boolean`, `rls`, `graph_snapshot`, `compaction_job` and `injection`. Apply the patch `D:/episteme/_installers/pg_textsearch/makefile-win-objs.patch` before the build.
-3. Build with the patched `Makefile.win`, in an MSVC x64 prompt, against the PostgreSQL 19.0 install.
+1. MSVC needs `CL=/std:c17`.
+2. The `Makefile.win` of the tag misses 6 objects: `build_merge`, `boolean`, `rls`, `graph_snapshot`, `compaction_job` and `injection`. Apply the patch `D:/episteme/_installers/pg_textsearch/makefile-win-objs.patch` (the object list comes from the Unix `Makefile`).
+
+Build (verified on 2026-11-27): open a `cmd` window, run `vcvars64.bat` of Visual Studio 2022 Build Tools, then:
+
+```bat
+set "CL=/std:c17"
+set "PGROOT=C:\PostgreSQL\19.0\pgsql"
+cd <the pg_textsearch source folder>
+nmake /nologo /F Makefile.win all
+```
+
+Do not use `nmake install`. Install by hand (section 5.21.2 step 1).
 
 Report the two build faults to the upstream project later. Do not post them from this repository.
 
 #### 5.21.2 Install and load (superuser; the server restarts)
 
-1. **Install without overwrite.** Copy the built library, the `.control` file and the `.sql` files into the `lib` and `share/extension` folders of the PostgreSQL 19.0 install. Use a copy that does not replace an existing file (`cp -n`). The folders hold other extensions.
-2. **Set the preload list.** Use the list form:
+1. **Install without overwrite.** Copy `pg_textsearch.dll` to `<PGROOT>\lib`. Copy `pg_textsearch.control` and `sql\pg_textsearch--*.sql` to `<PGROOT>\share\extension`. Use a copy that does not replace an existing file (`cp -n`). The folders hold other extensions.
+2. **Read the preload list.** Run `SHOW shared_preload_libraries;`. Write down every entry.
+3. **Set the preload list.** Copy every entry of step 2 into the new list. Add `pg_textsearch`. Use the list form (the example shows `pg_stat_statements` only):
 
    ```sql
    ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements', 'pg_textsearch';
    ```
 
-   Warning: a single quoted string `'pg_stat_statements,pg_textsearch'` is one library name. The server then does not start. Keep every library that was in the list before.
-3. **Restart** the server. Check the log: no error for `pg_textsearch`.
-4. **Create the extension in each database**, as superuser: `CREATE EXTENSION pg_textsearch;` in `episteme_test` (done 2026-11-27) and in `episteme` (not yet). `src/episteme/data/db/extensions.sql` does it for a new database.
+   Warning: a single quoted string `'pg_stat_statements,pg_textsearch'` is one library name. The server then does not start. A library that you drop from the list breaks the server or a feature.
+4. **Restart** the server. Check the log: no error for `pg_textsearch`.
+5. **Create the extension in each database**, as superuser: `CREATE EXTENSION pg_textsearch;` in `episteme_test` (done 2026-11-27) and in `episteme` (not yet). `src/episteme/data/db/extensions.sql` also runs it, but only when a superuser runs the file and the library is preloaded; otherwise it prints a notice and skips it.
 
 #### 5.21.3 Migration 0019
 
 Confirm `server_version` is `19.x` first (section 2.2). Apply `0019_passages` alone, as `episteme_sys_admin`, the way section 5.20.1 step 1 does for 0018. It is not part of the section 2.3 loop. The file stops with `0019 needs the pg_textsearch extension` when the extension is absent. It is idempotent and light: the table is empty until `pmc passages` fills it.
 
-Then run the roles file as superuser and `api_settings sync` (section 5.19.1). Expect `25 limits`: 0019 adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`.
+Then run the roles file as superuser and `api_settings sync` (section 5.19.1) on each database (`episteme_test` and `episteme`). Expect `25 limits`: 0019 adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`.
 
 - Run `api_settings sync` after every rebuild of a `pubmed` partition. A rebuilt partition loses its column grants.
 - The `pg` tests reset `episteme_test`: the acceptance set is lost. Seed it again after a `pg` test run (section 5.21.7).
@@ -2272,7 +2283,7 @@ PGDATABASE=episteme_test python -m episteme.data.db.bm25_index build --target pu
 - Targets and index names: `passages` gives `episteme.article_passage_bm25_idx`; `pubmed_abstracts` gives `episteme.article_body_pubmed_abstract_bm25_idx`. Both use `WITH (text_config='english')`.
 - The build is `CREATE INDEX CONCURRENTLY` by default. `--no-concurrently` makes a plain build that blocks writes. `--force` builds although other statements run.
 - The tool needs free space of 2 times the table size on the disk of the server. As `episteme_sys_admin` it cannot read `data_directory`: the tool then asks for `--data-dir`. Pass `--data-dir E:/pgdata19`.
-- Memory for the build: `EPISTEME_BM25_MAINTENANCE_WORK_MEM`. Lock wait: `EPISTEME_FTS_LOCK_TIMEOUT_S`.
+- Memory for the build: `EPISTEME_BM25_MAINTENANCE_WORK_MEM` (default `1GB`). Lock wait: `EPISTEME_FTS_LOCK_TIMEOUT_S`.
 - A build that stops leaves an INVALID index. `status` shows it. Drop it, then build again.
 - Run `ANALYZE` on the table after a build.
 
@@ -2313,8 +2324,8 @@ Result of 2026-11-27, on the seeded set (48 descriptors; 7,537 PMC articles with
 | `EPISTEME_RERANK_MAX` | 10 | BM25 candidates that the cross-encoder scores, for each tier. The rest of the tier keeps the BM25 order |
 | `EPISTEME_RERANK_MAX_TOKENS` | 256 | Token length of one (question, passage) pair |
 | `EPISTEME_RERANK_BUDGET_MS` | 8000 | Time for the re-rank of both tiers. A batch that would start after it gives the BM25 order for the whole result and the note `not reranked: budget` |
-| `EPISTEME_BM25_MAINTENANCE_WORK_MEM` | unset | `maintenance_work_mem` of a BM25 build |
-| `EPISTEME_API_LIMIT_BM25_CANDIDATES`, `..._PASSAGE_SCAN`, `..._PASSAGES_PER_ARTICLE`, `..._MAX_ARTICLES`, `..._NARROWER_MAX` | 200, 2000, 3, 20, 50 | Result limits (`api_settings sync`) |
+| `EPISTEME_BM25_MAINTENANCE_WORK_MEM` | `1GB` | `maintenance_work_mem` of a BM25 build |
+| `EPISTEME_API_LIMIT_BM25_CANDIDATES`, `..._PASSAGE_SCAN`, `..._PASSAGES_PER_ARTICLE`, `..._MAX_ARTICLES`, `..._NARROWER_MAX` | `200,1000`, `2000,10000`, `3,10`, `20,100`, `50,200` | Result limits as `<default>,<max>` (`api_settings sync`) |
 
 Why 10 and 256: the cross-encoder runs at 2.0 pairs/s at 512 tokens, 2.9 at 256 and 6.0 at 128 on the laptop CPU (i7-10510U, 4 threads). Int8 dynamic quantization gave 4.4 pairs/s at 256 tokens, but only 8 of the top 10 stayed the same. It is not used. Raise `EPISTEME_RERANK_MAX` and `EPISTEME_RERANK_MAX_TOKENS` on faster hardware.
 
