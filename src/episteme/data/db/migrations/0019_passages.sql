@@ -65,25 +65,25 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE
 SET search_path = pg_catalog, pg_temp
 AS $$ SELECT coalesce(title, '') || ' ' || coalesce(abstract, '') $$;
 
--- The query of one MeSH descriptor (the 0018 search_terms loop, unchanged): the OR of
--- websearch_to_tsquery('english', term) over the name and the entry terms of every
--- concept, in term_norm order, each term cut at 1000 characters; a term that gives an
--- empty query or a query already in the OR is dropped. NULL when the descriptor has no
--- term or only stop-word terms.
-CREATE OR REPLACE FUNCTION episteme_api_internal.descriptor_tsquery(descriptor_ui text)
-RETURNS tsquery
+-- The term queries of one MeSH descriptor (the 0018 search_terms loop, unchanged), n = 1,
+-- 2, ... in order: websearch_to_tsquery('english', term) over the name and the entry terms
+-- of every concept, in term_norm order, each term cut at 1000 characters; a term that
+-- gives an empty query or a query already given is dropped. No row when the descriptor
+-- has no term or only stop-word terms.
+CREATE OR REPLACE FUNCTION episteme_api_internal.descriptor_term_queries(descriptor_ui text)
+RETURNS TABLE (n int, query tsquery)
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_term text;
     v_one  tsquery;
-    v_q    tsquery;
     v_seen text[] := ARRAY[]::text[];
 BEGIN
+    n := 0;
     FOR v_term IN
         SELECT t.term FROM episteme.mesh_term t
-         WHERE t.descriptor_ui = descriptor_tsquery.descriptor_ui
+         WHERE t.descriptor_ui = descriptor_term_queries.descriptor_ui
          ORDER BY t.term_norm COLLATE "C", t.term COLLATE "C"
     LOOP
         v_one := pg_catalog.websearch_to_tsquery(
@@ -92,9 +92,124 @@ BEGIN
                    OR pg_catalog.querytree(v_one) = 'T'
                    OR v_one::text = ANY (v_seen);
         v_seen := v_seen || v_one::text;
+        n := n + 1;
+        query := v_one;
+        RETURN NEXT;
+    END LOOP;
+END
+$$;
+
+-- The query of one MeSH descriptor: the OR of its term queries in order (the 0018
+-- search_terms query, unchanged). NULL when there is none.
+CREATE OR REPLACE FUNCTION episteme_api_internal.descriptor_tsquery(descriptor_ui text)
+RETURNS tsquery
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    v_one tsquery;
+    v_q   tsquery;
+BEGIN
+    FOR v_one IN
+        SELECT d.query
+          FROM episteme_api_internal.descriptor_term_queries(descriptor_tsquery.descriptor_ui) AS d
+         ORDER BY d.n
+    LOOP
         v_q := CASE WHEN v_q IS NULL THEN v_one ELSE v_q || v_one END;
     END LOOP;
     RETURN v_q;
+END
+$$;
+
+-- The OR-branches of a BM25 Boolean filter, in index-sized chunks. pg_textsearch 1.6.0
+-- plans no BM25 index scan for a tsquery with more than 64 exact operands
+-- (TP_BOOLEAN_MAX_EXACT_OPERANDS; every lexeme operand counts, repeats included): a
+-- larger filter becomes a sequential scan. The OR of the returned chunks matches exactly
+-- the rows that the OR of p_branches matches, less the oversized branches.
+--   * Branches: the non-empty entries of p_branches; a repeated query text once.
+--   * Operands of a branch: its quoted lexemes in the tsquery text, repeats included.
+--   * Absorption: a branch B is dropped when another branch A has only '&' operators,
+--     every lexeme of A is in B, and B has no '|' or '!' (B then implies A). Of two '&'
+--     branches with the same lexemes, the one with the smaller text (COLLATE "C") stays.
+--   * Chunks: the kept branches in text order (COLLATE "C"), filled up to 64 operands:
+--     rows chunk = 1, 2, ..., branch NULL, query the OR of the chunk, operands its count.
+--   * A branch with more than 64 operands fits no chunk: one row chunk 0, branch its
+--     position in p_branches (1-based), query the branch, operands its count.
+CREATE OR REPLACE FUNCTION episteme_api_internal.bm25_chunks(p_branches tsquery[])
+RETURNS TABLE (chunk int, branch int, query tsquery, operands int)
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    c_max  constant int := 64;
+    c_lex  constant text := '''(?:[^'']|'''')*''';
+    v_cur  tsquery;
+    v_ops  int := 0;
+    v_n    int := 0;
+    r      record;
+BEGIN
+    FOR r IN
+        WITH b AS (
+            SELECT u.k::int AS k, u.q, u.q::text AS t
+              FROM pg_catalog.unnest(p_branches) WITH ORDINALITY AS u(q, k)
+             WHERE u.q IS NOT NULL AND pg_catalog.numnode(u.q) > 0
+        ), d AS (
+            SELECT DISTINCT ON (b.t) b.k, b.q, b.t
+              FROM b
+             ORDER BY b.t, b.k
+        ), f AS (
+            SELECT d.k, d.q, d.t,
+                   ARRAY(SELECT DISTINCT m.x[1]
+                           FROM pg_catalog.regexp_matches(d.t, c_lex, 'g') AS m(x)
+                          ORDER BY 1) AS lex,
+                   (SELECT pg_catalog.count(*)
+                      FROM pg_catalog.regexp_matches(d.t, c_lex, 'g'))::int AS ops,
+                   pg_catalog.regexp_replace(d.t, c_lex, '', 'g') AS rest
+              FROM d
+        ), g AS (
+            SELECT f.k, f.q, f.t, f.lex, f.ops,
+                   f.rest !~ '[|!<]' AS pure,
+                   f.rest !~ '[|!]' AS conj
+              FROM f
+        )
+        SELECT g.k, g.q, g.t, g.ops
+          FROM g
+         WHERE NOT EXISTS (
+               SELECT 1 FROM g a
+                WHERE a.pure AND g.conj AND a.t <> g.t AND a.lex <@ g.lex
+                  AND (NOT (g.lex <@ a.lex) OR NOT g.pure
+                       OR a.t COLLATE "C" < g.t COLLATE "C"))
+         ORDER BY g.t COLLATE "C"
+    LOOP
+        IF r.ops > c_max THEN
+            chunk := 0;
+            branch := r.k;
+            query := r.q;
+            operands := r.ops;
+            RETURN NEXT;
+            CONTINUE;
+        END IF;
+        IF v_cur IS NOT NULL AND v_ops + r.ops > c_max THEN
+            v_n := v_n + 1;
+            chunk := v_n;
+            branch := NULL;
+            query := v_cur;
+            operands := v_ops;
+            RETURN NEXT;
+            v_cur := NULL;
+            v_ops := 0;
+        END IF;
+        v_cur := CASE WHEN v_cur IS NULL THEN r.q ELSE v_cur || r.q END;
+        v_ops := v_ops + r.ops;
+    END LOOP;
+    IF v_cur IS NOT NULL THEN
+        v_n := v_n + 1;
+        chunk := v_n;
+        branch := NULL;
+        query := v_cur;
+        operands := v_ops;
+        RETURN NEXT;
+    END IF;
 END
 $$;
 
@@ -403,6 +518,13 @@ $$;
 --     'Abstract', kind 'abstract', text the abstract (the title when there is none).
 --   * A missing or invalid BM25 index, or no pg_textsearch: note 'missing index:
 --     <name>' and that tier is empty (never a sequential scan).
+--   * Index chunks: pg_textsearch plans a BM25 index scan only for a filter of at most
+--     64 operands. The filter is the term queries of the searched and added descriptors,
+--     in bm25_chunks (absorbed branches dropped, chunks of at most 64 operands); each
+--     tier runs one BM25 scan per chunk and keeps the first limit_for('passage_scan') of
+--     their union (same order): the same rows as one scan of q_any. A chunk that returns
+--     a full set gives the capped note. A term query with more than 64 operands is not
+--     searched: note 'not searched: a term of <UI> has more than 64 words' (once per UI).
 --   * Time budget: deadline statement_timestamp() + limit_for('time_budget_ms'),
 --     checked before each step (scan, qualification, per tier). A step that would start
 --     late: no rows, no capped note, the note 'not run: time budget; search with fewer
@@ -412,7 +534,8 @@ $$;
 --     scores of the two tiers are never compared.
 --   * provenance: descriptors (searched, input order), added_narrower {UI: [UI, ...]},
 --     query (q_any text), rank_text, indexes, settings (the limits used and
---     include_narrower), releases (the is_latest reg_release of pmc and pubmed).
+--     include_narrower), releases (the is_latest reg_release of pmc and pubmed),
+--     index_chunks (the number of BM25 scans per tier).
 -- The BM25 queries are dynamic SQL with the query values inlined as literals: the
 -- pg_textsearch ordered fast path needs constant queries, and its operator and function
 -- live in the extension's schema (search_path holds pg_catalog only).
@@ -470,6 +593,15 @@ DECLARE
     v_src       text;
     v_ft_pmids  text[];
     v_ft_pmcids text[];
+    v_br        tsquery[] := ARRAY[]::tsquery[];
+    v_br_ui     text[] := ARRAY[]::text[];
+    v_chunks    tsquery[] := ARRAY[]::tsquery[];
+    v_big       text[] := ARRAY[]::text[];
+    v_c_ids     text[];
+    v_c_ords    int[];
+    v_c_scores  float8[];
+    v_full_scan boolean;
+    r           record;
 BEGIN
     v_settings := pg_catalog.jsonb_build_object(
         'bm25_candidates', v_cands,
@@ -523,6 +655,15 @@ BEGIN
             IF NOT (v_ui = ANY (v_term_uis)) THEN
                 v_term_uis := v_term_uis || v_ui;
             END IF;
+            -- The OR-branches of the BM25 filter: the term queries of the descriptor.
+            FOR r IN
+                SELECT d.query
+                  FROM episteme_api_internal.descriptor_term_queries(v_ui) AS d
+                 ORDER BY d.n
+            LOOP
+                v_br := v_br || r.query;
+                v_br_ui := v_br_ui || v_ui;
+            END LOOP;
             v_here := ARRAY[]::text[];
             IF v_narrow AND pg_catalog.to_regclass('episteme.mesh_tree') IS NOT NULL THEN
                 SELECT pg_catalog.array_agg(d.ui ORDER BY d.ui) INTO v_children
@@ -542,6 +683,14 @@ BEGIN
                     v_qc := episteme_api_internal.descriptor_tsquery(v_child);
                     CONTINUE WHEN v_qc IS NULL;
                     v_q := v_q || v_qc;
+                    FOR r IN
+                        SELECT d.query
+                          FROM episteme_api_internal.descriptor_term_queries(v_child) AS d
+                         ORDER BY d.n
+                    LOOP
+                        v_br := v_br || r.query;
+                        v_br_ui := v_br_ui || v_child;
+                    END LOOP;
                     v_n_added := v_n_added + 1;
                     v_here := v_here || v_child;
                     IF NOT (v_child = ANY (v_term_uis)) THEN
@@ -589,6 +738,27 @@ BEGIN
                  WHERE s.stem <> ''
                  GROUP BY s.stem) w;
 
+        -- The BM25 filter runs per chunk of at most 64 operands (bm25_chunks): a larger
+        -- tsquery gets no BM25 index scan. The chunks match what q_any matches, less a
+        -- term query that alone has more than 64 operands (not searched, noted). Each
+        -- chunk gives its first passage_scan rows by the same ranking; the first
+        -- passage_scan of their union are the first passage_scan of the whole filter.
+        FOR r IN
+            SELECT c.chunk, c.branch, c.query
+              FROM episteme_api_internal.bm25_chunks(v_br) AS c
+             ORDER BY c.chunk, c.branch
+        LOOP
+            IF r.chunk = 0 THEN
+                IF NOT (v_br_ui[r.branch] = ANY (v_big)) THEN
+                    v_big := v_big || v_br_ui[r.branch];
+                    v_notes := v_notes || pg_catalog.format(
+                        'not searched: a term of %s has more than 64 words', v_br_ui[r.branch]);
+                END IF;
+            ELSE
+                v_chunks := v_chunks || r.query;
+            END IF;
+        END LOOP;
+
         SELECT pg_catalog.quote_ident(n.nspname) INTO v_ext
           FROM pg_catalog.pg_extension e
           JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
@@ -614,20 +784,49 @@ BEGIN
                 v_ft_rows := '[]'::jsonb;
                 EXIT work;
             END IF;
-            EXECUTE pg_catalog.format(
-                'SELECT pg_catalog.array_agg(s.article_id ORDER BY s.score DESC, s.article_id COLLATE "C", s.ord),
-                        pg_catalog.array_agg(s.ord ORDER BY s.score DESC, s.article_id COLLATE "C", s.ord),
-                        pg_catalog.array_agg(s.score ORDER BY s.score DESC, s.article_id COLLATE "C", s.ord)
-                   FROM (SELECT p.article_id, p.ord,
-                                -(p.text OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L)) AS score
-                           FROM episteme.article_passage p
-                          WHERE p.text @@ %4$L::pg_catalog.tsquery
-                          ORDER BY p.text OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L),
-                                   p.article_id COLLATE "C", p.ord
-                          LIMIT %5$s) s',
-                v_ext, v_rank, c_pass_idx, v_q_any::text, v_scan)
-              INTO v_ids, v_ords, v_scores;
-            IF coalesce(pg_catalog.cardinality(v_ids), 0) >= v_scan THEN
+            v_ids := ARRAY[]::text[];
+            v_ords := ARRAY[]::int[];
+            v_scores := ARRAY[]::float8[];
+            v_full_scan := false;
+            FOR ch IN 1 .. pg_catalog.cardinality(v_chunks) LOOP
+                IF ch > 1 AND pg_catalog.clock_timestamp() >= v_deadline THEN
+                    v_notes := v_notes || 'not run: time budget; search with fewer terms'::text;
+                    v_capped := ARRAY[]::text[];
+                    v_ft_rows := '[]'::jsonb;
+                    EXIT work;
+                END IF;
+                EXECUTE pg_catalog.format(
+                    'SELECT pg_catalog.array_agg(s.article_id ORDER BY s.score DESC, s.article_id COLLATE "C", s.ord),
+                            pg_catalog.array_agg(s.ord ORDER BY s.score DESC, s.article_id COLLATE "C", s.ord),
+                            pg_catalog.array_agg(s.score ORDER BY s.score DESC, s.article_id COLLATE "C", s.ord)
+                       FROM (SELECT p.article_id, p.ord,
+                                    -(p.text OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L)) AS score
+                               FROM episteme.article_passage p
+                              WHERE p.text @@ %4$L::pg_catalog.tsquery
+                              ORDER BY p.text OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L),
+                                       p.article_id COLLATE "C", p.ord
+                              LIMIT %5$s) s',
+                    v_ext, v_rank, c_pass_idx, v_chunks[ch]::text, v_scan)
+                  INTO v_c_ids, v_c_ords, v_c_scores;
+                IF coalesce(pg_catalog.cardinality(v_c_ids), 0) >= v_scan THEN
+                    v_full_scan := true;
+                END IF;
+                v_ids := v_ids || coalesce(v_c_ids, ARRAY[]::text[]);
+                v_ords := v_ords || coalesce(v_c_ords, ARRAY[]::int[]);
+                v_scores := v_scores || coalesce(v_c_scores, ARRAY[]::float8[]);
+            END LOOP;
+            IF pg_catalog.cardinality(v_chunks) > 1 THEN
+                SELECT pg_catalog.array_agg(s.a ORDER BY s.sc DESC, s.a COLLATE "C", s.o),
+                       pg_catalog.array_agg(s.o ORDER BY s.sc DESC, s.a COLLATE "C", s.o),
+                       pg_catalog.array_agg(s.sc ORDER BY s.sc DESC, s.a COLLATE "C", s.o)
+                  INTO v_ids, v_ords, v_scores
+                  FROM (SELECT u.a, u.o, pg_catalog.max(u.sc) AS sc
+                          FROM unnest(v_ids, v_ords, v_scores) AS u(a, o, sc)
+                         GROUP BY u.a, u.o
+                         ORDER BY pg_catalog.max(u.sc) DESC, u.a COLLATE "C", u.o
+                         LIMIT v_scan) s;
+            END IF;
+            IF v_full_scan THEN
                 v_capped := v_capped || pg_catalog.format('capped: first %s passages by BM25', v_scan);
             END IF;
             IF coalesce(pg_catalog.cardinality(v_ids), 0) > 0 THEN
@@ -718,22 +917,46 @@ BEGIN
                 v_ft_rows := '[]'::jsonb;
                 EXIT work;
             END IF;
-            v_ids := NULL;
-            v_scores := NULL;
-            EXECUTE pg_catalog.format(
-                'SELECT pg_catalog.array_agg(s.article_id ORDER BY s.score DESC, s.article_id COLLATE "C"),
-                        pg_catalog.array_agg(s.score ORDER BY s.score DESC, s.article_id COLLATE "C")
-                   FROM (SELECT b.article_id,
-                                -(episteme_api_internal.abstract_doc(b.title, b.abstract) OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L)) AS score
-                           FROM episteme.article_body b
-                          WHERE b.source = ''pubmed''
-                            AND episteme_api_internal.abstract_doc(b.title, b.abstract) @@ %4$L::pg_catalog.tsquery
-                          ORDER BY episteme_api_internal.abstract_doc(b.title, b.abstract) OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L),
-                                   b.article_id COLLATE "C"
-                          LIMIT %5$s) s',
-                v_ext, v_rank, c_abs_idx, v_q_any::text, v_scan)
-              INTO v_ids, v_scores;
-            IF coalesce(pg_catalog.cardinality(v_ids), 0) >= v_scan THEN
+            v_ids := ARRAY[]::text[];
+            v_scores := ARRAY[]::float8[];
+            v_full_scan := false;
+            FOR ch IN 1 .. pg_catalog.cardinality(v_chunks) LOOP
+                IF ch > 1 AND pg_catalog.clock_timestamp() >= v_deadline THEN
+                    v_notes := v_notes || 'not run: time budget; search with fewer terms'::text;
+                    v_capped := ARRAY[]::text[];
+                    v_ft_rows := '[]'::jsonb;
+                    EXIT work;
+                END IF;
+                EXECUTE pg_catalog.format(
+                    'SELECT pg_catalog.array_agg(s.article_id ORDER BY s.score DESC, s.article_id COLLATE "C"),
+                            pg_catalog.array_agg(s.score ORDER BY s.score DESC, s.article_id COLLATE "C")
+                       FROM (SELECT b.article_id,
+                                    -(episteme_api_internal.abstract_doc(b.title, b.abstract) OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L)) AS score
+                               FROM episteme.article_body b
+                              WHERE b.source = ''pubmed''
+                                AND episteme_api_internal.abstract_doc(b.title, b.abstract) @@ %4$L::pg_catalog.tsquery
+                              ORDER BY episteme_api_internal.abstract_doc(b.title, b.abstract) OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L),
+                                       b.article_id COLLATE "C"
+                              LIMIT %5$s) s',
+                    v_ext, v_rank, c_abs_idx, v_chunks[ch]::text, v_scan)
+                  INTO v_c_ids, v_c_scores;
+                IF coalesce(pg_catalog.cardinality(v_c_ids), 0) >= v_scan THEN
+                    v_full_scan := true;
+                END IF;
+                v_ids := v_ids || coalesce(v_c_ids, ARRAY[]::text[]);
+                v_scores := v_scores || coalesce(v_c_scores, ARRAY[]::float8[]);
+            END LOOP;
+            IF pg_catalog.cardinality(v_chunks) > 1 THEN
+                SELECT pg_catalog.array_agg(s.a ORDER BY s.sc DESC, s.a COLLATE "C"),
+                       pg_catalog.array_agg(s.sc ORDER BY s.sc DESC, s.a COLLATE "C")
+                  INTO v_ids, v_scores
+                  FROM (SELECT u.a, pg_catalog.max(u.sc) AS sc
+                          FROM unnest(v_ids, v_scores) AS u(a, sc)
+                         GROUP BY u.a
+                         ORDER BY pg_catalog.max(u.sc) DESC, u.a COLLATE "C"
+                         LIMIT v_scan) s;
+            END IF;
+            IF v_full_scan THEN
                 v_capped := v_capped || pg_catalog.format('capped: first %s abstracts by BM25', v_scan);
             END IF;
             IF coalesce(pg_catalog.cardinality(v_ids), 0) > 0 THEN
@@ -802,6 +1025,7 @@ BEGIN
             'rank_text', v_rank,
             'indexes', pg_catalog.jsonb_build_object('full_text', c_pass_idx,
                                                      'abstract', c_abs_idx),
+            'index_chunks', pg_catalog.cardinality(v_chunks),
             'settings', v_settings,
             'releases', v_releases));
 END

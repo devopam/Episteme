@@ -23,6 +23,7 @@ _A = "D9200001"  # Zymoquartz Syndrome
 _B = "D9200002"  # Flurbinex
 _C = "D9200003"  # Velmorian Fever, below _A in the tree
 _STOP = "D9200004"  # stop words only
+_BIG = "D9200005"  # 40 two-word terms: 80 operands, more than one BM25 chunk
 _RELEASE = "2026"
 _SRC = "mesh/desc2026.gz"
 
@@ -37,6 +38,8 @@ _TERMS = [
     (_C, "Velmorian Fever", "name", True, None),
     (_STOP, "The", "name", True, None),
     (_STOP, "AS", "entry", True, None),
+    (_BIG, "Velq00 Morandite", "name", True, None),
+    *[(_BIG, f"Velq{i:02d} Morandite", "entry", False, None) for i in range(1, 40)],
 ]
 _TREE = [(_A, "C99.100"), (_C, "C99.100.200"), (_B, "D99.100")]
 
@@ -49,12 +52,20 @@ _PASSAGES = [
     ("pmcid:PMC2", 0, "Body", "paragraph", "A case report of zymoquartz syndrome in a child."),
     ("pmcid:PMC3", 0, "Body", "paragraph", "An outbreak of velmorian fever was described."),
     ("pmcid:PMC3", 1, "Results", "paragraph", "Flurbinex shortened the velmorian fever."),
+    # _BIG: terms from the first and the second chunk, a lone word, an unrelated text.
+    ("pmcid:PMC9", 0, "Body", "paragraph", "Velq03 morandite was found in two samples."),
+    ("pmcid:PMC9", 1, "Body", "paragraph", "Velq37 morandite and velq38 morandite again."),
+    ("pmcid:PMC9", 2, "Body", "paragraph", "Morandite alone, without the prefix word."),
+    ("pmcid:PMC9", 3, "Body", "paragraph", "Velq21 is named here without the other word."),
+    ("pmcid:PMC8", 0, "Body", "paragraph", "A velq39 morandite case."),
 ]
 # (pmcid, pmid, title)
 _PMC = [
     ("PMC1", "12", "Zymoquartz syndrome in adults"),
     ("PMC2", "14", "Zymoquartz syndrome in a child"),
     ("PMC3", None, "Velmorian fever outbreak"),
+    ("PMC8", None, "Velq case"),
+    ("PMC9", None, "Morandite samples"),
 ]
 # (pmid, pmcid, title, abstract)
 _PUBMED = [
@@ -521,3 +532,126 @@ def test_pipeline_role_writes_pubmed_with_the_abstract_index(db):
             "WHERE article_id = 'pmid:99' AND source = 'pubmed'"
         )
         su.rollback()
+
+
+def _chunks(conn, branches: list[str]) -> list[tuple]:
+    """bm25_chunks over tsquery texts: (chunk, branch, query text, operands)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT c.chunk, c.branch, c.query::text, c.operands "
+            "FROM episteme_api_internal.bm25_chunks(%s::tsquery[]) AS c "
+            "ORDER BY c.chunk, c.branch",
+            (branches,),
+        )
+        rows = cur.fetchall()
+    conn.rollback()
+    return rows
+
+
+def _tsq_text(conn, *queries: str) -> str:
+    """The OR of the tsquery texts, as tsquery text."""
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT ({' || '.join(['%s::tsquery'] * len(queries))})::text", queries)
+        (v,) = cur.fetchone()
+    conn.rollback()
+    return v
+
+
+def test_bm25_chunks_absorption(seeded):
+    """'steven' & 'johnson' & 'syndrom' absorbs the branches that hold its lexemes and
+    have no '|' or '!' (an '&' superset, a phrase); a branch with '|' stays."""
+    a = "'steven' & 'johnson' & 'syndrom'"
+    branches = [
+        "'toxic' & 'epiderm' & 'necrolysi' & 'steven' & 'johnson' & 'syndrom'",
+        a,
+        "'steven-johnson' <-> 'steven' <-> 'johnson' <-> 'syndrom'",
+        "'lyell' | 'syndrom'",
+        a,  # a repeat counts once
+    ]
+    rows = _chunks(seeded, branches)
+    assert rows == [(1, None, _tsq_text(seeded, "'lyell' | 'syndrom'", a), 5)]
+    # Two '&' branches with the same lexemes: the smaller text stays.
+    rows = _chunks(seeded, ["'b' & 'a'", "'a' & 'b'"])
+    assert rows == [(1, None, "'a' & 'b'", 2)]
+    # A phrase does not absorb an '&' branch, and '!' blocks absorption.
+    rows = _chunks(seeded, ["'a' <-> 'b'", "'a' & 'b' & !'c'"])
+    assert [r[3] for r in rows] == [5]
+
+
+def test_bm25_chunks_split_at_64_operands(seeded):
+    """40 two-operand branches: chunks of 32 and 8 branches (64 and 16 operands), in text
+    order; a branch of 65 operands is returned alone as chunk 0 with its position."""
+    branches = [f"'w{i:02d}' & 'x{i:02d}'" for i in range(40)]
+    big = " & ".join(f"'b{i:02d}'" for i in range(65))
+    rows = _chunks(seeded, [*branches, big, None])
+    assert [(r[0], r[1], r[3]) for r in rows] == [(0, 41, 65), (1, None, 64), (2, None, 16)]
+    assert rows[1][2] == _tsq_text(seeded, *branches[:32])
+    assert rows[2][2] == _tsq_text(seeded, *branches[32:])
+    # Exactly 64 operands is one chunk.
+    assert [r[3] for r in _chunks(seeded, branches[:32])] == [64]
+
+
+def test_search_passages_over_64_operands_same_rows_as_reference(db):
+    """_BIG's query has 80 operands: two BM25 scans. The result holds every passage that
+    the whole query matches (reference: to_tsvector filtering), in BM25 order, and each
+    chunk's scan uses the BM25 index."""
+    out = _call(db, [_BIG])
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT p.article_id, p.ord FROM episteme.article_passage p "
+            "WHERE to_tsvector('english', p.text) @@ "
+            "episteme_api_internal.descriptor_tsquery(%s) ORDER BY 1, 2",
+            (_BIG,),
+        )
+        reference = [tuple(r) for r in cur.fetchall()]
+    db.rollback()
+    assert reference == [("pmcid:PMC8", 0), ("pmcid:PMC9", 0), ("pmcid:PMC9", 1)]
+    got = sorted((r["article_id"], r["ord"]) for r in out["rows"] if r["tier"] == "full_text")
+    assert got == reference
+    assert out["provenance"]["index_chunks"] == 2
+    keys = [
+        (-r["bm25_score"], r["article_id"], r["ord"])
+        for r in out["rows"]
+        if r["tier"] == "full_text"
+    ]
+    assert keys == sorted(keys)
+    # The stated query is the whole OR, unchanged.
+    with db.cursor() as cur:
+        cur.execute("SELECT episteme_api_internal.descriptor_tsquery(%s)::text", (_BIG,))
+        (whole,) = cur.fetchone()
+        cur.execute(
+            "SELECT quote_ident(n.nspname) FROM pg_extension e "
+            "JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_textsearch'"
+        )
+        (ext,) = cur.fetchone()
+        cur.execute(
+            "SELECT c.query::text FROM episteme_api_internal.bm25_chunks(ARRAY("
+            "SELECT d.query FROM episteme_api_internal.descriptor_term_queries(%s) d "
+            "ORDER BY d.n)) AS c WHERE c.chunk > 0 ORDER BY c.chunk",
+            (_BIG,),
+        )
+        chunks = [r[0] for r in cur.fetchall()]
+        cur.execute("SET LOCAL enable_seqscan = off")
+        cur.execute("SET LOCAL default_text_search_config = 'pg_catalog.english'")
+        plans = []
+        for q in chunks:
+            # Literals, as search_passages runs it (a bound parameter is no constant query).
+            cur.execute(
+                sql.SQL(
+                    "EXPLAIN SELECT p.article_id FROM episteme.article_passage p "
+                    "WHERE p.text @@ {q}::tsquery "
+                    "ORDER BY p.text OPERATOR({ext}.<@>) "
+                    "{ext}.to_bm25query({rank}, 'episteme.article_passage_bm25_idx'), "
+                    'p.article_id COLLATE "C", p.ord LIMIT 2000'
+                ).format(
+                    q=sql.Literal(q),
+                    ext=sql.SQL(ext),
+                    rank=sql.Literal(out["provenance"]["rank_text"]),
+                )
+            )
+            plans.append("\n".join(r[0] for r in cur.fetchall()))
+    db.rollback()
+    assert out["provenance"]["query"] == whole
+    assert len(chunks) == 2
+    for plan in plans:
+        assert "Index Scan using article_passage_bm25_idx" in plan, plan

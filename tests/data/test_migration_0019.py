@@ -153,16 +153,21 @@ def test_0019_functions_follow_the_0015_rules():
 
 
 def test_search_terms_calls_descriptor_tsquery():
-    """search_terms builds each descriptor's query with descriptor_tsquery; the helper
-    holds the 0018 loop (term order, the 1000-character cut, the empty-query and repeat
-    skips)."""
+    """search_terms builds each descriptor's query with descriptor_tsquery, the OR (in
+    order) of descriptor_term_queries; the term helper holds the 0018 loop (term order,
+    the 1000-character cut, the empty-query and repeat skips)."""
     fns = _functions(_MIGRATION)
     body = _body(fns["episteme_api_internal.search_terms"])
     assert "v_q := episteme_api_internal.descriptor_tsquery(v_ui);" in body
     assert "websearch_to_tsquery" not in body
     helper = fns["episteme_api_internal.descriptor_tsquery"]
     assert "RETURNS tsquery" in _header(helper)
-    hbody = _body(helper)
+    fold = _body(helper)
+    assert "episteme_api_internal.descriptor_term_queries(" in fold and "ORDER BY d.n" in fold
+    assert "v_q := CASE WHEN v_q IS NULL THEN v_one ELSE v_q || v_one END;" in fold
+    terms = fns["episteme_api_internal.descriptor_term_queries"]
+    assert "RETURNS TABLE (n int, query tsquery)" in _header(terms)
+    hbody = _body(terms)
     for piece in (
         'ORDER BY t.term_norm COLLATE "C", t.term COLLATE "C"',
         "pg_catalog.websearch_to_tsquery(",
@@ -183,6 +188,36 @@ def test_search_terms_calls_descriptor_tsquery():
     )
     strip = re.compile(r"^    v_(term|one|seen)\s.*\n", re.M)
     assert strip.sub("", old_rest) == new_rest
+
+
+def test_bm25_chunks_shape():
+    """bm25_chunks: the pg_textsearch limit (64 exact operands), operands counted as the
+    quoted lexemes of the tsquery text (repeats included), absorption by an '&'-only
+    branch into a branch without '|' or '!', chunks in text order. No table read."""
+    text = _functions(_MIGRATION)["episteme_api_internal.bm25_chunks"]
+    header, body = _header(text), _body(text)
+    assert "IMMUTABLE" in header and "SECURITY DEFINER" not in header
+    assert "RETURNS TABLE (chunk int, branch int, query tsquery, operands int)" in header
+    assert "c_max  constant int := 64;" in body
+    assert "c_lex  constant text := '''(?:[^'']|'''')*''';" in body
+    assert "f.rest !~ '[|!<]' AS pure" in body and "f.rest !~ '[|!]' AS conj" in body
+    assert "a.pure AND g.conj AND a.t <> g.t AND a.lex <@ g.lex" in body
+    assert 'ORDER BY g.t COLLATE "C"' in body
+    assert "IF r.ops > c_max THEN" in body and "v_ops + r.ops > c_max" in body
+    assert not re.search(r"\bepisteme\.[a-z]", body)
+
+
+def test_search_passages_scans_per_chunk():
+    body = _body(_functions(_MIGRATION)["episteme_api.search_passages"])
+    assert "episteme_api_internal.bm25_chunks(v_br)" in body
+    assert "episteme_api_internal.descriptor_term_queries(v_ui)" in body
+    assert "episteme_api_internal.descriptor_term_queries(v_child)" in body
+    # Both tiers scan per chunk; the stated query stays q_any.
+    assert body.count("v_chunks[ch]::text, v_scan)") == 2
+    assert "v_q_any::text, v_scan)" not in body
+    assert "'query', v_q_any::text" in body
+    assert "'index_chunks', pg_catalog.cardinality(v_chunks)" in body
+    assert "'not searched: a term of %s has more than 64 words'" in body
 
 
 def test_search_passages_note_texts():
