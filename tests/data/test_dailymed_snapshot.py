@@ -434,18 +434,25 @@ def _no_guard(*_a, **_k):
     yield _Handle()
 
 
-def test_main_refuses_an_incomplete_load_before_any_connection(tmp_path, monkeypatch, capsys):
+@pytest.fixture
+def _cli(monkeypatch):
+    """No lock, an admin DSN that is never real, and no connection at all."""
+    import episteme.data.db.connection as conn_mod
+
+    monkeypatch.setattr(snap, "stage_guard", _no_guard)
+    monkeypatch.setattr(conn_mod, "admin_dsn_from_settings", lambda: "ADMIN-DSN")
+
+    def _no_db(*_a, **_k):
+        raise AssertionError("no connection may be opened")
+
+    monkeypatch.setattr(psycopg, "connect", _no_db)
+    monkeypatch.setattr(conn_mod, "connection", _no_db)
+
+
+def test_main_refuses_an_incomplete_load_before_any_connection(tmp_path, _cli, capsys):
     out = tmp_path / "out"
     _todays_state(out)
     write_marker(out / "_ops" / "dailymed" / "failed_inputs.json", {"failed_inputs": 7})
-    monkeypatch.setattr(snap, "stage_guard", _no_guard)
-
-    def _no_db():
-        raise AssertionError("no connection may be opened")
-
-    import episteme.data.db.connection as conn_mod
-
-    monkeypatch.setattr(conn_mod, "connection", _no_db)
     rc = snap.main(
         [
             "--processed-dir",
@@ -471,7 +478,7 @@ def test_main_argument_errors(tmp_path):
     assert e.value.code == 2
 
 
-def test_main_refuses_an_undatable_input(tmp_path, monkeypatch, capsys):
+def test_main_refuses_an_undatable_input(tmp_path, _cli, capsys):
     out = tmp_path / "out"
     _todays_state(out)
     raw = tmp_path / "raw"
@@ -480,10 +487,80 @@ def test_main_refuses_an_undatable_input(tmp_path, monkeypatch, capsys):
     zp.write_bytes(b"")
     old = datetime(2026, 11, 1, tzinfo=timezone.utc).timestamp()
     os.utime(zp, (old, old))
-    monkeypatch.setattr(snap, "stage_guard", _no_guard)
     rc = snap.main(["--processed-dir", str(out), "--raw-dir", str(raw)])
     assert rc == 1
     assert "use --release-id" in capsys.readouterr().err
+
+
+class _FakeConn:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _complete_args(tmp_path: Path) -> list[str]:
+    out = tmp_path / "out"
+    _todays_state(out)
+    return [
+        "--processed-dir",
+        str(out),
+        "--raw-dir",
+        str(tmp_path / "raw"),
+        "--release-id",
+        "2026-11-10",
+    ]
+
+
+def test_main_connects_as_the_table_owner(tmp_path, monkeypatch, _cli, capsys):
+    """CREATE TABLE ... PARTITION OF and TRUNCATE need the owner (episteme_sys_admin):
+    the run and its advisory lock use the admin DSN, never the app pool."""
+    guard_kw: dict = {}
+
+    @contextlib.contextmanager
+    def _guard(*_a, **kw):
+        guard_kw.update(kw)
+        yield _Handle()
+
+    connects: list = []
+
+    def _connect(dsn, **kw):
+        connects.append((dsn, kw.get("autocommit")))
+        return _FakeConn()
+
+    seen: list = []
+
+    def _snapshot(conn, release_id, **kw):
+        seen.append((type(conn).__name__, release_id))
+        return {
+            "release_id": release_id,
+            "partition": snap.partition_name(release_id),
+            "rows": 5,
+            "labels": 1,
+            "replaced": False,
+        }
+
+    monkeypatch.setattr(snap, "stage_guard", _guard)
+    monkeypatch.setattr(psycopg, "connect", _connect)
+    monkeypatch.setattr(snap, "snapshot", _snapshot)
+    assert snap.main(_complete_args(tmp_path)) == 0
+    assert guard_kw["dsn"] == "ADMIN-DSN" and guard_kw["db_lock"] is True
+    assert connects == [("ADMIN-DSN", False)]
+    assert seen == [("_FakeConn", "2026-11-10")]
+    assert "done release_id=2026-11-10" in capsys.readouterr().out
+
+
+def test_main_exits_1_on_an_unusable_label(tmp_path, monkeypatch, _cli, capsys):
+    monkeypatch.setattr(psycopg, "connect", lambda dsn, **kw: _FakeConn())
+
+    def _snapshot(conn, release_id, **kw):
+        secs = [{"loinc_code": "A", "title": None, "start_offset": 0, "end_offset": 1}]
+        return snap.label_rows(release_id, "dailymed:abc", None, None, "x", secs)
+
+    monkeypatch.setattr(snap, "snapshot", _snapshot)
+    assert snap.main(_complete_args(tmp_path)) == 1
+    assert "dailymed:abc: book_meta has no usable version" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------

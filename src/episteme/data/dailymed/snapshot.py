@@ -14,8 +14,11 @@ spans of the sections strictly inside it (``own_spans``). Offsets are 0-based an
 end-exclusive (``spl.parse_spl``: ``body_text[start:end]``; SQL
 ``substr(body_text, start + 1, end - start)``). Two sections with the same span are not
 inside each other: both hash the whole span. The pieces are joined with one space and
-normalised (``normalise``: whitespace runs made one space, trimmed; case and punctuation
-kept). ``text_hash`` is the sha256 (hex) of that text in UTF-8, ``n_chars`` its length.
+then normalised, so a child in the middle of its parent leaves one space between the
+parent's text before and after it (also a zero-length child: it splits the parent's text
+at its offset, which adds one space there). The text is normalised (``normalise``:
+whitespace runs made one space, trimmed; case and punctuation kept). ``text_hash`` is
+the sha256 (hex) of that text in UTF-8, ``n_chars`` its length.
 The change rule: ``CHANGE_RULE``.
 
 **Identity.** ``(set_id, loinc_code, title_norm, occurrence)``: ``title_norm`` is the
@@ -222,27 +225,30 @@ def label_rows(
     body_text: str | None,
     sections: list[dict],
 ) -> list[tuple]:
-    """The COPY rows (``COLUMNS`` order) of one loaded label. ``RuntimeError`` names the
-    label when its id, version, effective date or text cannot be used."""
+    """The COPY rows (``COLUMNS`` order) of one loaded label. ``SnapshotRefused`` names
+    the label when its id, version, effective date or text cannot be used (the run exits
+    1 with the cause; the transaction is rolled back)."""
     if not article_id.startswith(ID_PREFIX):
-        raise RuntimeError(f"{article_id}: not a DailyMed article id")
+        raise SnapshotRefused(f"{article_id}: not a DailyMed article id")
     set_id = article_id[len(ID_PREFIX) :]
     try:
         spl_version = int(str(version).strip())
     except (TypeError, ValueError):
-        raise RuntimeError(f"{article_id}: book_meta has no usable version ({version!r})") from None
+        raise SnapshotRefused(
+            f"{article_id}: book_meta has no usable version ({version!r})"
+        ) from None
     eff: date | None = None
     if effective_date not in (None, ""):
         try:
             eff = date.fromisoformat(str(effective_date))
         except ValueError:
-            raise RuntimeError(
+            raise SnapshotRefused(
                 f"{article_id}: book_meta effective_date is not YYYY-MM-DD ({effective_date!r})"
             ) from None
     if not sections:
         return []
     if body_text is None:
-        raise RuntimeError(f"{article_id}: has label sections but no stored body text")
+        raise SnapshotRefused(f"{article_id}: has label sections but no stored body text")
     return [
         (
             release_id,
@@ -606,7 +612,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
-def _main(args: argparse.Namespace, holder: list) -> int:
+def _main(args: argparse.Namespace, holder: list, dsn: str) -> int:
     from episteme.data.dailymed.extract_dailymed import discover_outer_zips
 
     settings = get_settings()
@@ -626,10 +632,14 @@ def _main(args: argparse.Namespace, holder: list) -> int:
     run_id = settings.run_id or (
         f"dailymed-snapshot-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     )
-    from episteme.data.db.connection import connection
+    import psycopg
+
+    from episteme.data.db.guard import pool_kwargs
 
     print(f"source={SOURCE} stage={STAGE} release_id={release_id}")
-    with connection() as conn:
+    # The table owner (episteme_sys_admin): CREATE TABLE ... PARTITION OF and TRUNCATE
+    # need it; episteme_app has neither right.
+    with psycopg.connect(dsn, autocommit=False, **pool_kwargs(settings)) as conn:
         holder[0] = conn
         try:
             res = snapshot(
@@ -655,12 +665,15 @@ def _main(args: argparse.Namespace, holder: list) -> int:
 def main(argv: list[str] | None = None) -> int:
     # Bad arguments exit 2 before any lock or status is taken.
     args = _parse_args(argv)
+    from episteme.data.db import connection as db_connection
+
     holder: list = [None]
+    dsn = db_connection.admin_dsn_from_settings()
     # The checks run under the heavy lock: a load in progress finishes first.
     with stage_guard(
-        lambda: holder[0], lock_stage=STAGE, db_lock=True, argv=argv, source=SOURCE
+        lambda: holder[0], lock_stage=STAGE, db_lock=True, argv=argv, source=SOURCE, dsn=dsn
     ) as g:
-        rc = _main(args, holder)
+        rc = _main(args, holder, dsn)
         g.exit_code(rc)
         return rc
 
