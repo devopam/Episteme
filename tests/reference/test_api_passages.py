@@ -1,0 +1,703 @@
+"""search_passages and article_passages (migration 0019) on fixture passages, PubMed
+abstracts and MeSH terms, with small BM25 indexes built here (pg: episteme_test only,
+needs the pg_textsearch extension). The descriptor UIs D92xxxxx and the words are
+fixture values."""
+
+from __future__ import annotations
+
+import os
+import secrets
+
+import psycopg
+import pytest
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+from episteme.reference import api_settings
+
+from ._pbrer_db import DB_DIR, MIGRATIONS, grant_owner
+
+pytestmark = pytest.mark.pg
+
+_A = "D9200001"  # Zymoquartz Syndrome
+_B = "D9200002"  # Flurbinex
+_C = "D9200003"  # Velmorian Fever, below _A in the tree
+_STOP = "D9200004"  # stop words only
+_BIG = "D9200005"  # 40 two-word terms: 80 operands, more than one BM25 chunk
+_RELEASE = "2026"
+_SRC = "mesh/desc2026.gz"
+
+_PASS_IDX = "episteme.article_passage_bm25_idx"
+_ABS_IDX = "episteme.article_body_pubmed_abstract_bm25_idx"
+
+# (descriptor_ui, term, term_kind, is_preferred, concept_relation)
+_TERMS = [
+    (_A, "Zymoquartz Syndrome", "name", True, None),
+    (_A, "Zymoquartz Syndromes", "entry", False, None),
+    (_B, "Flurbinex", "name", True, None),
+    (_C, "Velmorian Fever", "name", True, None),
+    (_STOP, "The", "name", True, None),
+    (_STOP, "AS", "entry", True, None),
+    (_BIG, "Velq00 Morandite", "name", True, None),
+    *[(_BIG, f"Velq{i:02d} Morandite", "entry", False, None) for i in range(1, 40)],
+]
+_TREE = [(_A, "C99.100"), (_C, "C99.100.200"), (_B, "D99.100")]
+
+# (article_id, ord, section_path, kind, text)
+_PASSAGES = [
+    ("pmcid:PMC1", 0, "Title", "title", "Zymoquartz syndrome in adults"),
+    ("pmcid:PMC1", 1, "Abstract", "abstract", "Adults with zymoquartz syndrome were enrolled."),
+    ("pmcid:PMC1", 2, "Methods > Drugs", "paragraph", "Flurbinex was given twice daily."),
+    ("pmcid:PMC1", 3, "Methods > Sites", "paragraph", "Three hospitals took part in the study."),
+    ("pmcid:PMC2", 0, "Body", "paragraph", "A case report of zymoquartz syndrome in a child."),
+    ("pmcid:PMC3", 0, "Body", "paragraph", "An outbreak of velmorian fever was described."),
+    ("pmcid:PMC3", 1, "Results", "paragraph", "Flurbinex shortened the velmorian fever."),
+    # _BIG: terms from the first and the second chunk, a lone word, an unrelated text.
+    ("pmcid:PMC9", 0, "Body", "paragraph", "Velq03 morandite was found in two samples."),
+    ("pmcid:PMC9", 1, "Body", "paragraph", "Velq37 morandite and velq38 morandite again."),
+    ("pmcid:PMC9", 2, "Body", "paragraph", "Morandite alone, without the prefix word."),
+    ("pmcid:PMC9", 3, "Body", "paragraph", "Velq21 is named here without the other word."),
+    ("pmcid:PMC9", 4, "Body", "paragraph", "Flurbinex was not used in these samples."),
+    ("pmcid:PMC8", 0, "Body", "paragraph", "A velq39 morandite case."),
+]
+# (pmcid, pmid, title)
+_PMC = [
+    ("PMC1", "12", "Zymoquartz syndrome in adults"),
+    ("PMC2", "14", "Zymoquartz syndrome in a child"),
+    ("PMC3", None, "Velmorian fever outbreak"),
+    ("PMC8", None, "Velq case"),
+    ("PMC9", None, "Morandite samples"),
+]
+# (pmid, pmcid, title, abstract)
+_PUBMED = [
+    ("11", None, "Abstract only", "Zymoquartz syndrome treated with flurbinex."),
+    ("12", "PMC1", "Zymoquartz syndrome in adults", "Zymoquartz syndrome and flurbinex."),
+    ("13", None, "One term only", "Zymoquartz syndrome without the drug."),
+    # PMC2's PubMed record: PMC2's passages name A only (not in the [A, B] full-text
+    # result), its abstract names A and B.
+    ("14", "PMC2", "Zymoquartz syndrome in a child", "Zymoquartz syndrome and flurbinex."),
+]
+
+
+@pytest.fixture(scope="module")
+def passages_schema(ref_schema):
+    """0007 (the pubmed partitions; schema.sql has none) on the rebuilt schema (ref_schema
+    has applied 0019)."""
+    conn = psycopg.connect(os.environ["TEST_PG_DSN"], autocommit=False)
+    try:
+        with conn.cursor() as cur:
+            cur.execute((MIGRATIONS / "0007_pubmed_partition.sql").read_text("utf-8"))
+        conn.commit()
+        grant_owner(conn)
+    finally:
+        conn.close()
+
+
+def _drop_indexes(conn) -> None:
+    with conn.cursor() as cur:
+        cur.execute(f"DROP INDEX IF EXISTS {_PASS_IDX}")
+        cur.execute(f"DROP INDEX IF EXISTS {_ABS_IDX}")
+    conn.commit()
+
+
+def _clear(conn) -> None:
+    _drop_indexes(conn)
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM episteme.article_passage")
+        cur.execute("DELETE FROM episteme.article_body WHERE source IN ('pmc', 'pubmed')")
+        cur.execute("DELETE FROM episteme.articles WHERE source IN ('pmc', 'pubmed')")
+        cur.execute("DELETE FROM episteme.mesh_term")
+        cur.execute("DELETE FROM episteme.mesh_tree")
+    conn.commit()
+
+
+def _seed(conn) -> None:
+    with conn.cursor() as cur:
+        for ui, term, kind, pref, rel in _TERMS:
+            cur.execute(
+                "INSERT INTO episteme.mesh_term (descriptor_ui, term, term_norm, term_kind, "
+                "is_preferred, concept_ui, concept_relation, mesh_release, source_file) "
+                "VALUES (%s, %s, episteme_api_internal.term_norm(%s), %s, %s, %s, %s, %s, %s)",
+                (ui, term, term, kind, pref, "M" + ui[1:], rel, _RELEASE, _SRC),
+            )
+        cur.executemany(
+            "INSERT INTO episteme.mesh_tree (descriptor_ui, tree_number, source_file) "
+            "VALUES (%s, %s, 'mesh/desc2026.gz')",
+            _TREE,
+        )
+        for article_id, ord_, path, kind, text in _PASSAGES:
+            cur.execute(
+                "INSERT INTO episteme.article_passage (article_id, source, ord, section_path, "
+                "kind, text, n_words, source_file) VALUES (%s, 'pmc', %s, %s, %s, %s, %s, %s)",
+                (article_id, ord_, path, kind, text, len(text.split()), f"oa/{article_id}.xml"),
+            )
+        for pmcid, pmid, title in _PMC:
+            cur.execute(
+                "INSERT INTO episteme.articles (id, source, source_file, pmid, pmcid, doi, "
+                "journal, year, license) VALUES (%s, 'pmc', %s, %s, %s, %s, 'J Test', 2020, "
+                "'cc-by')",
+                (f"pmcid:{pmcid}", f"oa/{pmcid}.xml", pmid, pmcid, f"10.1/{pmcid.lower()}"),
+            )
+            cur.execute(
+                "INSERT INTO episteme.article_body (article_id, source, year, title) "
+                "VALUES (%s, 'pmc', 2020, %s)",
+                (f"pmcid:{pmcid}", title),
+            )
+        for pmid, pmcid, title, abstract in _PUBMED:
+            cur.execute(
+                "INSERT INTO episteme.articles (id, source, source_file, pmid, pmcid, journal, "
+                "year, license) VALUES (%s, 'pubmed', 'pubmed/b1.xml', %s, %s, 'J Abs', 2019, "
+                "'unknown')",
+                (f"pmid:{pmid}", pmid, pmcid),
+            )
+            cur.execute(
+                "INSERT INTO episteme.article_body (article_id, source, year, title, abstract) "
+                "VALUES (%s, 'pubmed', 2019, %s, %s)",
+                (f"pmid:{pmid}", title, abstract),
+            )
+    conn.commit()
+
+
+def _build_indexes(conn, *, abstract: bool = True) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "CREATE INDEX article_passage_bm25_idx ON episteme.article_passage "
+            "USING bm25 (text) WITH (text_config='english')"
+        )
+        if abstract:
+            cur.execute(
+                "CREATE INDEX article_body_pubmed_abstract_bm25_idx "
+                "ON episteme.article_body_pubmed USING bm25 "
+                "((episteme_api_internal.abstract_doc(title, abstract))) "
+                "WITH (text_config='english')"
+            )
+    conn.commit()
+
+
+@pytest.fixture
+def seeded(passages_schema, ref_db):
+    """Fixture rows, no BM25 index yet."""
+    api_settings.sync(ref_db)
+    _clear(ref_db)
+    _seed(ref_db)
+    yield ref_db
+    ref_db.rollback()
+    _clear(ref_db)
+
+
+@pytest.fixture
+def db(seeded):
+    _build_indexes(seeded)
+    return seeded
+
+
+def _call(conn, uis, include_narrower=False) -> dict:
+    with conn.cursor() as cur:
+        cur.execute("SELECT episteme_api.search_passages(%s::text[], %s)", (uis, include_narrower))
+        (out,) = cur.fetchone()
+    conn.rollback()
+    return out
+
+
+def _ids(out, tier=None) -> list[str]:
+    seen: list[str] = []
+    for r in out["rows"]:
+        if (tier is None or r["tier"] == tier) and r["article_id"] not in seen:
+            seen.append(r["article_id"])
+    return seen
+
+
+def _set_limit(conn, family: str, value: int) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE episteme_api_internal.result_limit SET default_limit = %s, "
+            "max_limit = greatest(max_limit, %s) WHERE family = %s",
+            (value, value, family),
+        )
+    conn.commit()
+
+
+def test_search_passages_article_level_and(db):
+    """PMC1 has A in one passage and B in another: returned. PMC2 has A only: not."""
+    out = _call(db, [_A, _B])
+    assert _ids(out, "full_text") == ["pmcid:PMC1"]
+    assert "pmcid:PMC2" not in _ids(out)
+    assert out["provenance"]["descriptors"] == [_A, _B]
+
+
+def test_search_passages_passage_any(db):
+    """Every PMC1 passage that matches A or B is a candidate, with the descriptors it
+    matches; the passage that matches neither is not."""
+    out = _call(db, [_A, _B])
+    rows = {r["ord"]: r for r in out["rows"] if r["article_id"] == "pmcid:PMC1"}
+    assert sorted(rows) == [0, 1, 2]
+    assert rows[1]["matched_descriptors"] == [_A]
+    assert rows[2]["matched_descriptors"] == [_B]
+    assert rows[2]["section_path"] == "Methods > Drugs" and rows[2]["kind"] == "paragraph"
+    r = rows[1]
+    assert (r["pmid"], r["pmcid"], r["doi"], r["journal"], r["year"], r["license"]) == (
+        "12",
+        "PMC1",
+        "10.1/pmc1",
+        "J Test",
+        2020,
+        "cc-by",
+    )
+    assert r["title"] == "Zymoquartz syndrome in adults"
+    assert all(x["bm25_score"] > 0 for x in out["rows"])
+
+
+def test_search_passages_tiers_full_text_first(db):
+    out = _call(db, [_A, _B])
+    tiers = [r["tier"] for r in out["rows"]]
+    assert tiers == sorted(tiers, key=lambda t: t != "full_text")
+    assert sorted(_ids(out, "abstract")) == ["pmid:11", "pmid:14"]
+    abstract = [r for r in out["rows"] if r["article_id"] == "pmid:11"][0]
+    assert abstract["section_path"] == "Abstract" and abstract["kind"] == "abstract"
+    assert abstract["text"] == "Zymoquartz syndrome treated with flurbinex."
+    assert abstract["matched_descriptors"] == [_A, _B]
+    # Inside a tier: score descending, then article_id, then ord.
+    for tier in ("full_text", "abstract"):
+        keys = [
+            (-r["bm25_score"], r["article_id"], r["ord"]) for r in out["rows"] if r["tier"] == tier
+        ]
+        assert keys == sorted(keys)
+
+
+def test_search_passages_pubmed_dedup(db):
+    """pmid:12 is PMC1's PubMed record and PMC1 is in the full-text tier: pmid:12 is not
+    shown again. pmid:14 is PMC2's record; PMC2 has passages but is not in the [A, B]
+    full-text result (A only), so pmid:14 is shown in the abstract tier."""
+    out = _call(db, [_A, _B])
+    assert "pmid:12" not in _ids(out)
+    assert "pmcid:PMC1" in _ids(out, "full_text")
+    assert "pmcid:PMC2" not in _ids(out)
+    assert "pmid:14" in _ids(out, "abstract")
+    # pmid:13 matches A only: the abstract must match every descriptor.
+    assert "pmid:13" not in _ids(out)
+    # With [A] alone PMC2 is in the full-text result: pmid:14 (and pmid:12) are dropped.
+    only_a = _call(db, [_A])
+    assert {"pmcid:PMC1", "pmcid:PMC2"} <= set(_ids(only_a, "full_text"))
+    assert not {"pmid:12", "pmid:14"} & set(_ids(only_a))
+    assert {"pmid:11", "pmid:13"} <= set(_ids(only_a, "abstract"))
+
+
+def test_search_passages_empty_tsquery_descriptor(db):
+    out = _call(db, [_A, _STOP, _B])
+    assert f"no searchable terms: {_STOP}" in out["notes"]
+    assert out["provenance"]["descriptors"] == [_A, _B]
+    assert out["rows"] == _call(db, [_A, _B])["rows"]
+    only = _call(db, [_STOP])
+    assert only["rows"] == []
+    assert f"no searchable terms: {_STOP}" in only["notes"]
+    assert only["provenance"]["query"] is None
+
+
+def test_search_passages_include_narrower_adds_child(db):
+    """PMC3 names the child descriptor C (below A) and B: found only with narrower terms."""
+    assert "pmcid:PMC3" not in _ids(_call(db, [_A, _B]))
+    out = _call(db, [_A, _B], include_narrower=True)
+    assert "pmcid:PMC3" in _ids(out, "full_text")
+    assert f"narrower added to {_A}: {_C}" in out["notes"]
+    assert out["provenance"]["added_narrower"] == {_A: [_C]}
+    assert out["provenance"]["settings"]["narrower_max"] >= 1
+    rows = [r for r in out["rows"] if r["article_id"] == "pmcid:PMC3"]
+    assert {tuple(r["matched_descriptors"]) for r in rows} >= {(_A, _B)}
+
+
+def test_search_passages_narrower_cap(db):
+    _set_limit(db, "narrower_max", 1)
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO episteme.mesh_tree (descriptor_ui, tree_number, source_file) "
+                "VALUES (%s, 'C99.100.300', 'mesh/desc2026.gz')",
+                (_B,),
+            )
+        db.commit()
+        out = _call(db, [_A], include_narrower=True)
+    finally:
+        api_settings.sync(db)
+    assert out["provenance"]["added_narrower"] == {_A: [_B]}
+    assert "capped: narrower descriptors, first 1 added" in out["notes"]
+
+
+def test_search_passages_missing_index_note(seeded):
+    _build_indexes(seeded, abstract=False)
+    out = _call(seeded, [_A, _B])
+    assert f"missing index: {_ABS_IDX}" in out["notes"]
+    assert _ids(out, "abstract") == []
+    assert _ids(out, "full_text") == ["pmcid:PMC1"]
+    _drop_indexes(seeded)
+    none = _call(seeded, [_A, _B])
+    assert none["rows"] == []
+    assert f"missing index: {_PASS_IDX}" in none["notes"]
+    assert f"missing index: {_ABS_IDX}" in none["notes"]
+
+
+def test_search_passages_repeatable(db):
+    first = _call(db, [_A, _B], include_narrower=True)
+    second = _call(db, [_A, _B], include_narrower=True)
+    assert first == second
+    assert first["rows"]
+
+
+def test_search_passages_rank_text_distinct(db):
+    """Each word once; words with the same stem once (Syndrome, Syndromes)."""
+    out = _call(db, [_A, _B])
+    words = out["provenance"]["rank_text"].split(" ")
+    assert len(words) == len(set(words))
+    assert out["provenance"]["rank_text"] == "flurbinex syndrome zymoquartz"
+    assert out["provenance"]["indexes"] == {"full_text": _PASS_IDX, "abstract": _ABS_IDX}
+    assert f"terms used: {_A} Zymoquartz Syndrome; query: " in out["notes"][0]
+
+
+def test_search_passages_capped_scan(db):
+    _set_limit(db, "passage_scan", 1)
+    try:
+        out = _call(db, [_A, _B])
+    finally:
+        api_settings.sync(db)
+    assert "capped: first 1 passages by BM25" in out["notes"]
+
+
+def test_search_passages_budget_spent_gives_no_rows(db):
+    _set_limit(db, "time_budget_ms", 1)
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT episteme_api.search_passages("
+                "CASE WHEN s.z IS NOT NULL THEN ARRAY[%s, %s] END, false) "
+                "FROM (SELECT pg_sleep(0.05) IS NULL) AS s(z)",
+                (_A, _B),
+            )
+            (out,) = cur.fetchone()
+        db.rollback()
+    finally:
+        api_settings.sync(db)
+    assert out["rows"] == []
+    assert out["notes"][-1] == "not run: time budget; search with fewer terms"
+
+
+def test_search_passages_refusals(db):
+    assert _call(db, None)["notes"] == ["no descriptors given"]
+    assert _call(db, [f"D{i:07d}" for i in range(21)])["notes"] == [
+        "at most 20 descriptors per search"
+    ]
+    out = _call(db, ["D0000000", _A])
+    assert out["notes"][0] == "unknown descriptor: D0000000"
+    assert out["rows"] == _call(db, [_A])["rows"]
+
+
+def test_article_passages_in_order(db):
+    with db.cursor() as cur:
+        cur.execute("SELECT episteme_api.article_passages(%s)", ("pmcid:PMC1",))
+        (out,) = cur.fetchone()
+        cur.execute("SELECT episteme_api.article_passages(%s)", ("pmcid:PMC404",))
+        (missing,) = cur.fetchone()
+        cur.execute("SELECT episteme_api.article_passages(%s)", ("pmid:11",))
+        (abstract,) = cur.fetchone()
+    db.rollback()
+    assert [r["ord"] for r in out["rows"]] == [0, 1, 2, 3]
+    assert [r["section_path"] for r in out["rows"]] == [p[2] for p in _PASSAGES[:4]]
+    assert out["rows"][3]["text"] == "Three hospitals took part in the study."
+    art = out["article"]
+    assert (art["pmcid"], art["pmid"], art["doi"], art["license"]) == (
+        "PMC1",
+        "12",
+        "10.1/pmc1",
+        "cc-by",
+    )
+    assert out["notes"] == []
+    assert missing["rows"] == [] and missing["notes"] == ["article not found: pmcid:PMC404"]
+    # An abstract-only PubMed record reads as one Abstract passage.
+    assert [(r["section_path"], r["kind"], r["text"]) for r in abstract["rows"]] == [
+        ("Abstract", "abstract", "Zymoquartz syndrome treated with flurbinex.")
+    ]
+
+
+def test_search_terms_unchanged_after_refactor(db):
+    """search_terms gives the same result with the 0018 body (inline term loop) and the
+    0019 body (descriptor_tsquery). The existing 0018 tests (test_api_search_terms) run on
+    the 0019 body too."""
+    query = (
+        "SELECT kind, article_id, source, note FROM episteme_api_internal.search_terms("
+        "%s::text[], ARRAY['pmc', 'dailymed'], NULL)"
+    )
+    params = ([_A, _STOP, "D0000000", _B, _C],)
+
+    def run() -> list[tuple]:
+        with db.cursor() as cur:
+            cur.execute(query, params)
+            rows = cur.fetchall()
+        db.rollback()
+        return rows
+
+    new = run()
+    with db.cursor() as cur:
+        cur.execute((MIGRATIONS / "0018_question_terms.sql").read_text("utf-8"))
+    db.commit()
+    try:
+        old = run()
+    finally:
+        with db.cursor() as cur:
+            cur.execute((MIGRATIONS / "0019_passages.sql").read_text("utf-8"))
+        db.commit()
+        grant_owner(db)
+    assert new == old
+    assert any(n and n.startswith(f"terms used: {_A} ") for _, _, _, n in new)
+
+
+# ---------------------------------------------------------------------------
+# The reader role (as test_api_roles: a throwaway LOGIN member of episteme_api_reader).
+# ---------------------------------------------------------------------------
+def _su_dsn() -> str:
+    parts = conninfo_to_dict(os.environ["TEST_PG_DSN"])
+    with psycopg.connect(make_conninfo(**parts)) as conn:
+        if conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0]:
+            return make_conninfo(**parts)
+    pw = os.environ.get("POSTGRES_SUPERUSER_PASSWORD")
+    if not pw:
+        pytest.skip("POSTGRES_SUPERUSER_PASSWORD not set: the grants file needs a superuser")
+    parts["user"] = os.environ.get("POSTGRES_SUPERUSER") or "postgres"
+    parts["password"] = pw
+    return make_conninfo(**parts)
+
+
+def test_reader_can_call_search_passages(db):
+    su_dsn = _su_dsn()
+    with psycopg.connect(su_dsn, autocommit=False) as su:
+        su.execute((DB_DIR / "grants" / "0015_api_roles.sql").read_text(encoding="utf-8"))
+        su.commit()
+    grant_owner(db)
+    role = f"episteme_api_reader_t_{secrets.token_hex(4)}"
+    password = secrets.token_urlsafe(24)
+    with psycopg.connect(su_dsn, autocommit=True) as su:
+        su.execute(
+            sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                sql.Identifier(role), sql.Literal(password)
+            )
+        )
+        su.execute(sql.SQL("GRANT episteme_api_reader TO {}").format(sql.Identifier(role)))
+    parts = conninfo_to_dict(os.environ["TEST_PG_DSN"])
+    parts.update(user=role, password=password)
+    try:
+        with psycopg.connect(make_conninfo(**parts), autocommit=False) as reader:
+            as_reader = _call(reader, [_A, _B], include_narrower=True)
+            with reader.cursor() as cur:
+                cur.execute("SELECT episteme_api.article_passages(%s)", ("pmcid:PMC1",))
+                (passages,) = cur.fetchone()
+            reader.rollback()
+    finally:
+        with psycopg.connect(su_dsn, autocommit=True) as su:
+            su.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
+            su.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+    assert as_reader == _call(db, [_A, _B], include_narrower=True)
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT has_column_privilege('episteme_api_owner', "
+            "'episteme.article_body_pubmed', c, 'SELECT') FROM unnest(ARRAY['title', "
+            "'abstract', 'body_text']) AS c"
+        )
+        cols = [r[0] for r in cur.fetchall()]
+        cur.execute(
+            "SELECT has_table_privilege('episteme_api_owner', "
+            "'episteme.article_body_pubmed', 'SELECT')"
+        )
+        (table,) = cur.fetchone()
+    db.rollback()
+    # Only the two columns of the abstract index expression, no table-level read.
+    assert cols == [True, True, False] and table is False
+    assert _ids(as_reader, "full_text") and _ids(as_reader, "abstract")
+    assert len(passages["rows"]) == 4
+
+
+def test_pipeline_role_writes_pubmed_with_the_abstract_index(db):
+    """episteme_app (the PubMed loader) writes article_body_pubmed while the abstract BM25
+    index exists: it evaluates abstract_doc (c_app of the roles file). Rolled back."""
+    su_dsn = _su_dsn()
+    with psycopg.connect(su_dsn, autocommit=False) as su:
+        su.execute((DB_DIR / "grants" / "0015_api_roles.sql").read_text(encoding="utf-8"))
+        su.commit()
+        if su.execute("SELECT to_regrole('episteme_app') IS NULL").fetchone()[0]:
+            pytest.skip("role episteme_app does not exist")
+        assert su.execute(f"SELECT to_regclass('{_ABS_IDX}') IS NOT NULL").fetchone()[0]
+        su.execute("SET ROLE episteme_app")
+        su.execute(
+            "INSERT INTO episteme.article_body (article_id, source, year, title, abstract) "
+            "VALUES ('pmid:99', 'pubmed', 2021, 'Written by the loader', "
+            "'Zymoquartz syndrome abstract.')"
+        )
+        su.execute(
+            "UPDATE episteme.article_body SET abstract = 'Flurbinex abstract.' "
+            "WHERE article_id = 'pmid:99' AND source = 'pubmed'"
+        )
+        su.rollback()
+
+
+def _chunks(conn, branches: list[str]) -> list[tuple]:
+    """bm25_chunks over tsquery texts: (chunk, branch, query text, operands)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT c.chunk, c.branch, c.query::text, c.operands "
+            "FROM episteme_api_internal.bm25_chunks(%s::tsquery[]) AS c "
+            "ORDER BY c.chunk, c.branch",
+            (branches,),
+        )
+        rows = cur.fetchall()
+    conn.rollback()
+    return rows
+
+
+def _tsq_text(conn, *queries: str) -> str:
+    """The OR of the tsquery texts, as tsquery text."""
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT ({' || '.join(['%s::tsquery'] * len(queries))})::text", queries)
+        (v,) = cur.fetchone()
+    conn.rollback()
+    return v
+
+
+def test_bm25_chunks_absorption(seeded):
+    """'steven' & 'johnson' & 'syndrom' absorbs the branches that hold its lexemes and
+    have no '|' or '!' (an '&' superset, a phrase); a branch with '|' stays."""
+    a = "'steven' & 'johnson' & 'syndrom'"
+    branches = [
+        "'toxic' & 'epiderm' & 'necrolysi' & 'steven' & 'johnson' & 'syndrom'",
+        a,
+        "'steven-johnson' <-> 'steven' <-> 'johnson' <-> 'syndrom'",
+        "'lyell' | 'syndrom'",
+        a,  # a repeat counts once
+    ]
+    rows = _chunks(seeded, branches)
+    assert rows == [(1, None, _tsq_text(seeded, "'lyell' | 'syndrom'", a), 5)]
+    # Two '&' branches with the same lexemes: the smaller text stays.
+    rows = _chunks(seeded, ["'b' & 'a'", "'a' & 'b'"])
+    assert rows == [(1, None, "'a' & 'b'", 2)]
+    # A phrase does not absorb an '&' branch, and '!' blocks absorption.
+    rows = _chunks(seeded, ["'a' <-> 'b'", "'a' & 'b' & !'c'"])
+    assert [r[3] for r in rows] == [5]
+
+
+def test_bm25_chunks_split_at_64_operands(seeded):
+    """40 two-operand branches: chunks of 32 and 8 branches (64 and 16 operands), in text
+    order; a branch of 65 operands is returned alone as chunk 0 with its position."""
+    branches = [f"'w{i:02d}' & 'x{i:02d}'" for i in range(40)]
+    big = " & ".join(f"'b{i:02d}'" for i in range(65))
+    rows = _chunks(seeded, [*branches, big, None])
+    assert [(r[0], r[1], r[3]) for r in rows] == [(0, 41, 65), (1, None, 64), (2, None, 16)]
+    assert rows[1][2] == _tsq_text(seeded, *branches[:32])
+    assert rows[2][2] == _tsq_text(seeded, *branches[32:])
+    # Exactly 64 operands is one chunk.
+    assert [r[3] for r in _chunks(seeded, branches[:32])] == [64]
+
+
+def test_search_passages_over_64_operands_same_rows_as_reference(db):
+    """_BIG's query has 80 operands: two BM25 scans. The result holds every passage that
+    the whole query matches (reference: to_tsvector filtering), in BM25 order, and each
+    chunk's scan uses the BM25 index."""
+    out = _call(db, [_BIG])
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT p.article_id, p.ord FROM episteme.article_passage p "
+            "WHERE to_tsvector('english', p.text) @@ "
+            "episteme_api_internal.descriptor_tsquery(%s) ORDER BY 1, 2",
+            (_BIG,),
+        )
+        reference = [tuple(r) for r in cur.fetchall()]
+    db.rollback()
+    assert reference == [("pmcid:PMC8", 0), ("pmcid:PMC9", 0), ("pmcid:PMC9", 1)]
+    got = sorted((r["article_id"], r["ord"]) for r in out["rows"] if r["tier"] == "full_text")
+    assert got == reference
+    assert out["provenance"]["index_chunks"] == 2
+    keys = [
+        (-r["bm25_score"], r["article_id"], r["ord"])
+        for r in out["rows"]
+        if r["tier"] == "full_text"
+    ]
+    assert keys == sorted(keys)
+    # The stated query is the whole OR, unchanged.
+    with db.cursor() as cur:
+        cur.execute("SELECT episteme_api_internal.descriptor_tsquery(%s)::text", (_BIG,))
+        (whole,) = cur.fetchone()
+        cur.execute(
+            "SELECT quote_ident(n.nspname) FROM pg_extension e "
+            "JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_textsearch'"
+        )
+        (ext,) = cur.fetchone()
+        cur.execute(
+            "SELECT c.query::text FROM episteme_api_internal.bm25_chunks(ARRAY("
+            "SELECT d.query FROM episteme_api_internal.descriptor_term_queries(%s) d "
+            "ORDER BY d.n)) AS c WHERE c.chunk > 0 ORDER BY c.chunk",
+            (_BIG,),
+        )
+        chunks = [r[0] for r in cur.fetchall()]
+        cur.execute("SET LOCAL enable_seqscan = off")
+        cur.execute("SET LOCAL default_text_search_config = 'pg_catalog.english'")
+        plans = []
+        for q in chunks:
+            # Literals, as search_passages runs it (a bound parameter is no constant query).
+            cur.execute(
+                sql.SQL(
+                    "EXPLAIN SELECT p.article_id FROM episteme.article_passage p "
+                    "WHERE p.text @@ {q}::tsquery "
+                    "ORDER BY p.text OPERATOR({ext}.<@>) "
+                    "{ext}.to_bm25query({rank}, 'episteme.article_passage_bm25_idx'), "
+                    'p.article_id COLLATE "C", p.ord LIMIT 2000'
+                ).format(
+                    q=sql.Literal(q),
+                    ext=sql.SQL(ext),
+                    rank=sql.Literal(out["provenance"]["rank_text"]),
+                )
+            )
+            plans.append("\n".join(r[0] for r in cur.fetchall()))
+    db.rollback()
+    assert out["provenance"]["query"] == whole
+    assert len(chunks) == 2
+    # Two descriptors, several chunks, the article-level AND: PMC9 names _BIG in one
+    # passage and _B in another (passes); PMC8 names _BIG only (fails).
+    both = _call(db, [_BIG, _B])
+    assert both["provenance"]["index_chunks"] >= 2
+    assert _ids(both, "full_text") == ["pmcid:PMC9"]
+    rows = {
+        r["ord"]: r["matched_descriptors"] for r in both["rows"] if r["article_id"] == "pmcid:PMC9"
+    }
+    assert rows == {0: [_BIG], 1: [_BIG], 4: [_B]}
+    assert both == _call(db, [_BIG, _B])
+    for plan in plans:
+        assert "Index Scan using article_passage_bm25_idx" in plan, plan
+
+
+def test_search_passages_capped_after_chunk_merge(db):
+    """_BIG's chunks match 1 and 2 passages: each below passage_scan 3, their union 3.
+    One scan of the whole query would return a full set of 3, so the capped note is
+    given; with passage_scan 4 it is not."""
+    _set_limit(db, "passage_scan", 3)
+    try:
+        capped = _call(db, [_BIG])
+    finally:
+        api_settings.sync(db)
+    assert capped["provenance"]["index_chunks"] == 2
+    assert "capped: first 3 passages by BM25" in capped["notes"]
+    assert len([r for r in capped["rows"] if r["tier"] == "full_text"]) == 3
+    _set_limit(db, "passage_scan", 4)
+    try:
+        roomy = _call(db, [_BIG])
+    finally:
+        api_settings.sync(db)
+    assert not [n for n in roomy["notes"] if n.startswith("capped: first")]
+
+
+def test_bm25_chunks_absorber_guards(seeded):
+    """An absorber with more than 64 operands (it is not searched) and a prefix or
+    weighted branch do not absorb; a prefix branch is not absorbed either."""
+    small = "'a' & 'b' & 'c'"
+    big = " & ".join(["'a'"] * 65)  # 65 operands, lexemes {a}
+    rows = _chunks(seeded, [big, small])
+    assert [(r[0], r[3]) for r in rows] == [(0, 65), (1, 3)]
+    rows = _chunks(seeded, ["'a':* & 'b'", "'a' & 'b' & 'c'"])
+    assert [r[3] for r in rows] == [5]
+    rows = _chunks(seeded, ["'a' & 'b'", "'a' & 'b':* & 'c'"])
+    assert [r[3] for r in rows] == [5]
+    rows = _chunks(seeded, ["'a':B & 'b'", "'a' & 'b' & 'c'"])
+    assert [r[3] for r in rows] == [5]

@@ -12,6 +12,8 @@ from __future__ import annotations
 import logging
 import math
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -79,6 +81,14 @@ def _get_int(name: str, default: int) -> int:
         return int(raw)
     except ValueError as exc:
         raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
+
+
+def _get_positive_int(name: str, default: int) -> int:
+    """A positive integer setting: a non-integer or a value below 1 raises ``ConfigError``."""
+    value = _get_int(name, default)
+    if value < 1:
+        raise ConfigError(f"{name} must be an integer >= 1, got {value}")
+    return value
 
 
 def _get_non_negative_int_or_default(name: str, default: int) -> int:
@@ -164,6 +174,34 @@ MEDCPT_QUERY_MODEL = "ncbi/MedCPT-Query-Encoder"
 MEDCPT_QUERY_REVISION = "d83a36cc6b8e3a5c5e9d9d6ba156808c1643dcbc"
 MEDCPT_ARTICLE_MODEL = "ncbi/MedCPT-Article-Encoder"
 MEDCPT_ARTICLE_REVISION = "d05a736da4bb84ee4057b7f7999485be6ed85465"
+# MedCPT cross-encoder (passage re-rank). Pinned revision; loaded from the local cache only.
+MEDCPT_CROSS_MODEL = "ncbi/MedCPT-Cross-Encoder"
+MEDCPT_CROSS_REVISION = "71caf65d4927987813984f54c284405a13fcca49"
+# Passage search: words per passage (EPISTEME_PASSAGE_MIN_WORDS / _MAX_WORDS), the top
+# BM25 candidates per tier that the cross-encoder re-ranks (EPISTEME_RERANK_MAX), the token
+# length of one (question, passage) pair (EPISTEME_RERANK_MAX_TOKENS) and the re-rank time
+# budget (EPISTEME_RERANK_BUDGET_MS). Owner decision 2026-11-27: top 10 at 256 tokens fits
+# the budget on the laptop CPU (about 3 pairs/s); raise them on faster hardware.
+DEFAULT_PASSAGE_MIN_WORDS = 20
+DEFAULT_PASSAGE_MAX_WORDS = 300
+DEFAULT_RERANK_MAX = 10
+DEFAULT_RERANK_MAX_TOKENS = 256
+# The question side of a pair is cut to this many tokens (EPISTEME_RERANK_QUESTION_MAX_TOKENS;
+# at most the pair length minus 16), so a long question cannot fill the whole pair.
+DEFAULT_RERANK_QUESTION_MAX_TOKENS = 64
+# Tokens kept free in a pair for special tokens and re-tokenizing the cut question.
+RERANK_PAIR_RESERVE_TOKENS = 16
+DEFAULT_RERANK_BUDGET_MS = 8000
+# Raw table passages (kind 'table') rank below paragraphs: their BM25 score, and the
+# sigmoid of their cross-encoder score, are multiplied by this weight in the Python
+# ordering (EPISTEME_TABLE_PASSAGE_WEIGHT, 0 < w <= 1; owner decision 2026-11-30).
+DEFAULT_TABLE_PASSAGE_WEIGHT = 0.5
+# Environment of a Hugging Face model load from the local cache: no safetensors
+# auto-conversion (transformers otherwise starts a thread that contacts the Hub for a
+# .bin-only snapshot, even with local_files_only). HF_HUB_OFFLINE is not set here:
+# huggingface_hub reads it once at import, so setting it at call time has no effect;
+# the loads pass local_files_only=True instead.
+HF_OFFLINE_LOAD_ENV = {"DISABLE_SAFETENSORS_CONVERSION": "1"}
 # Bake-off candidate (MIT licence). Symmetric model: one id and revision for both sides.
 BGE_BASE_MODEL = "BAAI/bge-base-en-v1.5"
 BGE_BASE_REVISION = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
@@ -197,6 +235,7 @@ DEFAULT_REPACK_LOCK_TIMEOUT_S = 60
 # timeout. CREATE INDEX CONCURRENTLY waits for older transactions in its last phase; a
 # timeout there throws away the whole build (and leaves an INVALID index).
 DEFAULT_FTS_LOCK_TIMEOUT_S = 0
+DEFAULT_BM25_MAINTENANCE_WORK_MEM = "1GB"
 # statement_timeout of the SQL lookup API reader role (episteme_api_reader), in seconds;
 # `api_settings sync` sets it on the role. 0 = no timeout. A second guard after the row caps.
 DEFAULT_API_READER_STATEMENT_TIMEOUT_S = 30
@@ -329,6 +368,19 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     "suggest": (10, 50),
     # Not a row cap: hnsw.ef_search that the vector arm of suggest sets for its own call.
     "suggest_ef_search": (200, 200),
+    # Not a row cap: search_passages keeps this many BM25 candidates per tier (passages
+    # of full-text articles; PubMed abstracts) for the re-rank.
+    "bm25_candidates": (200, 1000),
+    # Not a row cap: search_passages reads at most this many passages (or abstracts) per
+    # tier by BM25 score before the every-descriptor check.
+    "passage_scan": (2000, 10000),
+    # Passages shown per article by the search_passages tool (question_mcp).
+    "passages_per_article": (3, 10),
+    # Articles returned by the search_passages tool (question_mcp).
+    "max_articles": (20, 100),
+    # Not a row cap: narrower MeSH descriptors that search_passages adds in all when
+    # include_narrower is set.
+    "narrower_max": (50, 200),
 }
 _API_LIMIT_PREFIX = "EPISTEME_API_LIMIT_"
 
@@ -419,6 +471,21 @@ def _get_non_negative_float_or_default(name: str, default: float) -> float:
     if not (value >= 0 and math.isfinite(value)):  # also rejects nan and inf
         _LOG.warning("%s must be a finite number >= 0, got %r; using %s", name, raw, default)
         return default
+    return value
+
+
+def _get_unit_weight(name: str, default: float) -> float:
+    """A weight 0 < w <= 1; unset gives ``default``. Anything else raises ``ConfigError``
+    (a typo must not change a ranking silently)."""
+    raw = _get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and 0 < value <= 1):
+        raise ConfigError(f"{name} must be a number with 0 < w <= 1, got {raw!r}")
     return value
 
 
@@ -608,6 +675,8 @@ class Settings:
     repack_lock_timeout_s: int = DEFAULT_REPACK_LOCK_TIMEOUT_S
     # Lock wait of CREATE INDEX CONCURRENTLY in fts_index (EPISTEME_FTS_LOCK_TIMEOUT_S).
     fts_lock_timeout_s: int = DEFAULT_FTS_LOCK_TIMEOUT_S
+    # maintenance_work_mem of a BM25 index build in bm25_index (EPISTEME_BM25_MAINTENANCE_WORK_MEM).
+    bm25_maintenance_work_mem: str = DEFAULT_BM25_MAINTENANCE_WORK_MEM
     # statement_timeout of episteme_api_reader (EPISTEME_API_READER_STATEMENT_TIMEOUT_S).
     api_reader_statement_timeout_s: int = DEFAULT_API_READER_STATEMENT_TIMEOUT_S
     # episteme_api_reader's password (EPISTEME_API_READER_PASSWORD); the operator sets the
@@ -676,6 +745,13 @@ class Settings:
     harness_max_tool_calls: int = DEFAULT_HARNESS_MAX_TOOL_CALLS
     medcpt_threads: int = DEFAULT_MEDCPT_THREADS
     medcpt_batch: int = DEFAULT_MEDCPT_BATCH
+    passage_min_words: int = DEFAULT_PASSAGE_MIN_WORDS
+    passage_max_words: int = DEFAULT_PASSAGE_MAX_WORDS
+    rerank_max: int = DEFAULT_RERANK_MAX
+    rerank_max_tokens: int = DEFAULT_RERANK_MAX_TOKENS
+    rerank_question_max_tokens: int = DEFAULT_RERANK_QUESTION_MAX_TOKENS
+    rerank_budget_ms: int = DEFAULT_RERANK_BUDGET_MS
+    table_passage_weight: float = DEFAULT_TABLE_PASSAGE_WEIGHT
     harness_max_candidates: int = DEFAULT_HARNESS_MAX_CANDIDATES
     harness_request_timeout_s: int = DEFAULT_HARNESS_REQUEST_TIMEOUT_S
     bench_tenant: str = DEFAULT_BENCH_TENANT
@@ -700,6 +776,25 @@ class Settings:
         )
 
 
+@contextmanager
+def hf_offline_load() -> Iterator[None]:
+    """Set ``HF_OFFLINE_LOAD_ENV`` for the duration of a model load from the local
+    cache, then restore the previous values. ``DISABLE_SAFETENSORS_CONVERSION`` stops the
+    transformers auto-conversion thread (transformers reads it at call time). The change
+    is process-wide, not per thread: the cross-encoder load runs under the scorer lock,
+    so no other scorer load overlaps it."""
+    saved = {k: os.environ.get(k) for k in HF_OFFLINE_LOAD_ENV}
+    os.environ.update(HF_OFFLINE_LOAD_ENV)
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     _load_sources_env()  # committed endpoint defaults; ranked below .env and real env
@@ -721,6 +816,17 @@ def get_settings() -> Settings:
     if db_target == "secondary" and not secondary:
         raise ConfigError("EPISTEME_DB_TARGET=secondary but PGDATABASE_SECONDARY is not set")
     pg_database = secondary if db_target == "secondary" else _get("PGDATABASE", "episteme")
+    rerank_max_tokens = _get_positive_int("EPISTEME_RERANK_MAX_TOKENS", DEFAULT_RERANK_MAX_TOKENS)
+    rerank_question_max_tokens = _get_positive_int(
+        "EPISTEME_RERANK_QUESTION_MAX_TOKENS", DEFAULT_RERANK_QUESTION_MAX_TOKENS
+    )
+    if rerank_question_max_tokens > rerank_max_tokens - RERANK_PAIR_RESERVE_TOKENS:
+        raise ConfigError(
+            f"EPISTEME_RERANK_QUESTION_MAX_TOKENS ({rerank_question_max_tokens}) must be at "
+            f"most EPISTEME_RERANK_MAX_TOKENS ({rerank_max_tokens}) minus "
+            f"{RERANK_PAIR_RESERVE_TOKENS}: the pair also holds special tokens, and the cut "
+            "question can re-tokenize to a longer text, so the passage needs room"
+        )
     return Settings(
         data_root=data_root,
         raw_root=raw_root,
@@ -850,6 +956,8 @@ def get_settings() -> Settings:
         fts_lock_timeout_s=_get_non_negative_int_or_default(
             "EPISTEME_FTS_LOCK_TIMEOUT_S", DEFAULT_FTS_LOCK_TIMEOUT_S
         ),
+        bm25_maintenance_work_mem=_get_size_or_none("EPISTEME_BM25_MAINTENANCE_WORK_MEM")
+        or DEFAULT_BM25_MAINTENANCE_WORK_MEM,
         api_reader_statement_timeout_s=_get_non_negative_int_or_default(
             "EPISTEME_API_READER_STATEMENT_TIMEOUT_S", DEFAULT_API_READER_STATEMENT_TIMEOUT_S
         ),
@@ -963,6 +1071,19 @@ def get_settings() -> Settings:
             "EPISTEME_MEDCPT_THREADS", DEFAULT_MEDCPT_THREADS
         ),
         medcpt_batch=_get_positive_int_or_default("EPISTEME_MEDCPT_BATCH", DEFAULT_MEDCPT_BATCH),
+        passage_min_words=_get_positive_int(
+            "EPISTEME_PASSAGE_MIN_WORDS", DEFAULT_PASSAGE_MIN_WORDS
+        ),
+        passage_max_words=_get_positive_int(
+            "EPISTEME_PASSAGE_MAX_WORDS", DEFAULT_PASSAGE_MAX_WORDS
+        ),
+        rerank_max=_get_positive_int("EPISTEME_RERANK_MAX", DEFAULT_RERANK_MAX),
+        rerank_max_tokens=rerank_max_tokens,
+        rerank_question_max_tokens=rerank_question_max_tokens,
+        rerank_budget_ms=_get_positive_int("EPISTEME_RERANK_BUDGET_MS", DEFAULT_RERANK_BUDGET_MS),
+        table_passage_weight=_get_unit_weight(
+            "EPISTEME_TABLE_PASSAGE_WEIGHT", DEFAULT_TABLE_PASSAGE_WEIGHT
+        ),
         harness_max_tool_calls=_get_positive_int_or_default(
             "EPISTEME_HARNESS_MAX_TOOL_CALLS", DEFAULT_HARNESS_MAX_TOOL_CALLS
         ),

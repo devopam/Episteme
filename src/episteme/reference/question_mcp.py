@@ -10,6 +10,14 @@ Tools (stdio):
   proposed terms to accept (owner decision 1a, spec 5.4). The agent cannot pass a term
   list: the tool has no such parameter. Only accepted terms go to ``search_terms`` (and to
   ``literature_by_mesh`` when a substance key is given).
+* ``search_passages(confirmation_id, include_narrower, max_articles)`` uses the terms the
+  person accepted for that id (kept in memory by ``search_confirmed``; a restart forgets
+  them: ``not_confirmed``). It calls ``episteme_api.search_passages`` (BM25 candidates,
+  two strict tiers). In each tier the top ``rerank_max`` candidates by BM25 are re-ranked
+  against the question with the MedCPT cross-encoder (loaded on first use, outside the
+  budget; pairs cut to ``rerank_max_tokens``); the rest of the tier follows in BM25 order.
+  One ``rerank_budget_ms`` covers both tiers; a late batch gives the BM25 order for the
+  whole result and the note ``not reranked: budget``.
 
 Every MedCPT suggestion carries its basis: ``model`` and ``model_revision`` (the
 document-side revision stored with the vectors), ``score`` and ``mesh_release``. Exact terms
@@ -23,9 +31,9 @@ The server connects as ``episteme_api_reader``, so it can do nothing the reader 
 It does not apply the production-database guard: the reader role is read-only by its
 grants, and its target is the production database (as ``mcpg-episteme.sh --reader``).
 
-Every ``translate_question`` and ``search_confirmed`` call appends one JSON line to
-``<EPISTEME_QUESTION_LOG_DIR>/question-<YYYY-MM-DD>.jsonl`` (UTC date). The server never
-reads the log back.
+Every ``translate_question``, ``search_confirmed`` and ``search_passages`` call appends one
+JSON line to ``<EPISTEME_QUESTION_LOG_DIR>/question-<YYYY-MM-DD>.jsonl`` (UTC date). The server
+never reads the log back.
 
 The elicitation runs through the SDK's ``Resolve`` mechanism, so it works on both protocol
 generations: a mid-call ``elicitation/create`` request (protocol 2025-11-25 and older) and
@@ -39,6 +47,8 @@ import hashlib
 import json
 import logging
 import sys
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -51,6 +61,7 @@ from mcp.server.mcpserver.resolve import Elicit
 from pydantic import BaseModel, Field, create_model
 
 from episteme import config
+from episteme.reference.passage_results import TIERS, bm25_key, order_results
 
 _LOG = logging.getLogger(__name__)
 
@@ -94,7 +105,9 @@ _ARTICLE_COLS = ", ".join(ARTICLE_FIELDS)
 
 
 class QuestionDB(Protocol):
-    """The four episteme_api functions this server calls. Each returns dict rows."""
+    """The episteme_api functions this server calls. Each returns dict rows, except
+    ``search_passages``, which returns the function's jsonb object {rows, notes,
+    provenance}."""
 
     def match_terms(self, question: str) -> list[dict[str, Any]]: ...
 
@@ -107,6 +120,10 @@ class QuestionDB(Protocol):
     def literature_by_mesh(
         self, substance_key: int, topic: str, from_year: int | None, to_year: int | None
     ) -> list[dict[str, Any]]: ...
+
+    def search_passages(
+        self, descriptor_uis: list[str], include_narrower: bool
+    ) -> dict[str, Any]: ...
 
 
 class ReaderDB:
@@ -168,6 +185,13 @@ class ReaderDB:
             (substance_key, topic, from_year, to_year),
         )
 
+    def search_passages(self, descriptor_uis: list[str], include_narrower: bool) -> dict[str, Any]:
+        rows = self._rows(
+            "SELECT episteme_api.search_passages(%s::text[], %s::boolean) AS result",
+            (list(descriptor_uis), include_narrower),
+        )
+        return rows[0]["result"]
+
 
 def reader_conninfo(settings: Any) -> str:
     """Connection string of ``episteme_api_reader`` (host, port, database from config)."""
@@ -214,6 +238,13 @@ def _default_doc_revision() -> str:
     return TERM_MODELS["medcpt"].doc_revision
 
 
+def _default_scorer() -> Any:
+    # Imported here: torch loads only when the first passage search needs the model.
+    from episteme.reference.medcpt_rerank import CrossEncoderScorer
+
+    return CrossEncoderScorer.load()
+
+
 @dataclass(frozen=True)
 class Proposal:
     question: str
@@ -222,6 +253,16 @@ class Proposal:
     model_revision: str | None
     terms: tuple[dict[str, Any], ...]
     notes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Confirmation:
+    """What the person accepted for one confirmation_id (in memory, this process only).
+    ``search_passages`` reads it; a restart forgets it (status ``not_confirmed``)."""
+
+    question: str
+    mesh_release: str | None
+    accepted: tuple[dict[str, Any], ...]  # the ``_short`` form of each accepted term
 
 
 @dataclass(frozen=True)
@@ -310,6 +351,10 @@ class QuestionService:
         model_revision: Callable[[], str] = _default_doc_revision,
         model_name: Callable[[], str] = _default_doc_model,
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        scorer_factory: Callable[[], Any] = _default_scorer,
+        clock: Callable[[], float] = time.monotonic,
+        settings: Callable[[], Any] = config.get_settings,
+        limits: Callable[[], dict[str, tuple[int, int]]] = config.api_result_limits,
     ) -> None:
         self._db = db
         self._log_dir = Path(log_dir)
@@ -319,6 +364,14 @@ class QuestionService:
         self._encoder: Any = None
         self._now = now
         self._proposals: dict[str, Proposal] = {}
+        self._confirmations: dict[str, Confirmation] = {}
+        self._scorer_factory = scorer_factory
+        self._scorer: Any = None
+        self._scorer_lock = threading.Lock()
+        self._score_lock = threading.Lock()  # one scoring call at a time
+        self._clock = clock  # the re-rank deadline only (timings use perf_counter)
+        self._settings = settings
+        self._limits = limits
 
     # -- translate -------------------------------------------------------------------
 
@@ -445,7 +498,8 @@ class QuestionService:
     ) -> dict[str, Any]:
         """Act on the elicitation outcome. Only an ``accept`` with at least one ticked term
         runs a search, and only when the MeSH release of the proposal is still the current
-        one (else ``stale_confirmation``). Every call writes one confirm log line."""
+        one (else ``stale_confirmation``); that case also stores the accepted terms for
+        ``search_passages``. Every call writes one confirm log line."""
         proposal = self._proposals.get(cid)
         if proposal is None:
             self._log(
@@ -519,12 +573,18 @@ class QuestionService:
             )
 
         parts: list[dict[str, Any]] = []
+        # A later confirmation call on the same id replaces the stored set: only an accept
+        # on the current MeSH release stores one; any other outcome drops it.
+        self._confirmations.pop(cid, None)
         if status == "searched":
             try:
                 current_release = self._current_release(accepted)
                 if current_release != proposal.mesh_release:
                     status = "stale_confirmation"
                 else:
+                    self._confirmations[cid] = Confirmation(
+                        proposal.question, proposal.mesh_release, tuple(accepted_short)
+                    )
                     uis = [t["descriptor_ui"] for t in accepted]
                     parts.append(
                         self._run_part("search_terms", self._db.search_terms(uis, sources))
@@ -589,6 +649,247 @@ class QuestionService:
             "provenance": provenance,
         }
 
+    # -- passages --------------------------------------------------------------------
+
+    def _get_scorer(self) -> Any:
+        with self._scorer_lock:
+            if self._scorer is None:
+                self._scorer = self._scorer_factory()
+            return self._scorer
+
+    def _search_passages_for(
+        self,
+        descriptor_uis: list[str],
+        question: str,
+        include_narrower: bool,
+        max_articles: int | None,
+    ) -> dict[str, Any]:
+        """BENCH/TEST SEAM: the passage search without a confirmation and without a log
+        line (the bench calls it with its acceptance list). ``search_passages`` calls it
+        after its confirmation checks.
+
+        Calls ``episteme_api.search_passages``; a ``not run:`` note gives status
+        ``not_run`` and no articles. Else, in each tier (full-text, abstract), the top
+        ``rerank_max`` candidates by weighted BM25 (a raw table passage counts with
+        ``table_passage_weight``) are scored against ``question`` by the
+        cross-encoder (pairs cut to ``rerank_max_tokens`` tokens) and re-ordered by
+        ``sigmoid(score) * weight``; the other candidates of the tier follow in weighted
+        BM25 order (owner decisions 2026-11-27 and 2026-11-30; ``order_results``). Both
+        tiers are scored in one call under one ``rerank_budget_ms``; when a batch would
+        start after the deadline, the whole result (both tiers) is in weighted BM25 order
+        with the note ``not reranked: budget``,
+        never a partial re-rank. The deadline starts after the scorer is loaded and the
+        scoring lock is held: the model load of the first call is outside the budget.
+        Scoring calls are serialized (concurrent tool calls share the tokenizer, and
+        ``torch.set_num_threads`` is process-wide). Returns ``{status, articles,
+        provenance, stats}``; ``stats`` (counts and timings) is for the log only, so the
+        result itself stays repeatable."""
+        limits = self._limits()
+        ppa_default, _ = limits["passages_per_article"]
+        ma_default, ma_cap = limits["max_articles"]
+        notes_extra: list[str] = []
+        if max_articles is None:
+            max_articles = ma_default
+        elif max_articles < 1:
+            raise ValueError(f"max_articles must be at least 1, got {max_articles}")
+        elif max_articles > ma_cap:
+            max_articles = ma_cap
+            notes_extra.append(f"capped: max_articles {ma_cap}")
+        settings = self._settings()
+        rerank_max = settings.rerank_max
+        max_tokens = settings.rerank_max_tokens
+        budget_ms = settings.rerank_budget_ms
+        table_weight = settings.table_passage_weight
+
+        t0 = time.perf_counter()
+        envelope = self._db.search_passages(list(descriptor_uis), include_narrower)
+        sql_ms = round((time.perf_counter() - t0) * 1000, 1)
+        rows = list(envelope.get("rows") or [])
+        notes = [str(n) for n in envelope.get("notes") or []]
+        sql_prov = dict(envelope.get("provenance") or {})
+
+        not_run = any(n.startswith(NOT_RUN_PREFIXES) for n in notes)
+        if not_run:
+            rows = []
+        unknown = [r for r in rows if r.get("tier") not in TIERS]
+        if unknown:
+            raise RuntimeError(f"search_passages returned an unknown tier: {unknown[0]['tier']}")
+        # The top rerank_max of each tier by weighted BM25 are scored (a raw table
+        # passage counts with table_passage_weight; owner decision 2026-11-30).
+        top: list[int] = []
+        for tier in TIERS:
+            idx = sorted(
+                (i for i, r in enumerate(rows) if r["tier"] == tier),
+                key=lambda i: bm25_key(rows[i], table_weight),
+            )
+            top.extend(idx[:rerank_max])
+
+        scores: list[float | None] | None = None
+        question_truncated = False
+        rerank_ms = 0.0
+        if top:
+            scorer = self._get_scorer()  # a first-call load is outside the budget
+            with self._score_lock:
+                t1 = time.perf_counter()
+                deadline = self._clock() + budget_ms / 1000.0
+                top_scores = scorer.score_batches(
+                    question, [rows[i]["text"] for i in top], deadline, clock=self._clock
+                )
+                rerank_ms = round((time.perf_counter() - t1) * 1000, 1)
+            if top_scores is None:
+                notes_extra.append("not reranked: budget")
+            elif len(top_scores[0]) != len(top):
+                raise RuntimeError(f"cross-encoder gave {len(top_scores[0])} scores for {len(top)}")
+            else:
+                scores = [None] * len(rows)
+                question_truncated = top_scores[1]
+                for i, sc in zip(top, top_scores[0], strict=True):
+                    scores[i] = sc
+        articles = order_results(
+            rows,
+            scores,
+            passages_per_article=ppa_default,
+            max_articles=max_articles,
+            table_weight=table_weight,
+        )
+        if self._scorer is not None:
+            rerank_model, rerank_revision = self._scorer.model, self._scorer.revision
+        else:
+            rerank_model, rerank_revision = config.MEDCPT_CROSS_MODEL, config.MEDCPT_CROSS_REVISION
+        provenance: dict[str, Any] = {
+            **sql_prov,
+            "settings": {
+                **dict(sql_prov.get("settings") or {}),
+                "include_narrower": include_narrower,
+                "rerank_max": rerank_max,
+                "rerank_max_tokens": max_tokens,
+                "rerank_question_max_tokens": settings.rerank_question_max_tokens,
+                "rerank_budget_ms": budget_ms,
+                "passages_per_article": ppa_default,
+                "max_articles": max_articles,
+                "table_passage_weight": table_weight,
+            },
+            "reranked": scores is not None,
+            "reranked_top": rerank_max,
+            "rerank_max_tokens": max_tokens,
+            "question_truncated": question_truncated,
+            "rerank_model": rerank_model,
+            "rerank_revision": rerank_revision,
+            "notes": notes + notes_extra,
+        }
+        return {
+            "status": "not_run" if not_run else "searched",
+            "articles": articles,
+            "provenance": provenance,
+            "stats": {
+                "counts": {
+                    "candidates": len(rows),
+                    "scored": len(top) if scores is not None else 0,
+                    "articles": len(articles),
+                },
+                "timings_ms": {"sql": sql_ms, "rerank": rerank_ms},
+            },
+        }
+
+    def search_passages(
+        self,
+        confirmation_id: str,
+        include_narrower: bool = False,
+        max_articles: int | None = None,
+    ) -> dict[str, Any]:
+        """Passages for the terms the person accepted for ``confirmation_id`` (no new
+        confirmation). Status ``not_confirmed`` (no accepted set in this process: never
+        confirmed, or the server restarted; no database call), ``stale_confirmation`` (the
+        MeSH release changed), ``not_run`` (the SQL time budget ran out) or ``searched``.
+        Every call writes one log line (event ``search``, via ``search_passages``)."""
+        cid = confirmation_id
+        conf = self._confirmations.get(cid)
+
+        def log(
+            status: str,
+            *,
+            current_release: str | None = None,
+            result: dict[str, Any] | None = None,
+            error: str | None = None,
+        ) -> None:
+            prov = (result or {}).get("provenance") or {}
+            stats = (result or {}).get("stats") or {}
+            notes = prov.get("notes") or []
+            extra: dict[str, Any] = {
+                "via": "search_passages",
+                "include_narrower": include_narrower,
+                "max_articles": (prov.get("settings") or {}).get("max_articles", max_articles),
+                "reranked": prov.get("reranked"),
+                "counts": stats.get("counts"),
+                "timings_ms": stats.get("timings_ms"),
+            }
+            self._log(
+                event="search",
+                question=conf.question if conf else None,
+                confirmation_id=cid,
+                terms=list(conf.accepted) if conf else [],
+                status=status if error is None else "error",
+                model=prov.get("rerank_model"),
+                model_revision=prov.get("rerank_revision"),
+                accepted=list(conf.accepted) if conf else [],
+                queries=[n for n in notes if n.startswith(QUERY_NOTE_PREFIX)],
+                release_ids=sorted({str(v) for v in (prov.get("releases") or {}).values() if v}),
+                search_notes=[{"via": "search_passages", "note": n} for n in notes],
+                current_mesh_release=current_release,
+                error=error,
+                extra=extra,
+            )
+
+        base: dict[str, Any] = {"confirmation_id": cid}
+        if conf is None:
+            log("not_confirmed")
+            return {
+                "status": "not_confirmed",
+                "articles": [],
+                "provenance": {
+                    **base,
+                    "note": "no accepted terms for this confirmation_id in this server "
+                    "process; call search_confirmed first (again after a restart)",
+                },
+            }
+        base.update(
+            question=conf.question,
+            mesh_release=conf.mesh_release,
+            accepted=[dict(t) for t in conf.accepted],
+        )
+        current_release: str | None = None
+        try:
+            current_release = self._current_release(list(conf.accepted))
+            if current_release != conf.mesh_release:
+                log("stale_confirmation", current_release=current_release)
+                return {
+                    "status": "stale_confirmation",
+                    "articles": [],
+                    "provenance": {
+                        **base,
+                        "current_mesh_release": current_release,
+                        "note": f"the terms were confirmed on MeSH {conf.mesh_release}; the "
+                        f"vocabulary is now MeSH {current_release}; call translate_question "
+                        "again",
+                    },
+                }
+            result = self._search_passages_for(
+                [t["descriptor_ui"] for t in conf.accepted],
+                conf.question,
+                include_narrower,
+                max_articles,
+            )
+        except Exception as exc:
+            # Only the type name: the message can hold SQL or parameters.
+            log("error", current_release=current_release, error=type(exc).__name__)
+            raise
+        log(result["status"], current_release=current_release, result=result)
+        return {
+            "status": result["status"],
+            "articles": result["articles"],
+            "provenance": {**base, **result["provenance"]},
+        }
+
     # -- log -------------------------------------------------------------------------
 
     def _log(
@@ -610,6 +911,7 @@ class QuestionService:
         search_notes: list[dict[str, str]] | None = None,
         current_mesh_release: str | None = None,
         error: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         ts = self._now().astimezone(timezone.utc)
         record = {
@@ -632,6 +934,9 @@ class QuestionService:
         }
         if error is not None:
             record["error"] = error
+        if extra:
+            # Added only when given: translate and confirm lines keep their exact keys.
+            record.update(extra)
         self._log_dir.mkdir(parents=True, exist_ok=True)
         path = self._log_dir / f"question-{ts:%Y-%m-%d}.jsonl"
         with path.open("a", encoding="utf-8", newline="\n") as fh:
@@ -644,7 +949,9 @@ def build_server(service: QuestionService) -> MCPServer:
         instructions=(
             "Translate a reviewer's question to MeSH terms with translate_question, then call "
             "search_confirmed with the confirmation_id. The person, not the agent, accepts "
-            "the terms in a form; only accepted terms are searched."
+            "the terms in a form; only accepted terms are searched. After search_confirmed, "
+            "call search_passages with the same confirmation_id for the passages that match "
+            "the accepted terms, re-ranked against the question."
         ),
     )
 
@@ -677,6 +984,24 @@ def build_server(service: QuestionService) -> MCPServer:
             lambda: service.complete(
                 confirmation_id, confirmation, sources, substance_key, from_year, to_year
             )
+        )
+
+    @server.tool()
+    async def search_passages(
+        confirmation_id: str,
+        include_narrower: bool = False,
+        max_articles: int | None = None,
+    ) -> dict[str, Any]:
+        """Passages for the terms the person accepted in search_confirmed (same
+        confirmation_id; no new confirmation). BM25 candidates, re-ranked against the
+        question by the MedCPT cross-encoder; full-text articles first, then abstracts.
+        include_narrower adds the narrower MeSH descriptors. status: searched,
+        not_confirmed (call search_confirmed first), stale_confirmation (the MeSH release
+        changed) or not_run (the time budget ran out; see provenance.notes). Each article
+        has read_more: episteme_api.article_passages(article_id) gives the whole article
+        in reading order."""
+        return await anyio.to_thread.run_sync(
+            lambda: service.search_passages(confirmation_id, include_narrower, max_articles)
         )
 
     return server

@@ -43,6 +43,11 @@ def test_api_limits_defaults(clean):
         "match_ngram_max": (8, 8),
         "suggest": (10, 50),
         "suggest_ef_search": (200, 200),
+        "bm25_candidates": (200, 1000),
+        "passage_scan": (2000, 10000),
+        "passages_per_article": (3, 10),
+        "max_articles": (20, 100),
+        "narrower_max": (50, 200),
     }
 
 

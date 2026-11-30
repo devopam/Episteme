@@ -115,15 +115,20 @@ def test_every_function_sets_search_path_with_pg_temp_last(path):
 
 def test_owner_read_list_matches_the_migration():
     """The owner's SELECT list is every episteme relation a function body reads (the
-    API migrations 0015 to 0018; 0017 reads mesh_qualifier; the 0018 functions read
-    mesh_term and mesh_term_vec)."""
+    API migrations 0015 to 0019; 0017 reads mesh_qualifier; the 0018 functions read
+    mesh_term and mesh_term_vec; 0019 reads article_passage)."""
     code = _migration_code() + "".join(
         _code(MIGRATIONS / name)
-        for name in ("0016_api_perf.sql", "0017_api_no_timeouts.sql", "0018_question_terms.sql")
+        for name in (
+            "0016_api_perf.sql",
+            "0017_api_no_timeouts.sql",
+            "0018_question_terms.sql",
+            "0019_passages.sql",
+        )
     )
     read = set(re.findall(r"\b(?:FROM|JOIN)\s+episteme\.([a-z_0-9]+)", code))
     assert read, "no reads found in migration 0015"
-    assert {"mesh_term", "mesh_term_vec"} <= read
+    assert {"mesh_term", "mesh_term_vec", "article_passage"} <= read
     assert _array("c_read") == read
 
 
@@ -152,7 +157,12 @@ def test_faers_acl_list_is_faers_report_and_the_signal_tables():
 
 def test_app_functions_are_the_python_entry_points_and_the_index_expression():
     # norm_name: the EU label links (episteme.data.ema.epar_links) match names with it.
-    assert _array("c_app") == set(_api.INTERNAL_FUNCTIONS) | {"fts_doc", "norm_name"}
+    # abstract_doc: the expression of the abstract BM25 index (migration 0019).
+    assert _array("c_app") == set(_api.INTERNAL_FUNCTIONS) | {
+        "fts_doc",
+        "abstract_doc",
+        "norm_name",
+    }
 
 
 def test_grants_file_shape():
@@ -469,7 +479,13 @@ CALLS: dict[str, list[tuple[str, tuple]]] = {
             (["D008107"], ["dailymed"]),
         )
     ],
+    # jsonb envelopes (migration 0019): one row, one jsonb value.
+    "search_passages": [
+        ("SELECT * FROM episteme_api.search_passages(%s::text[], %s)", (["D008107"], False))
+    ],
+    "article_passages": [("SELECT * FROM episteme_api.article_passages(%s)", ("pmcid:PMC0",))],
 }
+_JSONB = {"search_passages", "article_passages"}
 
 
 class Api:
@@ -652,6 +668,11 @@ def test_reader_can_call_each_public_function(api):
             assert as_reader == _rows(api.admin, query, params), (name, params)
             assert as_reader, (name, params)
             if name == "substance_family":
+                continue
+            if name in _JSONB:
+                # The passage tables and BM25 indexes are not seeded here (test_api_passages
+                # covers the reader with rows): the envelope came back.
+                assert set(as_reader[0][0]) >= {"rows", "notes", "provenance"}, (name, as_reader)
                 continue
             # A claim, article or term row: the call read its tables, not only a 'missing'
             # path or a note.

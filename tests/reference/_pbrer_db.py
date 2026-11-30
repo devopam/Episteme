@@ -32,6 +32,7 @@ _MIGRATION_FILES = (
     "0016_api_perf.sql",
     "0017_api_no_timeouts.sql",
     "0018_question_terms.sql",
+    "0019_passages.sql",
 )
 
 
@@ -46,7 +47,8 @@ def build_schema(conn) -> None:
         # text_override and the virtual text). 0015 is in schema.sql too; applied again
         # (idempotent) so the API functions match the migration file; 0016 and 0017 then
         # replace the bodies they change (schema.sql carries the latest ones). 0017 also
-        # creates mesh_qualifier before grant_owner runs.
+        # creates mesh_qualifier before grant_owner runs. 0019 needs pg_textsearch and
+        # replaces search_terms (descriptor_tsquery).
         for name in _MIGRATION_FILES:
             cur.execute((MIGRATIONS / name).read_text("utf-8"))
     conn.commit()
@@ -80,6 +82,7 @@ def clear(conn) -> None:
             "episteme.faers_term, "
             "episteme.article_mesh, episteme.article_cites, episteme.article_chemicals, "
             "episteme.articles, episteme.mesh_term, episteme.mesh_term_vec, "
+            "episteme.article_passage, "
             "episteme.substance_xref, episteme.substance RESTART IDENTITY"
         )
         cur.execute(

@@ -152,4 +152,13 @@ def test_0016_seeds_the_new_limit_rows(pg_conn):
         pg_conn.rollback()
         with pg_conn.cursor() as cur:
             cur.execute(_MIGRATION.read_text(encoding="utf-8"))
+            # The migration re-seeds search_rank_chars at 10000; put the config values back
+            # so later tests see the 0017 value, not the 0016 seed.
+            for family in ("literature_window", "search_rank_chars"):
+                default, maximum = config.API_RESULT_LIMITS[family]
+                cur.execute(
+                    "UPDATE episteme_api_internal.result_limit "
+                    "SET default_limit = %s, max_limit = %s WHERE family = %s",
+                    (default, maximum, family),
+                )
         pg_conn.commit()

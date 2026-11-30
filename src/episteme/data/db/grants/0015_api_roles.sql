@@ -144,7 +144,9 @@ END
 $$;
 
 -- The pipeline role: the complete functions of reference._api.INTERNAL_FUNCTIONS (the
--- Python lookups), fts_doc (index expression) and norm_name (the EU label links of
+-- Python lookups), fts_doc and abstract_doc (index expressions: the full-text indexes and
+-- the abstract BM25 index of article_body_pubmed, migration 0019, so the loaders can write
+-- the indexed partitions) and norm_name (the EU label links of
 -- episteme.data.ema.epar_links match names with it). Nothing else of the API.
 DO $$
 DECLARE
@@ -152,7 +154,7 @@ DECLARE
         'resolve_entity', 'substance_family', 'approval_status', 'safety_actions',
         'current_label', 'label_section_text', 'trials', 'faers_counts',
         'literature_by_mesh', 'graph_neighbours', 'search_text', 'lookup_code',
-        'fts_doc', 'norm_name'];
+        'fts_doc', 'abstract_doc', 'norm_name'];
     r record;
 BEGIN
     IF to_regrole('episteme_app') IS NULL THEN
