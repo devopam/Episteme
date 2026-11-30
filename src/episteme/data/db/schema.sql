@@ -4167,6 +4167,28 @@ END
 $$;
 
 -- -----------------------------------------------------------------------------
+-- Label change history (migration 0020): label_section_release, one partition per kept
+-- DailyMed release (label_section_release_<yyyymmdd>), written by the `dailymed snapshot`
+-- stage with its reg_release row (dataset 'dailymed_sections').
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS episteme.label_section_release (
+    release_id     text NOT NULL,
+    set_id         text NOT NULL,
+    spl_version    int  NOT NULL,
+    effective_date date,
+    loinc_code     text NOT NULL,
+    title          text NOT NULL,
+    title_norm     text NOT NULL,
+    occurrence     int  NOT NULL,
+    text_hash      text NOT NULL,
+    n_chars        int  NOT NULL,
+    PRIMARY KEY (release_id, set_id, loinc_code, title_norm, occurrence)
+) PARTITION BY LIST (release_id);
+-- A partitioned index: every partition the snapshot creates gets its own.
+CREATE INDEX IF NOT EXISTS label_section_release_set_id_idx
+    ON episteme.label_section_release (set_id);
+
+-- -----------------------------------------------------------------------------
 -- Ownership + grants
 --   Ownership follows from running this file as episteme_sys_admin. The runtime
 --   role episteme_app gets full DML on every table, then UPDATE/DELETE is
