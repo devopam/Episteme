@@ -670,12 +670,14 @@ class QuestionService:
 
         Calls ``episteme_api.search_passages``; a ``not run:`` note gives status
         ``not_run`` and no articles. Else, in each tier (full-text, abstract), the top
-        ``rerank_max`` candidates by BM25 are scored against ``question`` by the
-        cross-encoder (pairs cut to ``rerank_max_tokens`` tokens) and re-ordered by that
-        score; the other candidates of the tier follow in BM25 order (owner decision
-        2026-11-27; ``order_results``). Both tiers are scored in one call under one
-        ``rerank_budget_ms``; when a batch would start after the deadline, the whole
-        result (both tiers) is in BM25 order with the note ``not reranked: budget``,
+        ``rerank_max`` candidates by weighted BM25 (a raw table passage counts with
+        ``table_passage_weight``) are scored against ``question`` by the
+        cross-encoder (pairs cut to ``rerank_max_tokens`` tokens) and re-ordered by
+        ``sigmoid(score) * weight``; the other candidates of the tier follow in weighted
+        BM25 order (owner decisions 2026-11-27 and 2026-11-30; ``order_results``). Both
+        tiers are scored in one call under one ``rerank_budget_ms``; when a batch would
+        start after the deadline, the whole result (both tiers) is in weighted BM25 order
+        with the note ``not reranked: budget``,
         never a partial re-rank. The deadline starts after the scorer is loaded and the
         scoring lock is held: the model load of the first call is outside the budget.
         Scoring calls are serialized (concurrent tool calls share the tokenizer, and
@@ -697,6 +699,7 @@ class QuestionService:
         rerank_max = settings.rerank_max
         max_tokens = settings.rerank_max_tokens
         budget_ms = settings.rerank_budget_ms
+        table_weight = settings.table_passage_weight
 
         t0 = time.perf_counter()
         envelope = self._db.search_passages(list(descriptor_uis), include_narrower)
@@ -711,12 +714,13 @@ class QuestionService:
         unknown = [r for r in rows if r.get("tier") not in TIERS]
         if unknown:
             raise RuntimeError(f"search_passages returned an unknown tier: {unknown[0]['tier']}")
-        # The top rerank_max of each tier by BM25 (the SQL order) are scored.
+        # The top rerank_max of each tier by weighted BM25 are scored (a raw table
+        # passage counts with table_passage_weight; owner decision 2026-11-30).
         top: list[int] = []
         for tier in TIERS:
             idx = sorted(
                 (i for i, r in enumerate(rows) if r["tier"] == tier),
-                key=lambda i: bm25_key(rows[i]),
+                key=lambda i: bm25_key(rows[i], table_weight),
             )
             top.extend(idx[:rerank_max])
 
@@ -746,6 +750,7 @@ class QuestionService:
             scores,
             passages_per_article=ppa_default,
             max_articles=max_articles,
+            table_weight=table_weight,
         )
         if self._scorer is not None:
             rerank_model, rerank_revision = self._scorer.model, self._scorer.revision
@@ -762,6 +767,7 @@ class QuestionService:
                 "rerank_budget_ms": budget_ms,
                 "passages_per_article": ppa_default,
                 "max_articles": max_articles,
+                "table_passage_weight": table_weight,
             },
             "reranked": scores is not None,
             "reranked_top": rerank_max,

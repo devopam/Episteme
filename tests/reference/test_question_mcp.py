@@ -25,6 +25,7 @@ from psycopg.conninfo import make_conninfo
 
 from episteme import config
 from episteme.reference import question_mcp as qm
+from episteme.reference.passage_results import sigmoid
 
 _UNMATCHED = "unmatched: zzword"
 
@@ -262,6 +263,7 @@ def _service(
             rerank_max_tokens=256,
             rerank_question_max_tokens=64,
             rerank_budget_ms=budget_ms,
+            table_passage_weight=0.5,
         ),
         limits=lambda: dict(_LIMITS),
     )
@@ -769,7 +771,8 @@ def test_search_passages_uses_accepted_terms_only(tmp_path):
     # Cross-encoder order inside the full-text tier; the abstract tier after it.
     assert [a["article_id"] for a in out["articles"]] == ["PMC2", "PMC1", "PUB3"]
     assert [p["ord"] for p in out["articles"][1]["passages"]] == [2, 1]
-    assert out["articles"][0]["passages"][0]["score"] == 4.0
+    assert out["articles"][0]["passages"][0]["cross_encoder_score"] == 4.0
+    assert out["articles"][0]["passages"][0]["score"] == pytest.approx(sigmoid(4.0))
     assert out["articles"][0]["passages"][0]["bm25_score"] == 7.0
     prov = out["provenance"]
     assert prov["reranked"] is True
@@ -782,6 +785,7 @@ def test_search_passages_uses_accepted_terms_only(tmp_path):
     assert prov["notes"] == [_PASSAGE_QUERY_NOTE]
     assert prov["settings"]["rerank_max"] == 200
     assert prov["settings"]["rerank_max_tokens"] == 256
+    assert prov["settings"]["table_passage_weight"] == 0.5
     assert prov["settings"]["rerank_question_max_tokens"] == 64
     assert prov["question_truncated"] is False
     assert (prov["reranked_top"], prov["rerank_max_tokens"]) == (200, 256)
@@ -891,6 +895,21 @@ def test_provenance_records_a_cut_question(tmp_path):
     out = svc.search_passages(cid)
     assert out["provenance"]["question_truncated"] is True
     assert out["provenance"]["settings"]["rerank_question_max_tokens"] == 64
+
+
+def test_top_selection_uses_the_weighted_bm25_score(tmp_path):
+    # rerank_max 1: the table (BM25 9.0, weighted 4.5) loses the one scored place to the
+    # paragraph (6.0) and follows in weighted BM25 order.
+    scorer = FakeScorer()
+    svc, db, cid = _confirmed(tmp_path, scorer=scorer, rerank_max=1)
+    table = {**_passage("PMC1", 7, 9.0), "kind": "table"}
+    db.envelope = _envelope(rows=[table, _passage("PMC2", 3, 6.0)])
+    out = svc.search_passages(cid)
+    _, passages, _ = scorer.calls[0]
+    assert passages == ["PMC2:3"]
+    assert [a["article_id"] for a in out["articles"]] == ["PMC2", "PMC1"]
+    p = out["articles"][1]["passages"][0]
+    assert (p["kind"], p["weight"], p["scored_by"], p["score"]) == ("table", 0.5, "bm25", 4.5)
 
 
 def test_abstract_tier_survives_a_full_full_text_tier(tmp_path):

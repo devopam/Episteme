@@ -350,6 +350,23 @@ def test_lowering_pair_length_alone_needs_a_lower_question_limit(fresh_config):
         cfg.get_settings()
 
 
+def test_table_passage_weight_default(fresh_config):
+    assert fresh_config("").get_settings().table_passage_weight == 0.5
+
+
+@pytest.mark.parametrize(("raw", "value"), [("1", 1.0), ("0.25", 0.25), ("1e-3", 0.001)])
+def test_table_passage_weight_is_read(fresh_config, raw, value):
+    cfg = fresh_config(f"EPISTEME_TABLE_PASSAGE_WEIGHT={raw}\n")
+    assert cfg.get_settings().table_passage_weight == value
+
+
+@pytest.mark.parametrize("bad", ["0", "-0.5", "1.01", "2", "abc", "nan", "inf"])
+def test_table_passage_weight_outside_range_is_refused(fresh_config, bad):
+    cfg = fresh_config(f"EPISTEME_TABLE_PASSAGE_WEIGHT={bad}\n")
+    with pytest.raises(cfg.ConfigError, match="EPISTEME_TABLE_PASSAGE_WEIGHT"):
+        cfg.get_settings()
+
+
 @pytest.mark.parametrize("field", sorted(_PASSAGE_ENV))
 @pytest.mark.parametrize("bad", ["0", "-3", "abc"])
 def test_passage_settings_reject_non_positive(fresh_config, field, bad):

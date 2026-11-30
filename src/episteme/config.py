@@ -192,6 +192,10 @@ DEFAULT_RERANK_QUESTION_MAX_TOKENS = 64
 # Tokens kept free in a pair for special tokens and re-tokenizing the cut question.
 RERANK_PAIR_RESERVE_TOKENS = 16
 DEFAULT_RERANK_BUDGET_MS = 8000
+# Raw table passages (kind 'table') rank below paragraphs: their BM25 score, and the
+# sigmoid of their cross-encoder score, are multiplied by this weight in the Python
+# ordering (EPISTEME_TABLE_PASSAGE_WEIGHT, 0 < w <= 1; owner decision 2026-11-30).
+DEFAULT_TABLE_PASSAGE_WEIGHT = 0.5
 # Environment of a Hugging Face model load from the local cache: no safetensors
 # auto-conversion (transformers otherwise starts a thread that contacts the Hub for a
 # .bin-only snapshot, even with local_files_only). HF_HUB_OFFLINE is not set here:
@@ -470,6 +474,21 @@ def _get_non_negative_float_or_default(name: str, default: float) -> float:
     return value
 
 
+def _get_unit_weight(name: str, default: float) -> float:
+    """A weight 0 < w <= 1; unset gives ``default``. Anything else raises ``ConfigError``
+    (a typo must not change a ranking silently)."""
+    raw = _get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and 0 < value <= 1):
+        raise ConfigError(f"{name} must be a number with 0 < w <= 1, got {raw!r}")
+    return value
+
+
 def _get_positive_float_or_default(name: str, default: float) -> float:
     """A finite float > 0; unset, invalid or not above 0 logs a warning (when set) and gives
     ``default``."""
@@ -732,6 +751,7 @@ class Settings:
     rerank_max_tokens: int = DEFAULT_RERANK_MAX_TOKENS
     rerank_question_max_tokens: int = DEFAULT_RERANK_QUESTION_MAX_TOKENS
     rerank_budget_ms: int = DEFAULT_RERANK_BUDGET_MS
+    table_passage_weight: float = DEFAULT_TABLE_PASSAGE_WEIGHT
     harness_max_candidates: int = DEFAULT_HARNESS_MAX_CANDIDATES
     harness_request_timeout_s: int = DEFAULT_HARNESS_REQUEST_TIMEOUT_S
     bench_tenant: str = DEFAULT_BENCH_TENANT
@@ -1061,6 +1081,9 @@ def get_settings() -> Settings:
         rerank_max_tokens=rerank_max_tokens,
         rerank_question_max_tokens=rerank_question_max_tokens,
         rerank_budget_ms=_get_positive_int("EPISTEME_RERANK_BUDGET_MS", DEFAULT_RERANK_BUDGET_MS),
+        table_passage_weight=_get_unit_weight(
+            "EPISTEME_TABLE_PASSAGE_WEIGHT", DEFAULT_TABLE_PASSAGE_WEIGHT
+        ),
         harness_max_tool_calls=_get_positive_int_or_default(
             "EPISTEME_HARNESS_MAX_TOOL_CALLS", DEFAULT_HARNESS_MAX_TOOL_CALLS
         ),

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from episteme.reference.passage_results import order_results
+import pytest
+
+from episteme.reference.passage_results import order_results, sigmoid
 
 
 def _row(article_id, ord_, bm25, tier="full_text", **kw):
@@ -66,9 +68,11 @@ def test_order_results_tiers():
             "kind": "paragraph",
             "text": "text PMC1 1",
             "ord": 1,
-            "score": 0.5,
+            "score": sigmoid(0.5),
             "scored_by": "cross_encoder",
+            "weight": 1.0,
             "bm25_score": 2.0,
+            "cross_encoder_score": 0.5,
         }
     ]
 
@@ -135,7 +139,9 @@ def test_order_results_scored_top_then_bm25_rest():
         "ord": 0,
         "score": 8.0,
         "scored_by": "bm25",
+        "weight": 1.0,
         "bm25_score": 8.0,
+        "cross_encoder_score": None,
     }
     # Input order does not matter: the tier is put in BM25 order first.
     perm = [3, 5, 0, 4, 2, 1]
@@ -146,3 +152,88 @@ def test_order_results_scored_top_then_bm25_rest():
         max_articles=10,
     )
     assert again == out
+
+
+# ---------------------------------------------------------------------------
+# Table passage weight (owner decision 2026-11-30)
+
+
+def _table(article_id, ord_, bm25, **kw):
+    return _row(article_id, ord_, bm25, kind="table", **kw)
+
+
+def test_table_and_paragraph_with_the_same_bm25_score_paragraph_first():
+    # PMC1 < PMC2: without the weight the table would win the article_id tie break.
+    rows = [_table("PMC1", 0, 5.0), _row("PMC2", 0, 5.0)]
+    out = order_results(rows, None, passages_per_article=3, max_articles=10, table_weight=0.5)
+    assert _ids(out) == ["PMC2", "PMC1"]
+    table = out[1]["passages"][0]
+    assert (table["kind"], table["weight"], table["score"], table["bm25_score"]) == (
+        "table",
+        0.5,
+        2.5,
+        5.0,
+    )
+    assert out[0]["passages"][0]["weight"] == 1.0
+    # Weight 1: the plain BM25 order (article_id tie break).
+    same = order_results(rows, None, passages_per_article=3, max_articles=10, table_weight=1.0)
+    assert _ids(same) == ["PMC1", "PMC2"]
+
+
+@pytest.mark.parametrize(("table_bm25", "first"), [(10.0, "PMC2"), (13.0, "PMC1")])
+def test_table_beats_paragraph_only_when_its_weighted_score_is_higher(table_bm25, first):
+    # Weighted: 10 * 0.5 = 5 < 6 (paragraph first); 13 * 0.5 = 6.5 > 6 (table first).
+    rows = [_table("PMC1", 0, table_bm25), _row("PMC2", 0, 6.0)]
+    out = order_results(rows, None, passages_per_article=3, max_articles=10, table_weight=0.5)
+    assert _ids(out)[0] == first
+
+
+def test_caption_is_not_weighted():
+    rows = [_row("PMC1", 0, 5.0, kind="caption"), _row("PMC2", 0, 5.0)]
+    out = order_results(rows, None, passages_per_article=3, max_articles=10, table_weight=0.5)
+    assert _ids(out) == ["PMC1", "PMC2"]
+    assert out[0]["passages"][0]["weight"] == 1.0
+
+
+def test_rerank_uses_weighted_sigmoid_with_a_negative_logit():
+    # Table logit 1.0: sigmoid 0.731 * 0.5 = 0.366. Paragraph logit -0.5: 0.378 (first,
+    # although its raw logit is lower and negative). Paragraph logit -1.0: 0.269 (after).
+    for para_logit, first in [(-0.5, "PMC2"), (-1.0, "PMC1")]:
+        rows = [_table("PMC1", 0, 9.0), _row("PMC2", 0, 1.0)]
+        out = order_results(
+            rows, [1.0, para_logit], passages_per_article=3, max_articles=10, table_weight=0.5
+        )
+        assert _ids(out)[0] == first
+        para = next(a for a in out if a["article_id"] == "PMC2")["passages"][0]
+        assert para["cross_encoder_score"] == para_logit  # the raw score is kept
+        assert para["score"] == pytest.approx(sigmoid(para_logit))
+        table = next(a for a in out if a["article_id"] == "PMC1")["passages"][0]
+        assert table["score"] == pytest.approx(sigmoid(1.0) * 0.5)
+        assert (table["weight"], table["cross_encoder_score"]) == (0.5, 1.0)
+
+
+def test_sigmoid_is_stable_for_large_logits():
+    assert sigmoid(-1000.0) == 0.0 and sigmoid(1000.0) == 1.0
+    assert sigmoid(0.0) == 0.5
+
+
+def test_weighted_order_is_repeatable_and_input_order_free():
+    rows = [
+        _table("PMC1", 0, 9.0),
+        _row("PMC1", 1, 4.0),
+        _row("PMC2", 0, 4.5),
+        _table("PMC3", 2, 8.0),
+        _row("PUB7", 0, 3.0, tier="abstract"),
+    ]
+    scores = [2.0, None, -0.3, None, 0.1]
+    kw = {"passages_per_article": 3, "max_articles": 10, "table_weight": 0.5}
+    out = order_results(rows, scores, **kw)
+    assert order_results(rows, scores, **kw) == out
+    perm = [4, 2, 0, 3, 1]
+    assert order_results([rows[i] for i in perm], [scores[i] for i in perm], **kw) == out
+
+
+@pytest.mark.parametrize("bad", [0.0, -0.1, 1.5, float("nan")])
+def test_order_results_refuses_a_bad_weight(bad):
+    with pytest.raises(ValueError, match="table_weight"):
+        order_results([], None, passages_per_article=3, max_articles=10, table_weight=bad)
