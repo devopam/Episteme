@@ -166,18 +166,24 @@ def relation_size(conn: psycopg.Connection, target: str) -> int:
 def index_directory(conn: psycopg.Connection) -> str | None:
     """The directory of the tablespace a new index goes to (default_tablespace, else the
     database's), or None when the server does not show it to this role."""
-    with conn.cursor() as cur:
-        cur.execute(
-            "SELECT CASE WHEN t.spcname IN ('pg_default', 'pg_global') "
-            "            THEN current_setting('data_directory', true) "
-            "            ELSE nullif(pg_tablespace_location(t.oid), '') END "
-            "FROM pg_tablespace t "
-            "WHERE t.oid = coalesce("
-            "  (SELECT oid FROM pg_tablespace "
-            "    WHERE spcname = nullif(current_setting('default_tablespace'), '')),"
-            "  (SELECT dattablespace FROM pg_database WHERE datname = current_database()))"
-        )
-        row = cur.fetchone()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT CASE WHEN t.spcname IN ('pg_default', 'pg_global') "
+                "            THEN current_setting('data_directory', true) "
+                "            ELSE nullif(pg_tablespace_location(t.oid), '') END "
+                "FROM pg_tablespace t "
+                "WHERE t.oid = coalesce("
+                "  (SELECT oid FROM pg_tablespace "
+                "    WHERE spcname = nullif(current_setting('default_tablespace'), '')),"
+                "  (SELECT dattablespace FROM pg_database WHERE datname = current_database()))"
+            )
+            row = cur.fetchone()
+    except psycopg.errors.InsufficientPrivilege:
+        # A role without pg_read_all_settings may not read data_directory
+        # (missing_ok does not help): the caller then asks for --data-dir.
+        conn.rollback()
+        return None
     conn.rollback()
     return row[0] if row and row[0] else None
 

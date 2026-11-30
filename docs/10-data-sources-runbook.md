@@ -117,7 +117,7 @@ Values are never shown in this document. Put them in `.env` (gitignored) or the 
 | `EPISTEME_API_READER_STATEMENT_TIMEOUT_S`, `EPISTEME_API_LIMIT_<FAMILY>`, `EPISTEME_FTS_LOCK_TIMEOUT_S` | Optional tunables of the SQL lookup API (section 5.19): the reader's `statement_timeout` (default 30 s, 0 = none), the row cap per function family (`<default>,<max>`), and the lock timeout of a full-text index build (default 0 = none). `api_settings sync` copies the first two into the database. |
 | `EPISTEME_QUESTION_LOG_DIR` | Optional. Directory of the search log of the `question_mcp` server (section 5.20.4). Default `<data root>/_question_log`. |
 | `EPISTEME_MEDCPT_THREADS`, `EPISTEME_MEDCPT_BATCH` | Optional tunables of the MedCPT encoders (section 5.20.3): torch threads (default 4) and texts per encoder batch (default 32). |
-| `EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS`, `EPISTEME_RERANK_MAX`, `EPISTEME_RERANK_MAX_TOKENS`, `EPISTEME_RERANK_BUDGET_MS`, `EPISTEME_BM25_MAINTENANCE_WORK_MEM` | Optional tunables of the passage search (section 5.21.8): words per passage (20, 300), the BM25 candidates that the cross-encoder scores for each tier (10), the pair length in tokens (256), the re-rank budget (8000 ms), and the memory of a BM25 build (default `1GB`). |
+| `EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS`, `EPISTEME_RERANK_MAX`, `EPISTEME_RERANK_MAX_TOKENS`, `EPISTEME_RERANK_QUESTION_MAX_TOKENS`, `EPISTEME_RERANK_BUDGET_MS`, `EPISTEME_BM25_MAINTENANCE_WORK_MEM` | Optional tunables of the passage search (section 5.21.8): words per passage (20, 300), the BM25 candidates that the cross-encoder scores for each tier (10), the pair length in tokens (256), the question side of a pair (64), the re-rank budget (8000 ms), and the memory of a BM25 build (default `1GB`). |
 | `MCPG_ALTER_SYSTEM_ALLOWLIST` | Optional. Comma-separated settings the MCPg admin server may change (default: the section 2.4 settings plus `max_parallel_maintenance_workers`). `scripts/mcpg-episteme.sh` sets `MCPG_ALLOW_ALTER_SYSTEM` itself: on for `--admin`, off otherwise. |
 | `EPISTEME_DATA_ROOT` | Base of the three roots below (default `.`). |
 | `EPISTEME_RAW_ROOT`, `EPISTEME_PROCESSED_ROOT`, `EPISTEME_CORPUS_ROOT` | Default `<data root>/01_raw`, `<data root>/02_processed`, `<data root>/03_corpus`. |
@@ -2236,7 +2236,8 @@ Report the two build faults to the upstream project later. Do not post them from
 
 #### 5.21.2 Install and load (superuser; the server restarts)
 
-1. **Install without overwrite.** Copy `pg_textsearch.dll` to `<PGROOT>\lib`. Copy `pg_textsearch.control` and `sql\pg_textsearch--*.sql` to `<PGROOT>\share\extension`. Use a copy that does not replace an existing file (`cp -n`). The folders hold other extensions.
+1. **Install without overwrite.** Copy `pg_textsearch.dll` to `<PGROOT>\lib`. Copy `pg_textsearch.control` and `sql\pg_textsearch--*.sql` to `<PGROOT>\share\extension`. Use a copy that does not replace an existing file. The folders hold other extensions. Run the copy in Git Bash (`cp -n <files> <folder>`): the `cmd` window of section 5.21.1 has no `cp`. In `cmd`, use `robocopy <src> <dst> <files> /XC /XN /XO` instead.
+   - On an extension upgrade, compare the versions first (`pg_textsearch.control`, and `SELECT extversion FROM pg_extension`). `cp -n` silently keeps an old DLL, so a new build is not installed until you delete the old file.
 2. **Read the preload list.** Run `SHOW shared_preload_libraries;`. Write down every entry.
 3. **Set the preload list.** Copy every entry of step 2 into the new list. Add `pg_textsearch`. Use the list form (the example shows `pg_stat_statements` only):
 
@@ -2246,7 +2247,8 @@ Report the two build faults to the upstream project later. Do not post them from
 
    Warning: a single quoted string `'pg_stat_statements,pg_textsearch'` is one library name. The server then does not start. A library that you drop from the list breaks the server or a feature.
 4. **Restart** the server. Check the log: no error for `pg_textsearch`.
-5. **Create the extension in each database**, as superuser: `CREATE EXTENSION pg_textsearch;` in `episteme_test` (done 2026-11-27) and in `episteme` (not yet). `src/episteme/data/db/extensions.sql` also runs it, but only when a superuser runs the file and the library is preloaded; otherwise it prints a notice and skips it.
+5. **Check the schema of the extension.** The extension goes to schema `public`. Check that `public` is not writable by roles outside the owner group (the PG 19 default): `SELECT has_schema_privilege('PUBLIC', 'public', 'CREATE');` must return `false`. The extension functions and operators are called with `OPERATOR(public.<@>)`, so a writable schema would let another role place a look-alike there. This project keeps the extension in `public` and relies on the PG 19 default. If the check returns `true`, run `REVOKE CREATE ON SCHEMA public FROM PUBLIC;` or create the extension in a dedicated schema (`CREATE EXTENSION pg_textsearch SCHEMA <name>`; the migration finds the schema from `pg_extension`).
+6. **Create the extension in each database**, as superuser: `CREATE EXTENSION pg_textsearch;` in `episteme_test` (done 2026-11-27) and in `episteme` (not yet). `src/episteme/data/db/extensions.sql` also runs it, but only when a superuser runs the file and the library is preloaded; otherwise it prints a notice and skips it.
 
 #### 5.21.3 Migration 0019
 
@@ -2255,6 +2257,7 @@ Confirm `server_version` is `19.x` first (section 2.2). Apply `0019_passages` al
 Then run the roles file as superuser and `api_settings sync` (section 5.19.1) on each database (`episteme_test` and `episteme`). Expect `25 limits`: 0019 adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`.
 
 - Run `api_settings sync` after every rebuild of a `pubmed` partition. A rebuilt partition loses its column grants.
+- A rebuilt `pubmed` partition also loses `article_body_pubmed_abstract_bm25_idx`. After the rebuild, run `python -m episteme.data.db.bm25_index build --target pubmed_abstracts` (section 5.21.5).
 - The `pg` tests reset `episteme_test`: the acceptance set is lost. Seed it again after a `pg` test run (section 5.21.7).
 
 #### 5.21.4 Passages: sample first, then the full run
@@ -2264,6 +2267,8 @@ Then run the roles file as superuser and `api_settings sync` (section 5.19.1) on
    ```bash
    PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh pmc passages --max-files 200
    ```
+
+   `run_pipeline.sh pmc passages --max-files 200` reads only the first 200 files, so it does not cover all buckets. Before the full run, run the sample directly: `PGDATABASE=episteme_test python -m episteme.data.pmc.load_passages --sample`. It spreads over the buckets and includes the largest file.
 
    Result of 2026-11-27: 6 buckets, 201 articles, 5,438 passages (average 120 words, largest 300), 0 failed files, 2,706 s. Nearly all of the time is the discovery of the 935,604 raw files. Each run and each resume pays it.
 2. **Full run, on `episteme`, later.** It waits for the delete of the old cluster `E:\pgdata` (about 800 GB). The owner deletes it on the machine. Run `pmc passages` alone, as one heavy job. The estimate from the sample is 27 to 41 passages per article: about 25 to 38 million passages for 935k PMC articles. The stage is restartable by bucket marker (section 5.1).
@@ -2282,10 +2287,47 @@ PGDATABASE=episteme_test python -m episteme.data.db.bm25_index build --target pu
 
 - Targets and index names: `passages` gives `episteme.article_passage_bm25_idx`; `pubmed_abstracts` gives `episteme.article_body_pubmed_abstract_bm25_idx`. Both use `WITH (text_config='english')`.
 - The build is `CREATE INDEX CONCURRENTLY` by default. `--no-concurrently` makes a plain build that blocks writes. `--force` builds although other statements run.
-- The tool needs free space of 2 times the table size on the disk of the server. As `episteme_sys_admin` it cannot read `data_directory`: the tool then asks for `--data-dir`. Pass `--data-dir E:/pgdata19`.
+- The tool needs free space of 2 times the table size on the disk of the server. As `episteme_sys_admin` it cannot read `data_directory` (the server raises `permission denied`): the tool catches this, rolls back and asks for `--data-dir`. Pass `--data-dir E:/pgdata19`.
 - Memory for the build: `EPISTEME_BM25_MAINTENANCE_WORK_MEM` (default `1GB`). Lock wait: `EPISTEME_FTS_LOCK_TIMEOUT_S`.
 - A build that stops leaves an INVALID index. `status` shows it. Drop it, then build again.
 - Run `ANALYZE` on the table after a build.
+
+**Plan check (once per tier, after the build).** Run `EXPLAIN (ANALYZE, BUFFERS)` on one chunk query of each tier, as `episteme_sys_admin`. `<ext>` is the schema of the extension (`public`). Take `<chunk>` and `<rank text>` from a real call (the provenance of `search_passages` names the query text). Use `<passage_scan>` from `api_settings` (default 2000).
+
+Passage tier:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT p.article_id, p.ord
+  FROM episteme.article_passage p
+ WHERE p.text @@ '<chunk>'::tsquery
+ ORDER BY p.text OPERATOR(<ext>.<@>) <ext>.to_bm25query('<rank text>', 'episteme.article_passage_bm25_idx'),
+          p.article_id COLLATE "C", p.ord
+ LIMIT <passage_scan>;
+```
+
+Abstract tier:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT b.article_id
+  FROM episteme.article_body b
+ WHERE b.source = 'pubmed'
+   AND episteme_api_internal.abstract_doc(b.title, b.abstract) @@ '<chunk>'::tsquery
+ ORDER BY episteme_api_internal.abstract_doc(b.title, b.abstract)
+          OPERATOR(<ext>.<@>) <ext>.to_bm25query('<rank text>', 'episteme.article_body_pubmed_abstract_bm25_idx'),
+          b.article_id COLLATE "C"
+ LIMIT <passage_scan>;
+```
+
+Run both in a session with `SET default_text_search_config = 'pg_catalog.english';` (the function sets it too).
+
+A good plan shows:
+
+- `Index Scan using article_passage_bm25_idx` (or `article_body_pubmed_abstract_bm25_idx`). A `Seq Scan` is a failure: the table is read in full.
+- An `Incremental Sort` above the scan is normal. The `ORDER BY` has the tie-breakers `article_id` and `ord`, which the index does not give.
+- The top-k seed of pg_textsearch attaches only when the `Limit` node sits directly over the `Index Scan` (`src/planner/hooks.c:3182` of the extension). With the `Incremental Sort` in between, the plan still uses the index but reads more entries. Compare the `Rows Removed` and buffer counts to the time limit below.
+- A time well under the 30 s reader timeout.
 
 Sizes and times from the acceptance set on `episteme_test` (307,708 passages; 129,523 PubMed abstracts): passage index 77 MB in 38 s; abstract index 57 MB in 33 s. The trial on 728,563 PubMed title and abstracts: BM25 331 MB in 200 s, against 304 MB in 160 s for the GIN index. Estimates for the full build: passage index 6 to 10 GB; PubMed abstract index about 18 GB (40 million rows).
 
@@ -2316,6 +2358,8 @@ Result of 2026-11-27, on the seeded set (48 descriptors; 7,537 PMC articles with
 - Spot check: Stevens-Johnson syndrome and toxic epidermal necrolysis after allopurinol, and drug-induced liver injury: the top passages are on topic, with section paths. One raw table passage ranked third for "MI with ibuprofen". Open owner question: do table passages get a lower weight?
 - Sheet: `D:/episteme/_runlogs/stage36-passage-accept/full/sheet.md`.
 
+The acceptance above ran on 308k passages. Before `search_passages` goes live on `episteme` (25 to 38 million passages and 40 million abstracts), repeat it at full scale: whole-call latency under the 30 s reader timeout, the rate of `capped:` notes, and the `EXPLAIN` check of section 5.21.5. This gate is in the drift log (`docs/project-incubation-baseline.md`, entry 2026-11-26).
+
 #### 5.21.8 Settings
 
 | Key | Default | Meaning |
@@ -2323,9 +2367,14 @@ Result of 2026-11-27, on the seeded set (48 descriptors; 7,537 PMC articles with
 | `EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS` | 20, 300 | Words per passage (section 5.1) |
 | `EPISTEME_RERANK_MAX` | 10 | BM25 candidates that the cross-encoder scores, for each tier. The rest of the tier keeps the BM25 order |
 | `EPISTEME_RERANK_MAX_TOKENS` | 256 | Token length of one (question, passage) pair |
+| `EPISTEME_RERANK_QUESTION_MAX_TOKENS` | 64 | Token length of the question side of a pair. Must be less than `EPISTEME_RERANK_MAX_TOKENS` |
 | `EPISTEME_RERANK_BUDGET_MS` | 8000 | Time for the re-rank of both tiers. A batch that would start after it gives the BM25 order for the whole result and the note `not reranked: budget` |
 | `EPISTEME_BM25_MAINTENANCE_WORK_MEM` | `1GB` | `maintenance_work_mem` of a BM25 build |
 | `EPISTEME_API_LIMIT_BM25_CANDIDATES`, `..._PASSAGE_SCAN`, `..._PASSAGES_PER_ARTICLE`, `..._MAX_ARTICLES`, `..._NARROWER_MAX` | `200,1000`, `2000,10000`, `3,10`, `20,100`, `50,200` | Result limits as `<default>,<max>` (`api_settings sync`) |
+
+The re-rank budget is checked before each batch. It never cuts a running batch. 20 pairs are less than `medcpt_batch` (32), so they are one batch: the check runs once, before it, and a batch that starts in time runs to its end (a re-rank of 8.9 s against the 8 s budget was measured).
+
+`EPISTEME_RERANK_QUESTION_MAX_TOKENS` (default 64, must be less than `EPISTEME_RERANK_MAX_TOKENS`) cuts the question side of each pair, so a long question cannot fill the pair. The passage side keeps the rest. The provenance of the result says `question_truncated: true` when the cut applied.
 
 Why 10 and 256: the cross-encoder runs at 2.0 pairs/s at 512 tokens, 2.9 at 256 and 6.0 at 128 on the laptop CPU (i7-10510U, 4 threads). Int8 dynamic quantization gave 4.4 pairs/s at 256 tokens, but only 8 of the top 10 stayed the same. It is not used. Raise `EPISTEME_RERANK_MAX` and `EPISTEME_RERANK_MAX_TOKENS` on faster hardware.
 

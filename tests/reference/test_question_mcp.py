@@ -209,9 +209,12 @@ class FakeScorer:
 
     def __init__(self):
         self.calls: list[tuple] = []
+        self.question_truncated = False
+        self.cut_words = 100  # a question of more words counts as cut
 
     def score_batches(self, question, passages, deadline, clock):
         self.calls.append((question, list(passages), deadline))
+        self.question_truncated = len(question.split()) > self.cut_words
         out: list[float] = []
         for start in range(0, len(passages), 2):
             if clock() > deadline:
@@ -256,7 +259,10 @@ def _service(
         scorer_factory=scorer_factory,
         clock=clock or FakeClock(),
         settings=lambda: SimpleNamespace(
-            rerank_max=rerank_max, rerank_max_tokens=256, rerank_budget_ms=budget_ms
+            rerank_max=rerank_max,
+            rerank_max_tokens=256,
+            rerank_question_max_tokens=64,
+            rerank_budget_ms=budget_ms,
         ),
         limits=lambda: dict(_LIMITS),
     )
@@ -777,6 +783,8 @@ def test_search_passages_uses_accepted_terms_only(tmp_path):
     assert prov["notes"] == [_PASSAGE_QUERY_NOTE]
     assert prov["settings"]["rerank_max"] == 200
     assert prov["settings"]["rerank_max_tokens"] == 256
+    assert prov["settings"]["rerank_question_max_tokens"] == 64
+    assert prov["question_truncated"] is False
     assert (prov["reranked_top"], prov["rerank_max_tokens"]) == (200, 256)
     assert prov["settings"]["rerank_budget_ms"] == 8000
     assert prov["settings"]["passages_per_article"] == 3
@@ -875,6 +883,15 @@ def test_rerank_max_caps_pairs(tmp_path):
     prov = out["provenance"]
     assert not any(n.startswith("capped: rerank_max") for n in prov["notes"])
     assert (prov["reranked"], prov["reranked_top"], prov["rerank_max_tokens"]) == (True, 2, 256)
+
+
+def test_provenance_records_a_cut_question(tmp_path):
+    scorer = FakeScorer()
+    scorer.cut_words = 2
+    svc, _, cid = _confirmed(tmp_path, scorer=scorer)
+    out = svc.search_passages(cid)
+    assert out["provenance"]["question_truncated"] is True
+    assert out["provenance"]["settings"]["rerank_question_max_tokens"] == 64
 
 
 def test_abstract_tier_survives_a_full_full_text_tier(tmp_path):

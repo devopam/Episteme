@@ -186,11 +186,16 @@ DEFAULT_PASSAGE_MIN_WORDS = 20
 DEFAULT_PASSAGE_MAX_WORDS = 300
 DEFAULT_RERANK_MAX = 10
 DEFAULT_RERANK_MAX_TOKENS = 256
+# The question side of a pair is cut to this many tokens (EPISTEME_RERANK_QUESTION_MAX_TOKENS;
+# must be below the pair length), so a long question cannot fill the whole pair.
+DEFAULT_RERANK_QUESTION_MAX_TOKENS = 64
 DEFAULT_RERANK_BUDGET_MS = 8000
-# Environment of a Hugging Face model load from the local cache: offline mode, and no
-# safetensors auto-conversion (transformers otherwise starts a thread that contacts the
-# Hub for a .bin-only snapshot, even with local_files_only).
-HF_OFFLINE_LOAD_ENV = {"HF_HUB_OFFLINE": "1", "DISABLE_SAFETENSORS_CONVERSION": "1"}
+# Environment of a Hugging Face model load from the local cache: no safetensors
+# auto-conversion (transformers otherwise starts a thread that contacts the Hub for a
+# .bin-only snapshot, even with local_files_only). HF_HUB_OFFLINE is not set here:
+# huggingface_hub reads it once at import, so setting it at call time has no effect;
+# the loads pass local_files_only=True instead.
+HF_OFFLINE_LOAD_ENV = {"DISABLE_SAFETENSORS_CONVERSION": "1"}
 # Bake-off candidate (MIT licence). Symmetric model: one id and revision for both sides.
 BGE_BASE_MODEL = "BAAI/bge-base-en-v1.5"
 BGE_BASE_REVISION = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
@@ -723,6 +728,7 @@ class Settings:
     passage_max_words: int = DEFAULT_PASSAGE_MAX_WORDS
     rerank_max: int = DEFAULT_RERANK_MAX
     rerank_max_tokens: int = DEFAULT_RERANK_MAX_TOKENS
+    rerank_question_max_tokens: int = DEFAULT_RERANK_QUESTION_MAX_TOKENS
     rerank_budget_ms: int = DEFAULT_RERANK_BUDGET_MS
     harness_max_candidates: int = DEFAULT_HARNESS_MAX_CANDIDATES
     harness_request_timeout_s: int = DEFAULT_HARNESS_REQUEST_TIMEOUT_S
@@ -751,9 +757,10 @@ class Settings:
 @contextmanager
 def hf_offline_load() -> Iterator[None]:
     """Set ``HF_OFFLINE_LOAD_ENV`` for the duration of a model load from the local
-    cache, then restore the previous values. ``HF_HUB_OFFLINE`` reaches code that reads
-    it at call time; ``DISABLE_SAFETENSORS_CONVERSION`` stops the transformers
-    auto-conversion thread (it is read at call time)."""
+    cache, then restore the previous values. ``DISABLE_SAFETENSORS_CONVERSION`` stops the
+    transformers auto-conversion thread (transformers reads it at call time). The change
+    is process-wide, not per thread: the cross-encoder load runs under the scorer lock,
+    so no other scorer load overlaps it."""
     saved = {k: os.environ.get(k) for k in HF_OFFLINE_LOAD_ENV}
     os.environ.update(HF_OFFLINE_LOAD_ENV)
     try:
@@ -787,6 +794,15 @@ def get_settings() -> Settings:
     if db_target == "secondary" and not secondary:
         raise ConfigError("EPISTEME_DB_TARGET=secondary but PGDATABASE_SECONDARY is not set")
     pg_database = secondary if db_target == "secondary" else _get("PGDATABASE", "episteme")
+    rerank_max_tokens = _get_positive_int("EPISTEME_RERANK_MAX_TOKENS", DEFAULT_RERANK_MAX_TOKENS)
+    rerank_question_max_tokens = _get_positive_int(
+        "EPISTEME_RERANK_QUESTION_MAX_TOKENS", DEFAULT_RERANK_QUESTION_MAX_TOKENS
+    )
+    if rerank_question_max_tokens >= rerank_max_tokens:
+        raise ConfigError(
+            f"EPISTEME_RERANK_QUESTION_MAX_TOKENS ({rerank_question_max_tokens}) must be "
+            f"less than EPISTEME_RERANK_MAX_TOKENS ({rerank_max_tokens})"
+        )
     return Settings(
         data_root=data_root,
         raw_root=raw_root,
@@ -1038,9 +1054,8 @@ def get_settings() -> Settings:
             "EPISTEME_PASSAGE_MAX_WORDS", DEFAULT_PASSAGE_MAX_WORDS
         ),
         rerank_max=_get_positive_int("EPISTEME_RERANK_MAX", DEFAULT_RERANK_MAX),
-        rerank_max_tokens=_get_positive_int(
-            "EPISTEME_RERANK_MAX_TOKENS", DEFAULT_RERANK_MAX_TOKENS
-        ),
+        rerank_max_tokens=rerank_max_tokens,
+        rerank_question_max_tokens=rerank_question_max_tokens,
         rerank_budget_ms=_get_positive_int("EPISTEME_RERANK_BUDGET_MS", DEFAULT_RERANK_BUDGET_MS),
         harness_max_tool_calls=_get_positive_int_or_default(
             "EPISTEME_HARNESS_MAX_TOOL_CALLS", DEFAULT_HARNESS_MAX_TOOL_CALLS

@@ -168,6 +168,27 @@ def test_unknown_directory_refused(monkeypatch):
     assert "--data-dir" in str(exc.value)
 
 
+def test_index_directory_none_when_role_cannot_read_setting():
+    # current_setting('data_directory') raises InsufficientPrivilege for a role without
+    # pg_read_all_settings; the tool rolls back and returns None so the --data-dir hint shows.
+    class _Raising(_Cur):
+        def execute(self, query, params=None):
+            raise psycopg.errors.InsufficientPrivilege("permission denied")
+
+    class _RConn(_Conn):
+        rolled_back = 0
+
+        def cursor(self):
+            return _Raising(self)
+
+        def rollback(self):
+            self.rolled_back += 1
+
+    conn = _RConn()
+    assert tool.index_directory(conn) is None
+    assert conn.rolled_back >= 1
+
+
 def test_plan_only_without_yes(monkeypatch):
     _stub(monkeypatch)
     conn = _Conn(activity=[(1, "0:01", "SELECT 1")])  # busy, but no check without --yes

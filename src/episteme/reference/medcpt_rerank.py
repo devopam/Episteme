@@ -5,7 +5,9 @@ Face cache at a pinned revision (``local_files_only``, ``use_safetensors=False``
 snapshot has ``pytorch_model.bin`` only, and ``config.hf_offline_load()`` so transformers
 starts no safetensors auto-conversion). Only ``medcpt.download_models("cross")``
 downloads. The score is the single logit of the model; a higher score means a more
-relevant passage. A pair is cut to ``rerank_max_tokens`` tokens (the passage side).
+relevant passage. A pair is cut to ``rerank_max_tokens`` tokens: the question side first
+to ``rerank_question_max_tokens`` (``question_truncated`` records the cut), then the
+passage side.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ class CrossEncoderScorer:
         self._model = model
         self.model = model_id
         self.revision = revision
+        self.question_truncated = False  # set by score / score_batches
         if hasattr(model, "eval"):
             model.eval()
 
@@ -48,6 +51,17 @@ class CrossEncoderScorer:
             ) from exc
         return cls(tokenizer, model, model_id, revision)
 
+    def _cut_question(self, question: str) -> str:
+        """The question cut to ``rerank_question_max_tokens`` tokens. A question that
+        fills the whole pair would leave no room for the passage (the tokenizer raises
+        with ``only_second``). Sets ``question_truncated``."""
+        limit = config.get_settings().rerank_question_max_tokens
+        ids = self._tokenizer(question, add_special_tokens=False)["input_ids"]
+        self.question_truncated = len(ids) > limit
+        if not self.question_truncated:
+            return question
+        return self._tokenizer.decode(ids[:limit], skip_special_tokens=True)
+
     def _score_batch(self, question: str, passages: list[str]) -> list[float]:
         settings = config.get_settings()
         torch.set_num_threads(settings.medcpt_threads)
@@ -65,8 +79,10 @@ class CrossEncoderScorer:
 
     def score(self, question: str, passages: list[str]) -> list[float]:
         """One score per passage, in the order of ``passages``."""
+        self.question_truncated = False
         if not passages:
             return []
+        question = self._cut_question(question)
         step = config.get_settings().medcpt_batch
         out: list[float] = []
         for start in range(0, len(passages), step):
@@ -82,8 +98,10 @@ class CrossEncoderScorer:
     ) -> list[float] | None:
         """Like ``score``, but ``None`` when a batch would start after ``deadline``
         (a ``clock()`` value): never a partial list."""
+        self.question_truncated = False
         if not passages:
             return []
+        question = self._cut_question(question)
         step = config.get_settings().medcpt_batch
         out: list[float] = []
         for start in range(0, len(passages), step):

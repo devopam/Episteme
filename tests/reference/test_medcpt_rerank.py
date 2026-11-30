@@ -13,7 +13,12 @@ class FakeTokenizer:
     def __init__(self) -> None:
         self.calls: list[tuple[list, dict]] = []
 
-    def __call__(self, questions, passages, **kwargs):
+    def decode(self, ids, **kwargs):
+        return " ".join(f"w{i}" for i in ids)
+
+    def __call__(self, questions, passages=None, **kwargs):
+        if passages is None:  # one text alone: word-level ids (the question cut)
+            return {"input_ids": list(range(len(questions.split())))}
         self.calls.append(((list(questions), list(passages)), kwargs))
         # the score of a passage is its length: the fake model reads it back
         ids = torch.tensor([[float(len(p))] for p in passages])
@@ -29,9 +34,16 @@ class FakeModel:
         return type("Out", (), {"logits": inputs["input_ids"]})()
 
 
-def _batch(monkeypatch, size, max_tokens=256):
+def _batch(monkeypatch, size, max_tokens=256, q_tokens=64):
     fake = type(
-        "S", (), {"medcpt_batch": size, "medcpt_threads": 1, "rerank_max_tokens": max_tokens}
+        "S",
+        (),
+        {
+            "medcpt_batch": size,
+            "medcpt_threads": 1,
+            "rerank_max_tokens": max_tokens,
+            "rerank_question_max_tokens": q_tokens,
+        },
     )()
     monkeypatch.setattr(config, "get_settings", lambda: fake)
 
@@ -50,6 +62,34 @@ def test_score_keeps_order(monkeypatch):
     assert questions == ["q", "q", "q"] and passages == ["aaa", "a", "aa"]
     assert kw["truncation"] == "only_second"
     assert kw["max_length"] == 123  # the rerank_max_tokens setting
+
+
+def test_long_question_is_cut_before_pairing(monkeypatch):
+    _batch(monkeypatch, 32, max_tokens=20, q_tokens=5)
+    scorer, tok, _ = _scorer()
+    long_q = " ".join(f"t{i}" for i in range(50))
+    out = scorer.score(long_q, ["aaa", "a"])
+    assert out == [3.0, 1.0]  # scored, no error
+    (questions, _), kw = tok.calls[0]
+    assert questions == ["w0 w1 w2 w3 w4"] * 2  # the question side is 5 tokens
+    assert kw["truncation"] == "only_second"
+    assert scorer.question_truncated is True
+
+
+def test_short_question_is_not_cut(monkeypatch):
+    _batch(monkeypatch, 32, q_tokens=5)
+    scorer, tok, _ = _scorer()
+    scorer.score("what is x", ["aaa"])
+    (questions, _), _kw = tok.calls[0]
+    assert questions == ["what is x"]
+    assert scorer.question_truncated is False
+
+
+def test_score_batches_records_the_cut(monkeypatch):
+    _batch(monkeypatch, 32, q_tokens=2)
+    scorer, _, _ = _scorer()
+    assert scorer.score_batches("a b c d", ["x"], deadline=10.0, clock=lambda: 0.0) == [1.0]
+    assert scorer.question_truncated is True
 
 
 def test_attributes():
@@ -120,7 +160,6 @@ def test_load_is_offline(monkeypatch):
 
     from episteme.reference import medcpt_rerank
 
-    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     monkeypatch.delenv("DISABLE_SAFETENSORS_CONVERSION", raising=False)
     seen: list[tuple[str, tuple, dict, dict]] = []
 
@@ -141,7 +180,7 @@ def test_load_is_offline(monkeypatch):
         config.MEDCPT_CROSS_MODEL,
         config.MEDCPT_CROSS_REVISION,
     )
-    offline = {"HF_HUB_OFFLINE": "1", "DISABLE_SAFETENSORS_CONVERSION": "1"}
+    offline = {"DISABLE_SAFETENSORS_CONVERSION": "1"}
     (tname, targs, tkw, tenv), (mname, margs, mkw, menv) = seen
     assert (tname, mname) == ("tokenizer", "model")
     assert targs == margs == (config.MEDCPT_CROSS_MODEL,)
@@ -153,17 +192,17 @@ def test_load_is_offline(monkeypatch):
     }
     assert tenv == menv == offline
     # The previous environment is back after the load.
-    assert "HF_HUB_OFFLINE" not in os.environ
     assert "DISABLE_SAFETENSORS_CONVERSION" not in os.environ
 
 
 def test_hf_offline_load_restores_previous_values(monkeypatch):
     import os
 
-    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
-    monkeypatch.delenv("DISABLE_SAFETENSORS_CONVERSION", raising=False)
+    monkeypatch.setenv("DISABLE_SAFETENSORS_CONVERSION", "0")
     with config.hf_offline_load():
-        assert os.environ["HF_HUB_OFFLINE"] == "1"
         assert os.environ["DISABLE_SAFETENSORS_CONVERSION"] == "1"
-    assert os.environ["HF_HUB_OFFLINE"] == "0"
+    assert os.environ["DISABLE_SAFETENSORS_CONVERSION"] == "0"
+    monkeypatch.delenv("DISABLE_SAFETENSORS_CONVERSION")
+    with config.hf_offline_load():
+        pass
     assert "DISABLE_SAFETENSORS_CONVERSION" not in os.environ

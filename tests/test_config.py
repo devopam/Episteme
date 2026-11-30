@@ -298,6 +298,7 @@ _PASSAGE_DEFAULTS = {
     "passage_max_words": 300,
     "rerank_max": 10,
     "rerank_max_tokens": 256,
+    "rerank_question_max_tokens": 64,
     "rerank_budget_ms": 8000,
 }
 _PASSAGE_ENV = {
@@ -305,6 +306,7 @@ _PASSAGE_ENV = {
     "passage_max_words": "EPISTEME_PASSAGE_MAX_WORDS",
     "rerank_max": "EPISTEME_RERANK_MAX",
     "rerank_max_tokens": "EPISTEME_RERANK_MAX_TOKENS",
+    "rerank_question_max_tokens": "EPISTEME_RERANK_QUESTION_MAX_TOKENS",
     "rerank_budget_ms": "EPISTEME_RERANK_BUDGET_MS",
 }
 
@@ -319,11 +321,20 @@ def test_passage_settings_defaults(fresh_config):
 
 
 def test_passage_settings_env_override(fresh_config):
-    text = "".join(f"{env}=7\n" for env in _PASSAGE_ENV.values())
+    q_env = _PASSAGE_ENV["rerank_question_max_tokens"]
+    text = "".join(f"{env}=7\n" for env in _PASSAGE_ENV.values() if env != q_env)
+    text += f"{q_env}=3\n"  # must stay below rerank_max_tokens
     cfg = fresh_config(text)
     s = cfg.get_settings()
     for field in _PASSAGE_ENV:
-        assert getattr(s, field) == 7
+        assert getattr(s, field) == (3 if field == "rerank_question_max_tokens" else 7)
+
+
+@pytest.mark.parametrize("q", ["256", "300"])
+def test_rerank_question_max_tokens_must_be_below_pair_length(fresh_config, q):
+    cfg = fresh_config(f"EPISTEME_RERANK_QUESTION_MAX_TOKENS={q}\n")
+    with pytest.raises(cfg.ConfigError, match="EPISTEME_RERANK_QUESTION_MAX_TOKENS"):
+        cfg.get_settings()
 
 
 @pytest.mark.parametrize("field", sorted(_PASSAGE_ENV))

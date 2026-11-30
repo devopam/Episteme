@@ -756,6 +756,7 @@ class QuestionService:
                 "include_narrower": include_narrower,
                 "rerank_max": rerank_max,
                 "rerank_max_tokens": max_tokens,
+                "rerank_question_max_tokens": settings.rerank_question_max_tokens,
                 "rerank_budget_ms": budget_ms,
                 "passages_per_article": ppa_default,
                 "max_articles": max_articles,
@@ -763,6 +764,9 @@ class QuestionService:
             "reranked": scores is not None,
             "reranked_top": rerank_max,
             "rerank_max_tokens": max_tokens,
+            "question_truncated": bool(
+                scores is not None and getattr(self._scorer, "question_truncated", False)
+            ),
             "rerank_model": rerank_model,
             "rerank_revision": rerank_revision,
             "notes": notes + notes_extra,
