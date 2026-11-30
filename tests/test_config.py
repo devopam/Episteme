@@ -322,17 +322,30 @@ def test_passage_settings_defaults(fresh_config):
 
 def test_passage_settings_env_override(fresh_config):
     q_env = _PASSAGE_ENV["rerank_question_max_tokens"]
-    text = "".join(f"{env}=7\n" for env in _PASSAGE_ENV.values() if env != q_env)
-    text += f"{q_env}=3\n"  # must stay below rerank_max_tokens
+    m_env = _PASSAGE_ENV["rerank_max_tokens"]
+    text = "".join(f"{env}=7\n" for env in _PASSAGE_ENV.values() if env not in (q_env, m_env))
+    text += f"{q_env}=3\n{m_env}=100\n"  # question limit <= pair length - 16
     cfg = fresh_config(text)
     s = cfg.get_settings()
+    expected = {"rerank_question_max_tokens": 3, "rerank_max_tokens": 100}
     for field in _PASSAGE_ENV:
-        assert getattr(s, field) == (3 if field == "rerank_question_max_tokens" else 7)
+        assert getattr(s, field) == expected.get(field, 7)
 
 
-@pytest.mark.parametrize("q", ["256", "300"])
-def test_rerank_question_max_tokens_must_be_below_pair_length(fresh_config, q):
+def test_rerank_question_max_tokens_240_of_256_is_ok(fresh_config):
+    cfg = fresh_config("EPISTEME_RERANK_QUESTION_MAX_TOKENS=240\n")
+    assert cfg.get_settings().rerank_question_max_tokens == 240
+
+
+@pytest.mark.parametrize("q", ["241", "256", "300"])
+def test_rerank_question_max_tokens_needs_room_for_the_passage(fresh_config, q):
     cfg = fresh_config(f"EPISTEME_RERANK_QUESTION_MAX_TOKENS={q}\n")
+    with pytest.raises(cfg.ConfigError, match="special tokens"):
+        cfg.get_settings()
+
+
+def test_lowering_pair_length_alone_needs_a_lower_question_limit(fresh_config):
+    cfg = fresh_config("EPISTEME_RERANK_MAX_TOKENS=79\n")  # the default question limit is 64
     with pytest.raises(cfg.ConfigError, match="EPISTEME_RERANK_QUESTION_MAX_TOKENS"):
         cfg.get_settings()
 

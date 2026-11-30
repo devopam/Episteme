@@ -187,8 +187,10 @@ DEFAULT_PASSAGE_MAX_WORDS = 300
 DEFAULT_RERANK_MAX = 10
 DEFAULT_RERANK_MAX_TOKENS = 256
 # The question side of a pair is cut to this many tokens (EPISTEME_RERANK_QUESTION_MAX_TOKENS;
-# must be below the pair length), so a long question cannot fill the whole pair.
+# at most the pair length minus 16), so a long question cannot fill the whole pair.
 DEFAULT_RERANK_QUESTION_MAX_TOKENS = 64
+# Tokens kept free in a pair for special tokens and re-tokenizing the cut question.
+RERANK_PAIR_RESERVE_TOKENS = 16
 DEFAULT_RERANK_BUDGET_MS = 8000
 # Environment of a Hugging Face model load from the local cache: no safetensors
 # auto-conversion (transformers otherwise starts a thread that contacts the Hub for a
@@ -798,10 +800,12 @@ def get_settings() -> Settings:
     rerank_question_max_tokens = _get_positive_int(
         "EPISTEME_RERANK_QUESTION_MAX_TOKENS", DEFAULT_RERANK_QUESTION_MAX_TOKENS
     )
-    if rerank_question_max_tokens >= rerank_max_tokens:
+    if rerank_question_max_tokens > rerank_max_tokens - RERANK_PAIR_RESERVE_TOKENS:
         raise ConfigError(
-            f"EPISTEME_RERANK_QUESTION_MAX_TOKENS ({rerank_question_max_tokens}) must be "
-            f"less than EPISTEME_RERANK_MAX_TOKENS ({rerank_max_tokens})"
+            f"EPISTEME_RERANK_QUESTION_MAX_TOKENS ({rerank_question_max_tokens}) must be at "
+            f"most EPISTEME_RERANK_MAX_TOKENS ({rerank_max_tokens}) minus "
+            f"{RERANK_PAIR_RESERVE_TOKENS}: the pair also holds special tokens, and the cut "
+            "question can re-tokenize to a longer text, so the passage needs room"
         )
     return Settings(
         data_root=data_root,

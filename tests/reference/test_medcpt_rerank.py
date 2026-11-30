@@ -73,7 +73,6 @@ def test_long_question_is_cut_before_pairing(monkeypatch):
     (questions, _), kw = tok.calls[0]
     assert questions == ["w0 w1 w2 w3 w4"] * 2  # the question side is 5 tokens
     assert kw["truncation"] == "only_second"
-    assert scorer.question_truncated is True
 
 
 def test_short_question_is_not_cut(monkeypatch):
@@ -82,14 +81,15 @@ def test_short_question_is_not_cut(monkeypatch):
     scorer.score("what is x", ["aaa"])
     (questions, _), _kw = tok.calls[0]
     assert questions == ["what is x"]
-    assert scorer.question_truncated is False
 
 
 def test_score_batches_records_the_cut(monkeypatch):
     _batch(monkeypatch, 32, q_tokens=2)
     scorer, _, _ = _scorer()
-    assert scorer.score_batches("a b c d", ["x"], deadline=10.0, clock=lambda: 0.0) == [1.0]
-    assert scorer.question_truncated is True
+    out = scorer.score_batches("a b c d", ["x"], deadline=10.0, clock=lambda: 0.0)
+    assert out == ([1.0], True)
+    out = scorer.score_batches("a b", ["x"], deadline=10.0, clock=lambda: 0.0)
+    assert out == ([1.0], False)  # each call has its own flag; nothing is shared
 
 
 def test_attributes():
@@ -100,7 +100,7 @@ def test_attributes():
 def test_empty_passages():
     scorer, tok, model = _scorer()
     assert scorer.score("q", []) == []
-    assert scorer.score_batches("q", [], deadline=0.0) == []
+    assert scorer.score_batches("q", [], deadline=0.0) == ([], False)
     assert model.batches == 0 and tok.calls == []
 
 
@@ -109,7 +109,7 @@ def test_score_batches_all_when_in_time(monkeypatch):
     scorer, _, model = _scorer()
     passages = ["a", "bb", "ccc", "dddd", "eeeee"]
     out = scorer.score_batches("q", passages, deadline=100.0, clock=lambda: 0.0)
-    assert out == scorer.score("q", passages)
+    assert out == (scorer.score("q", passages), False)
     assert model.batches >= 3
 
 

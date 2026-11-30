@@ -209,18 +209,17 @@ class FakeScorer:
 
     def __init__(self):
         self.calls: list[tuple] = []
-        self.question_truncated = False
         self.cut_words = 100  # a question of more words counts as cut
 
     def score_batches(self, question, passages, deadline, clock):
         self.calls.append((question, list(passages), deadline))
-        self.question_truncated = len(question.split()) > self.cut_words
+        truncated = len(question.split()) > self.cut_words
         out: list[float] = []
         for start in range(0, len(passages), 2):
             if clock() > deadline:
                 return None
             out.extend(float(p.split(":")[1]) for p in passages[start : start + 2])
-        return out
+        return out, truncated
 
 
 class FakeClock:
@@ -944,6 +943,27 @@ def test_scoring_calls_are_serialized(tmp_path):
         t.join()
     assert len(scorer.calls) == 4 and scorer.peak == 1
     assert all(r == results[0] for r in results)
+
+
+def test_interleaved_calls_keep_their_own_truncation_flag(tmp_path):
+    scorer = SlowScorer()
+    scorer.cut_words = 3
+    svc, _, _ = _confirmed(tmp_path, scorer=scorer)
+    long_q, short_q = "one two three four five six seven", "short"
+    results: dict[int, dict] = {}
+
+    def run(n, question):
+        results[n] = svc._search_passages_for(["D9000001", "D9000007"], question, False, None)
+
+    threads = [
+        threading.Thread(target=run, args=(n, long_q if n % 2 == 0 else short_q)) for n in range(6)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for n, out in results.items():
+        assert out["provenance"]["question_truncated"] is (n % 2 == 0)
 
 
 def test_search_passages_log_line(tmp_path):

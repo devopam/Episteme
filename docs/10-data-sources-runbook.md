@@ -2367,14 +2367,14 @@ The acceptance above ran on 308k passages. Before `search_passages` goes live on
 | `EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS` | 20, 300 | Words per passage (section 5.1) |
 | `EPISTEME_RERANK_MAX` | 10 | BM25 candidates that the cross-encoder scores, for each tier. The rest of the tier keeps the BM25 order |
 | `EPISTEME_RERANK_MAX_TOKENS` | 256 | Token length of one (question, passage) pair |
-| `EPISTEME_RERANK_QUESTION_MAX_TOKENS` | 64 | Token length of the question side of a pair. Must be less than `EPISTEME_RERANK_MAX_TOKENS` |
+| `EPISTEME_RERANK_QUESTION_MAX_TOKENS` | 64 | Token length of the question side of a pair. At most `EPISTEME_RERANK_MAX_TOKENS` minus 16 |
 | `EPISTEME_RERANK_BUDGET_MS` | 8000 | Time for the re-rank of both tiers. A batch that would start after it gives the BM25 order for the whole result and the note `not reranked: budget` |
 | `EPISTEME_BM25_MAINTENANCE_WORK_MEM` | `1GB` | `maintenance_work_mem` of a BM25 build |
 | `EPISTEME_API_LIMIT_BM25_CANDIDATES`, `..._PASSAGE_SCAN`, `..._PASSAGES_PER_ARTICLE`, `..._MAX_ARTICLES`, `..._NARROWER_MAX` | `200,1000`, `2000,10000`, `3,10`, `20,100`, `50,200` | Result limits as `<default>,<max>` (`api_settings sync`) |
 
 The re-rank budget is checked before each batch. It never cuts a running batch. 20 pairs are less than `medcpt_batch` (32), so they are one batch: the check runs once, before it, and a batch that starts in time runs to its end (a re-rank of 8.9 s against the 8 s budget was measured).
 
-`EPISTEME_RERANK_QUESTION_MAX_TOKENS` (default 64, must be less than `EPISTEME_RERANK_MAX_TOKENS`) cuts the question side of each pair, so a long question cannot fill the pair. The passage side keeps the rest. The provenance of the result says `question_truncated: true` when the cut applied.
+`EPISTEME_RERANK_QUESTION_MAX_TOKENS` (default 64) cuts the question side of each pair, so a long question cannot fill the pair. The passage side keeps the rest. The question limit must be at most `EPISTEME_RERANK_MAX_TOKENS` minus 16: a pair also holds special tokens, and the cut question can re-tokenize to a longer text. The server refuses to start otherwise. With the default 64, `EPISTEME_RERANK_MAX_TOKENS` must be 80 or more. To set `EPISTEME_RERANK_MAX_TOKENS` below 80, lower `EPISTEME_RERANK_QUESTION_MAX_TOKENS` too. The provenance of the result says `question_truncated: true` when the cut applied.
 
 Why 10 and 256: the cross-encoder runs at 2.0 pairs/s at 512 tokens, 2.9 at 256 and 6.0 at 128 on the laptop CPU (i7-10510U, 4 threads). Int8 dynamic quantization gave 4.4 pairs/s at 256 tokens, but only 8 of the top 10 stayed the same. It is not used. Raise `EPISTEME_RERANK_MAX` and `EPISTEME_RERANK_MAX_TOKENS` on faster hardware.
 

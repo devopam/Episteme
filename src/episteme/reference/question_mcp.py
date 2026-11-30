@@ -721,6 +721,7 @@ class QuestionService:
             top.extend(idx[:rerank_max])
 
         scores: list[float | None] | None = None
+        question_truncated = False
         rerank_ms = 0.0
         if top:
             scorer = self._get_scorer()  # a first-call load is outside the budget
@@ -733,11 +734,12 @@ class QuestionService:
                 rerank_ms = round((time.perf_counter() - t1) * 1000, 1)
             if top_scores is None:
                 notes_extra.append("not reranked: budget")
-            elif len(top_scores) != len(top):
-                raise RuntimeError(f"cross-encoder gave {len(top_scores)} scores for {len(top)}")
+            elif len(top_scores[0]) != len(top):
+                raise RuntimeError(f"cross-encoder gave {len(top_scores[0])} scores for {len(top)}")
             else:
                 scores = [None] * len(rows)
-                for i, sc in zip(top, top_scores, strict=True):
+                question_truncated = top_scores[1]
+                for i, sc in zip(top, top_scores[0], strict=True):
                     scores[i] = sc
         articles = order_results(
             rows,
@@ -764,9 +766,7 @@ class QuestionService:
             "reranked": scores is not None,
             "reranked_top": rerank_max,
             "rerank_max_tokens": max_tokens,
-            "question_truncated": bool(
-                scores is not None and getattr(self._scorer, "question_truncated", False)
-            ),
+            "question_truncated": question_truncated,
             "rerank_model": rerank_model,
             "rerank_revision": rerank_revision,
             "notes": notes + notes_extra,
