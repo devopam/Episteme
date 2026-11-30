@@ -67,8 +67,8 @@ def grant_owner(conn) -> None:
 
 
 def clear(conn) -> None:
-    """Empty every table the tests fill, drop the reg_record and label_section_release
-    partitions and the test AACT schema."""
+    """Empty every table the tests fill, drop the reg_record, label_section_release and
+    label_release partitions and the test AACT schema."""
     with conn.cursor() as cur:
         cur.execute(
             "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
@@ -77,12 +77,14 @@ def clear(conn) -> None:
         for (name,) in cur.fetchall():
             cur.execute(sql.SQL("DROP TABLE {} CASCADE").format(sql.Identifier("episteme", name)))
         # The label history partitions (migration 0020; test_api_label_changes creates them).
-        cur.execute(
-            "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
-            "WHERE i.inhparent = to_regclass('episteme.label_section_release')"
-        )
-        for (name,) in cur.fetchall():
-            cur.execute(sql.SQL("DROP TABLE {}").format(sql.Identifier("episteme", name)))
+        for parent in ("label_section_release", "label_release"):
+            cur.execute(
+                "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
+                "WHERE i.inhparent = to_regclass(%s)",
+                (f"episteme.{parent}",),
+            )
+            for (name,) in cur.fetchall():
+                cur.execute(sql.SQL("DROP TABLE {}").format(sql.Identifier("episteme", name)))
         cur.execute(
             "TRUNCATE episteme.reg_release, episteme.label_section, episteme.label_substance, "
             "episteme.faers_moiety_quarter, episteme.faers_quarter_totals, "

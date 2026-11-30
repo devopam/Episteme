@@ -5,9 +5,18 @@
 
 Reads the loaded DailyMed labels (``episteme.articles`` with ``source = 'dailymed'``, their
 ``article_body.body_text`` and their ``label_section`` rows) and writes one partition of
-``episteme.label_section_release`` (migration 0020) for the release, with the
-``reg_release`` row (``dataset = 'dailymed_sections'``) and a ``load_commit`` audit row, in
-one transaction. The EU labels in ``label_section`` (``ema_epar``) are never read.
+``episteme.label_section_release`` (migration 0020) for the release, one partition of
+``episteme.label_release`` (one row per label: version, effective date and the UNIIs of its
+``label_substance`` rows), the ``reg_release`` row (``dataset = 'dailymed_sections'``) and a
+``load_commit`` audit row, in one transaction. The EU labels in ``label_section`` and
+``label_substance`` (``ema_epar``) are never read.
+
+**Labels.** ``label_release`` keeps, per release, which labels exist and which substances
+they name, so ``label_changes`` still finds a label that a later load dropped (the load
+deletes its ``label_substance`` rows). Every loaded DailyMed article gets a row (also one
+with no section); ``uniis`` is its distinct non-empty ``label_substance.unii`` values, sorted
+(``[]`` for none). Count checks: the rows equal the DailyMed articles, and the UNIIs written
+equal the distinct (article, UNII) links of ``label_substance``.
 
 **Fingerprint.** For each section: its own text is its span of ``body_text`` minus the
 spans of the sections strictly inside it (``own_spans``). Offsets are 0-based and
@@ -72,6 +81,8 @@ SOURCE = "dailymed"
 STAGE = "snapshot"
 DATASET = "dailymed_sections"
 PARENT_TABLE = "label_section_release"
+LABEL_TABLE = "label_release"
+LABEL_COLUMNS = ("release_id", "set_id", "spl_version", "effective_date", "uniis")
 CHANGE_RULE = "changed = different sha256 of the whitespace-normalised section text"
 FAILED_INPUTS_FILE = "failed_inputs.json"
 COLUMNS = (
@@ -217,20 +228,15 @@ def partition_name(release_id: str) -> str:
     return f"{PARENT_TABLE}_{check_release_id(release_id).replace('-', '')}"
 
 
-def label_rows(
-    release_id: str,
-    article_id: str,
-    version: Any,
-    effective_date: Any,
-    body_text: str | None,
-    sections: list[dict],
-) -> list[tuple]:
-    """The COPY rows (``COLUMNS`` order) of one loaded label. ``SnapshotRefused`` names
-    the label when its id, version, effective date or text cannot be used (the run exits
-    1 with the cause; the transaction is rolled back)."""
+def label_partition_name(release_id: str) -> str:
+    return f"{LABEL_TABLE}_{check_release_id(release_id).replace('-', '')}"
+
+
+def _label_head(article_id: str, version: Any, effective_date: Any) -> tuple[str, int, date | None]:
+    """``(set_id, spl_version, effective_date)`` of one loaded label; ``SnapshotRefused``
+    names the label when its id, version or effective date cannot be used."""
     if not article_id.startswith(ID_PREFIX):
         raise SnapshotRefused(f"{article_id}: not a DailyMed article id")
-    set_id = article_id[len(ID_PREFIX) :]
     try:
         spl_version = int(str(version).strip())
     except (TypeError, ValueError):
@@ -245,6 +251,31 @@ def label_rows(
             raise SnapshotRefused(
                 f"{article_id}: book_meta effective_date is not YYYY-MM-DD ({effective_date!r})"
             ) from None
+    return article_id[len(ID_PREFIX) :], spl_version, eff
+
+
+def label_row(
+    release_id: str, article_id: str, version: Any, effective_date: Any, uniis: Iterable[Any]
+) -> tuple:
+    """The ``label_release`` row (``LABEL_COLUMNS`` order) of one loaded label: the distinct
+    non-empty UNIIs, sorted (``[]`` for none)."""
+    set_id, spl_version, eff = _label_head(article_id, version, effective_date)
+    clean = sorted({str(u).strip() for u in uniis if u is not None and str(u).strip()})
+    return (release_id, set_id, spl_version, eff, clean)
+
+
+def label_rows(
+    release_id: str,
+    article_id: str,
+    version: Any,
+    effective_date: Any,
+    body_text: str | None,
+    sections: list[dict],
+) -> list[tuple]:
+    """The COPY rows (``COLUMNS`` order) of one loaded label. ``SnapshotRefused`` names
+    the label when its id, version, effective date or text cannot be used (the run exits
+    1 with the cause; the transaction is rolled back)."""
+    set_id, spl_version, eff = _label_head(article_id, version, effective_date)
     if not sections:
         return []
     if body_text is None:
@@ -413,8 +444,12 @@ def check_complete(
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
-def _pages(conn: Any, batch: int) -> Iterator[list[tuple[str, Any, Any, str | None, list[dict]]]]:
-    """Pages of ``(article_id, version, effective_date, body_text, sections)``, by id."""
+def _pages(
+    conn: Any, batch: int
+) -> Iterator[list[tuple[str, Any, Any, str | None, list[dict], list[str]]]]:
+    """Pages of ``(article_id, version, effective_date, body_text, sections, uniis)``, by
+    id. ``uniis``: the ``label_substance.unii`` values of the label (repeats and NULLs
+    included; ``label_row`` cleans them)."""
     last = ""
     while True:
         with conn.cursor() as cur:
@@ -444,7 +479,18 @@ def _pages(conn: Any, batch: int) -> Iterator[list[tuple[str, Any, Any, str | No
                 secs.setdefault(aid, []).append(
                     {"loinc_code": code, "title": title, "start_offset": start, "end_offset": end}
                 )
-        yield [(h[0], h[1], h[2], bodies.get(h[0]), secs.get(h[0], [])) for h in heads]
+            cur.execute(
+                "SELECT s.article_id, s.unii FROM episteme.label_substance s "
+                "WHERE s.article_id = ANY(%s)",
+                (ids,),
+            )
+            links: dict[str, list[str]] = {}
+            for aid, unii in cur.fetchall():
+                links.setdefault(aid, []).append(unii)
+        yield [
+            (h[0], h[1], h[2], bodies.get(h[0]), secs.get(h[0], []), links.get(h[0], []))
+            for h in heads
+        ]
         last = ids[-1]
 
 
@@ -457,10 +503,11 @@ def snapshot(
     force_reason: str | None = None,
     overridden: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Write the partition of ``release_id`` and its ``reg_release`` row, with the audit
-    row(s), in one transaction (REPEATABLE READ). ``overridden``: the completeness causes
-    that ``--force --reason`` overrides (a ``force_override`` row). ``SnapshotRefused``
-    for an older release id or a count mismatch; any error rolls everything back."""
+    """Write the partitions of ``release_id`` (sections and labels) and its
+    ``reg_release`` row, with the audit row(s), in one transaction (REPEATABLE READ).
+    ``overridden``: the completeness causes that ``--force --reason`` overrides (a
+    ``force_override`` row). ``SnapshotRefused`` for an older release id or a count
+    mismatch; any error rolls everything back."""
     from psycopg import pq, sql
 
     release_id = check_release_id(release_id)
@@ -468,6 +515,8 @@ def snapshot(
         raise ValueError("batch_labels must be at least 1")
     part = partition_name(release_id)
     part_ident = sql.Identifier("episteme", part)
+    lpart = label_partition_name(release_id)
+    lpart_ident = sql.Identifier("episteme", lpart)
     if conn.info.transaction_status != pq.TransactionStatus.IDLE:
         raise RuntimeError("snapshot needs a connection with no open transaction")
     with audit_trail.deferred_mirror(conn):
@@ -485,36 +534,62 @@ def snapshot(
                         f"release {release_id} is older than the newest kept release {newest}; "
                         "snapshots are taken in load order"
                     )
-                cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"episteme.{part}",))
-                replaced = bool(cur.fetchone()[0])
-                if replaced:
-                    cur.execute(sql.SQL("TRUNCATE {}").format(part_ident))
-                else:
-                    cur.execute(
-                        sql.SQL(
-                            "CREATE TABLE {} PARTITION OF episteme.label_section_release "
-                            "FOR VALUES IN ({})"
-                        ).format(part_ident, sql.Literal(release_id))
-                    )
+                replaced = False
+                for ident, name, parent in (
+                    (part_ident, part, PARENT_TABLE),
+                    (lpart_ident, lpart, LABEL_TABLE),
+                ):
+                    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"episteme.{name}",))
+                    if cur.fetchone()[0]:
+                        replaced = True
+                        cur.execute(sql.SQL("TRUNCATE {}").format(ident))
+                    else:
+                        cur.execute(
+                            sql.SQL("CREATE TABLE {} PARTITION OF {} FOR VALUES IN ({})").format(
+                                ident,
+                                sql.Identifier("episteme", parent),
+                                sql.Literal(release_id),
+                            )
+                        )
                 cur.execute(
                     "SELECT count(*) FROM episteme.label_section s "
                     "JOIN episteme.articles a ON a.id = s.article_id AND a.source = %s",
                     (SOURCE,),
                 )
                 expected = int(cur.fetchone()[0])
-            written = labels = 0
+                cur.execute(
+                    "SELECT count(*) FROM episteme.articles a WHERE a.source = %s", (SOURCE,)
+                )
+                expected_labels = int(cur.fetchone()[0])
+                cur.execute(
+                    "SELECT count(DISTINCT (s.article_id, btrim(s.unii))) "
+                    "FROM episteme.label_substance s "
+                    "JOIN episteme.articles a ON a.id = s.article_id AND a.source = %s "
+                    "WHERE coalesce(btrim(s.unii), '') <> ''",
+                    (SOURCE,),
+                )
+                expected_links = int(cur.fetchone()[0])
+            written = labels = label_count = links = 0
             copy_sql = sql.SQL("COPY {} ({}) FROM STDIN").format(
                 part_ident, sql.SQL(", ").join(sql.Identifier(c) for c in COLUMNS)
             )
+            label_copy_sql = sql.SQL("COPY {} ({}) FROM STDIN").format(
+                lpart_ident, sql.SQL(", ").join(sql.Identifier(c) for c in LABEL_COLUMNS)
+            )
             for page in _pages(conn, batch_labels):
-                rows = [r for lab in page for r in label_rows(release_id, *lab)]
+                rows = [r for lab in page for r in label_rows(release_id, *lab[:5])]
+                heads = [label_row(release_id, lab[0], lab[1], lab[2], lab[5]) for lab in page]
                 labels += sum(1 for lab in page if lab[4])
-                if not rows:
-                    continue
                 with conn.cursor() as cur:
-                    with cur.copy(copy_sql) as cp:
-                        for r in rows:
-                            cp.write_row(r)
+                    with cur.copy(label_copy_sql) as cp:
+                        for h in heads:
+                            cp.write_row(h)
+                    if rows:
+                        with cur.copy(copy_sql) as cp:
+                            for r in rows:
+                                cp.write_row(r)
+                label_count += len(heads)
+                links += sum(len(h[4]) for h in heads)
                 written += len(rows)
             if written == 0:
                 raise SnapshotRefused("no DailyMed label section is loaded; nothing to snapshot")
@@ -522,6 +597,16 @@ def snapshot(
                 raise SnapshotRefused(
                     f"wrote {written} fingerprints but label_section holds {expected} DailyMed "
                     "rows; rolled back"
+                )
+            if label_count != expected_labels:
+                raise SnapshotRefused(
+                    f"wrote {label_count} label rows but articles holds {expected_labels} "
+                    "DailyMed labels; rolled back"
+                )
+            if links != expected_links:
+                raise SnapshotRefused(
+                    f"wrote {links} label UNIIs but label_substance holds {expected_links} "
+                    "DailyMed links; rolled back"
                 )
             with conn.cursor() as cur:
                 cur.execute(
@@ -545,6 +630,9 @@ def snapshot(
             summary = {
                 "release_id": release_id,
                 "partition": part,
+                "label_partition": lpart,
+                "label_rows": label_count,
+                "label_uniis": links,
                 "rows": written,
                 "labels": labels,
                 "replaced": replaced,
@@ -572,10 +660,11 @@ def snapshot(
         except BaseException:
             audit_trail.rollback(conn)
             raise
-    # Planner statistics for the new partition (after the commit; best effort).
+    # Planner statistics for the new partitions (after the commit; best effort).
     try:
         with conn.cursor() as cur:
             cur.execute(sql.SQL("ANALYZE {}").format(part_ident))
+            cur.execute(sql.SQL("ANALYZE {}").format(lpart_ident))
         conn.commit()
     except Exception as e:  # noqa: BLE001 - the snapshot is committed; say so and go on
         conn.rollback()

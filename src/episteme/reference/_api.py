@@ -26,6 +26,8 @@ from episteme.reference.claims import Claim, Coverage, LookupResult, Method, Pro
 INTERNAL_SCHEMA = "episteme_api_internal"
 
 # Every internal lookup function the API layer defines. ``call`` runs only these.
+# ``label_changes`` (migration 0020) returns one row with one jsonb value, not ``claim_row``
+# rows.
 INTERNAL_FUNCTIONS: frozenset[str] = frozenset(
     {
         "resolve_entity",
@@ -40,6 +42,7 @@ INTERNAL_FUNCTIONS: frozenset[str] = frozenset(
         "graph_neighbours",
         "search_text",
         "lookup_code",
+        "label_changes",
     }
 )
 

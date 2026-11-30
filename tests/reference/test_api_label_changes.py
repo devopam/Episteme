@@ -2,12 +2,15 @@
 (section fingerprints) and the EU revision dates (EMA medicines), as one jsonb envelope
 (pg: episteme_test only).
 
-Fixture: two kept releases of ``dailymed_sections``, R1 2026-01-31 and R2 2026-03-31, for
-the metformin family (substance 1; set B lists the salt UNII) and one aspirin label:
+Fixture: two kept releases of ``dailymed_sections``, R1 2026-01-31 and R2 2026-03-31 (each
+with its label_section_release and label_release partition), for the metformin family
+(substance 1; set B lists the salt UNII) and one aspirin label. The labels are found by the
+UNIIs of each release's label_release rows: no DailyMed label_substance row is seeded, as in
+production after a load dropped a label.
 
 * setA: the boxed warning changes (safety) and a section is added, effective 2026-03-10.
 * setB: the adverse reactions change (safety), effective 2026-01-20: before the period.
-* setC: in R1 only (label removed; its label_substance link is kept here).
+* setC: in R1 only (label removed; it has no current label_substance row).
 * setD: a new SPL version with no section text change (version only).
 * setE: two 42229-5 sections with no title, and a section inserted between them in R2.
 * setF: the warnings and precautions change (safety); no effective date in either release.
@@ -137,16 +140,48 @@ _EU_END = [
 ]
 
 
-def _release(conn, release_id: str, rows: list[tuple], *, latest: bool) -> None:
-    """A kept snapshot release: its partition (the snapshot's DDL) and reg_release row."""
+# The UNIIs that each label lists (label_release.uniis).
+_UNIIS = {
+    "setA": ["UNIIMET01"],
+    "setB": ["UNIIMET02"],
+    "setC": ["UNIIMET01"],
+    "setD": ["UNIIMET01"],
+    "setE": ["UNIIMET01"],
+    "setF": ["UNIIMET01"],
+    "setG": ["UNIIMET01"],
+    "setX": ["UNIIASP03"],
+}
+
+
+def _labels_of(rows: list[tuple]) -> list[tuple]:
+    """The label_release rows (set_id, spl_version, effective_date, uniis) of section rows."""
+    seen: dict[str, tuple] = {}
+    for set_id_, version, eff, *_ in rows:
+        seen.setdefault(set_id_, (set_id_, version, eff, _UNIIS[set_id_]))
+    return list(seen.values())
+
+
+def _release(
+    conn, release_id: str, rows: list[tuple], *, latest: bool, labels: list[tuple] | None = None
+) -> None:
+    """A kept snapshot release: both partitions (the snapshot's DDL), their rows and the
+    reg_release row. ``labels`` defaults to the labels of ``rows``."""
     with conn.cursor() as cur:
-        cur.execute(
-            sql.SQL(
-                "CREATE TABLE {} PARTITION OF episteme.label_section_release FOR VALUES IN ({})"
-            ).format(
-                sql.Identifier("episteme", snapshot.partition_name(release_id)),
-                sql.Literal(release_id),
+        for parent, part in (
+            ("label_section_release", snapshot.partition_name(release_id)),
+            ("label_release", snapshot.label_partition_name(release_id)),
+        ):
+            cur.execute(
+                sql.SQL("CREATE TABLE {} PARTITION OF {} FOR VALUES IN ({})").format(
+                    sql.Identifier("episteme", part),
+                    sql.Identifier("episteme", parent),
+                    sql.Literal(release_id),
+                )
             )
+        cur.executemany(
+            "INSERT INTO episteme.label_release (release_id, set_id, spl_version, "
+            "effective_date, uniis) VALUES (%s, %s, %s, %s, %s)",
+            [(release_id, *lab) for lab in (_labels_of(rows) if labels is None else labels)],
         )
         cur.executemany(
             "INSERT INTO episteme.label_section_release (release_id, set_id, spl_version, "
@@ -166,12 +201,10 @@ def _seed(conn) -> None:
     _release(conn, R1, _R1_ROWS, latest=False)
     _release(conn, R2, _R2_ROWS, latest=True)
     with conn.cursor() as cur:
+        # Only the EU label link (the EPAR route); the DailyMed labels are found through
+        # label_release.
         cur.execute(
             "INSERT INTO episteme.label_substance (article_id, unii) VALUES "
-            "('dailymed:setA', 'UNIIMET01'), ('dailymed:setB', 'UNIIMET02'), "
-            "('dailymed:setC', 'UNIIMET01'), ('dailymed:setD', 'UNIIMET01'), "
-            "('dailymed:setE', 'UNIIMET01'), ('dailymed:setF', 'UNIIMET01'), "
-            "('dailymed:setG', 'UNIIMET01'), ('dailymed:setX', 'UNIIASP03'), "
             "('ema_epar:doc3', 'UNIIMET02')"
         )
         cur.execute(
@@ -255,6 +288,35 @@ def test_label_changes_exact_rows(db):
     assert out["notes"] == [NET, EU_NOTE]
     assert out["matched"] == len(out["rows"]) == 10
     assert out["missing"] == []
+
+
+def test_label_changes_removed_label_found_without_current_link(db):
+    """A label linked in the base release and absent from the end release is one
+    label_removed row, though today's label_substance has no row for it."""
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT count(*) FROM episteme.label_substance WHERE article_id LIKE 'dailymed:%'"
+        )
+        assert cur.fetchone()[0] == 0
+    db.rollback()
+    rows = [r for r in _call(db, 1, FROM, TO)["rows"] if r["set_id"] == "setC"]
+    assert [(r["change"], r["spl_version_before"], r["spl_version_after"]) for r in rows] == [
+        ("label_removed", 5, None)
+    ]
+
+
+def test_label_changes_relinked_label_is_compared_not_removed(db):
+    """A label in both releases whose UNII link is only in the base release is compared
+    (its sections), not reported as removed or added."""
+    with db.cursor() as cur:
+        cur.execute(
+            "UPDATE episteme.label_release SET uniis = '{}' "
+            "WHERE release_id = %s AND set_id = 'setB'",
+            (R2,),
+        )
+    db.commit()
+    rows = [r for r in _call(db, 1, FROM, TO)["rows"] if r["set_id"] == "setB"]
+    assert [r["change"] for r in rows] == ["section_changed"]
 
 
 def test_label_changes_safety_first_order(db):
@@ -409,6 +471,28 @@ def test_label_changes_truncates(db):
     assert out["matched"] == 3
 
 
+def test_internal_label_changes_is_complete(db):
+    """The complete function (the Python lookup) has no cap; the public one cuts."""
+    _set_limit(db, "label_changes", 3)
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT episteme_api_internal.label_changes(%s, %s::date, %s::date)", (1, FROM, TO)
+            )
+            (full,) = cur.fetchone()
+        db.rollback()
+        capped = _call(db, 1, FROM, TO)
+    finally:
+        api_settings.sync(db)
+    assert len(full["rows"]) == full["matched"] == 10
+    assert not any(n.startswith("truncated:") for n in full["notes"])
+    assert capped["rows"] == full["rows"][:3]
+    assert capped["notes"] == [*full["notes"], "truncated: 3 of 10"]
+    assert {k: v for k, v in capped.items() if k not in ("rows", "notes", "matched")} == {
+        k: v for k, v in full.items() if k not in ("rows", "notes", "matched")
+    }
+
+
 def test_label_changes_budget_spent_gives_no_rows(db):
     _set_limit(db, "time_budget_ms", 1)
     try:
@@ -449,6 +533,26 @@ def _su_dsn() -> str:
     return make_conninfo(**parts)
 
 
+def test_pipeline_role_calls_internal_label_changes(db):
+    """episteme_app (the Python lookups) executes the complete function, not the public one."""
+    su_dsn = _su_dsn()
+    with psycopg.connect(su_dsn, autocommit=False) as su:
+        su.execute((DB_DIR / "grants" / "0015_api_roles.sql").read_text(encoding="utf-8"))
+        su.commit()
+    grant_owner(db)
+    with psycopg.connect(su_dsn, autocommit=False) as su:
+        if su.execute("SELECT to_regrole('episteme_app') IS NULL").fetchone()[0]:
+            pytest.skip("role episteme_app does not exist")
+        su.execute("SET ROLE episteme_app")
+        (out,) = su.execute(
+            "SELECT episteme_api_internal.label_changes(%s, %s::date, %s::date)", (1, FROM, TO)
+        ).fetchone()
+        assert _us(out) == _US_EXPECTED
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            su.execute("SELECT episteme_api.label_changes(%s, %s::date, %s::date)", (1, FROM, TO))
+        su.rollback()
+
+
 def test_reader_can_call_label_changes(db):
     su_dsn = _su_dsn()
     with psycopg.connect(su_dsn, autocommit=False) as su:
@@ -469,9 +573,15 @@ def test_reader_can_call_label_changes(db):
     try:
         with psycopg.connect(make_conninfo(**parts), autocommit=False) as reader:
             as_reader = _call(reader, 1, FROM, TO)
-            # The reader reads no table itself.
+            # The reader reads no table itself and cannot call the complete function.
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 reader.execute("SELECT count(*) FROM episteme.label_section_release")
+            reader.rollback()
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                reader.execute(
+                    "SELECT episteme_api_internal.label_changes(%s, %s::date, %s::date)",
+                    (1, FROM, TO),
+                )
             reader.rollback()
     finally:
         with psycopg.connect(su_dsn, autocommit=True) as su:
@@ -481,9 +591,9 @@ def test_reader_can_call_label_changes(db):
     assert _us(as_reader) == _US_EXPECTED
     with db.cursor() as cur:
         cur.execute(
-            "SELECT has_table_privilege('episteme_api_owner', "
-            "'episteme.label_section_release', 'SELECT')"
+            "SELECT has_table_privilege('episteme_api_owner', t, 'SELECT') "
+            "FROM unnest(ARRAY['episteme.label_section_release', 'episteme.label_release']) AS t"
         )
-        (owner_reads,) = cur.fetchone()
+        owner_reads = [r[0] for r in cur.fetchall()]
     db.rollback()
-    assert owner_reads is True
+    assert owner_reads == [True, True]

@@ -155,7 +155,7 @@ DECLARE
         'resolve_entity', 'substance_family', 'approval_status', 'safety_actions',
         'current_label', 'label_section_text', 'trials', 'faers_counts',
         'literature_by_mesh', 'graph_neighbours', 'search_text', 'lookup_code',
-        'fts_doc', 'abstract_doc', 'norm_name'];
+        'label_changes', 'fts_doc', 'abstract_doc', 'norm_name'];
     r record;
 BEGIN
     IF to_regrole('episteme_app') IS NULL THEN

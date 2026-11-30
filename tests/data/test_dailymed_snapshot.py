@@ -226,6 +226,9 @@ def test_release_id_of_naming(tmp_path):
 
 def test_release_id_check_and_partition_name():
     assert snap.partition_name("2026-11-10") == "label_section_release_20261110"
+    assert snap.label_partition_name("2026-11-10") == "label_release_20261110"
+    with pytest.raises(ValueError):
+        snap.label_partition_name("2026-11-1")
     for bad in ("2026-13-01", "2026-11-1", "20261110", "2026-11-10'; DROP", ""):
         with pytest.raises(ValueError):
             snap.check_release_id(bad)
@@ -251,6 +254,28 @@ def test_label_rows():
         snap.label_rows("2026-11-10", "dailymed:abc", None, None, "x", secs)
     with pytest.raises(RuntimeError, match="not a DailyMed article id"):
         snap.label_rows("2026-11-10", "ema_epar:x", 1, None, "x", secs)
+
+
+def test_label_row():
+    row = snap.label_row(
+        "2026-11-10", "dailymed:abc", "3", "2024-01-15", ["U2", None, " U1 ", "U2", ""]
+    )
+    r = dict(zip(snap.LABEL_COLUMNS, row, strict=True))
+    assert (r["release_id"], r["set_id"], r["spl_version"], str(r["effective_date"])) == (
+        "2026-11-10",
+        "abc",
+        3,
+        "2024-01-15",
+    )
+    assert r["uniis"] == ["U1", "U2"]
+    # No link and no effective date: an empty array and NULL, no error.
+    assert snap.label_row("2026-11-10", "dailymed:abc", 3, None, [])[3:] == (None, [])
+    with pytest.raises(RuntimeError, match="no usable version"):
+        snap.label_row("2026-11-10", "dailymed:abc", None, None, [])
+    with pytest.raises(RuntimeError, match="not a DailyMed article id"):
+        snap.label_row("2026-11-10", "ema_epar:x", 1, None, [])
+    with pytest.raises(RuntimeError, match="effective_date is not YYYY-MM-DD"):
+        snap.label_row("2026-11-10", "dailymed:abc", 1, "2024", [])
 
 
 def test_safety_loinc_list():
@@ -592,12 +617,14 @@ def _schema():
 
 
 def _drop_partitions(cur) -> None:
-    cur.execute(
-        "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
-        "WHERE i.inhparent = 'episteme.label_section_release'::regclass"
-    )
-    for (name,) in cur.fetchall():
-        cur.execute(f'DROP TABLE episteme."{name}"')
+    for parent in ("label_section_release", "label_release"):
+        cur.execute(
+            "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
+            "WHERE i.inhparent = %s::regclass",
+            (f"episteme.{parent}",),
+        )
+        for (name,) in cur.fetchall():
+            cur.execute(f'DROP TABLE episteme."{name}"')
 
 
 @pytest.fixture
@@ -684,6 +711,27 @@ def _partition_rows(conn, release_id: str) -> list[tuple]:
         return cur.fetchall()
 
 
+def _label_partition_rows(conn, release_id: str) -> list[tuple]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT set_id, spl_version, effective_date, uniis FROM episteme.label_release "
+            "WHERE release_id = %s ORDER BY 1",
+            (release_id,),
+        )
+        return cur.fetchall()
+
+
+def _current_links(conn) -> dict[str, list[str]]:
+    """set_id -> the sorted distinct UNIIs of its DailyMed label_substance rows."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT substr(s.article_id, 10), array_agg(DISTINCT s.unii ORDER BY s.unii) "
+            "FROM episteme.label_substance s WHERE s.article_id LIKE 'dailymed:%' "
+            "AND coalesce(s.unii, '') <> '' GROUP BY 1"
+        )
+        return dict(cur.fetchall())
+
+
 def _releases(conn) -> list[tuple]:
     with conn.cursor() as cur:
         cur.execute(
@@ -725,6 +773,8 @@ def test_snapshot_writes_partition_and_release(db, tmp_path, monkeypatch):
     with db.cursor() as cur:
         cur.execute("SELECT to_regclass('episteme.label_section_release_20261110')")
         assert cur.fetchone()[0] is None
+        cur.execute("SELECT to_regclass('episteme.label_release_20261110')")
+        assert cur.fetchone()[0] is None
     assert _releases(db) == [] and _audit_count(db, "2026-11-10") == 0
 
     monkeypatch.setattr(audit_trail, "commit", real_commit)
@@ -741,6 +791,15 @@ def test_snapshot_writes_partition_and_release(db, tmp_path, monkeypatch):
         ("42229-5", "", 2),
     }
     assert {(r[5], str(r[6])) for r in rows} == {(1, "2024-01-15")}
+    # label_release: one row per label, with the UNIIs of its label_substance rows.
+    labels = _label_partition_rows(db, "2026-11-10")
+    links = _current_links(db)
+    assert [lab[0] for lab in labels] == sorted(sids)
+    assert all(links.get(lab[0]) for lab in labels)
+    assert {lab[0]: lab[3] for lab in labels} == {s: links[s] for s in sids}
+    assert {(lab[1], str(lab[2])) for lab in labels} == {(1, "2024-01-15")}
+    assert (res["label_partition"], res["label_rows"]) == ("label_release_20261110", 2)
+    assert res["label_uniis"] == sum(len(v) for v in links.values())
     assert _releases(db) == [("2026-11-10", expected, "loaded", True)]
     assert _audit_count(db, "2026-11-10") == 1
     with db.cursor() as cur:
@@ -788,9 +847,19 @@ def test_snapshot_rerun_replaces_partition_only(db, tmp_path):
             (f"dailymed:{sids[1]}",),
         )
     db.commit()
+    first_labels = _label_partition_rows(db, "2026-11-10")
+    # A label link that a later load drops: the new snapshot of 2026-11-20 holds the label
+    # without it; 2026-11-10 keeps it.
+    with db.cursor() as cur:
+        cur.execute(
+            "DELETE FROM episteme.label_substance WHERE article_id = %s", (f"dailymed:{sids[0]}",)
+        )
+    db.commit()
     res = _snap(db, "2026-11-20", batch_labels=50)
     assert res["replaced"] is True and res["previous_latest"] == "2026-11-20"
     assert _partition_rows(db, "2026-11-10") == first
+    assert _label_partition_rows(db, "2026-11-10") == first_labels
+    assert {lab[0]: lab[3] for lab in _label_partition_rows(db, "2026-11-20")}[sids[0]] == []
     second = _partition_rows(db, "2026-11-20")
     assert len(second) == len(first) - 2
     assert _releases(db) == [
@@ -847,6 +916,29 @@ def test_eu_labels_not_fingerprinted(db, tmp_path):
     sid = set_id("ab", 1)
     _extract_and_load(db, tmp_path, {sid: _nested_label(sid)})
     _add_eu_label(db)
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO episteme.label_substance (article_id, unii) "
+            "VALUES ('ema_epar:EMEA-H-C-000001', 'EUUNII0001')"
+        )
+    db.commit()
     res = _snap(db, "2026-11-10", batch_labels=10)
     assert res["rows"] == _dailymed_section_rows(db) == 5
     assert {r[0] for r in _partition_rows(db, "2026-11-10")} == {sid}
+    labels = _label_partition_rows(db, "2026-11-10")
+    assert [lab[0] for lab in labels] == [sid]
+    assert "EUUNII0001" not in labels[0][3]
+
+
+@pytest.mark.pg
+def test_snapshot_label_without_sections_still_gets_a_label_row(db, tmp_path):
+    sids = [set_id("ab", 1), set_id("cd", 2)]
+    _extract_and_load(db, tmp_path, {s: _nested_label(s) for s in sids})
+    with db.cursor() as cur:
+        cur.execute(
+            "DELETE FROM episteme.label_section WHERE article_id = %s", (f"dailymed:{sids[1]}",)
+        )
+    db.commit()
+    res = _snap(db, "2026-11-10", batch_labels=1)
+    assert (res["labels"], res["label_rows"]) == (1, 2)
+    assert [lab[0] for lab in _label_partition_rows(db, "2026-11-10")] == sorted(sids)

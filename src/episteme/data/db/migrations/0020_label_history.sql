@@ -1,10 +1,12 @@
--- Migration 0020 -- label change history: the fingerprint table label_section_release
--- and the lookup episteme_api.label_changes (with the helper dmy_date and the result
--- limit family label_changes).
+-- Migration 0020 -- label change history: the fingerprint table label_section_release,
+-- the per-release label table label_release, and the lookup label_changes
+-- (episteme_api_internal.label_changes, complete; episteme_api.label_changes, capped),
+-- with the helper dmy_date and the result limit family label_changes.
 -- Idempotent. Apply after 0019, as episteme_sys_admin (owner). One transaction. Then run
 -- the roles file grants/0015_api_roles.sql as superuser (the reader may execute the new
 -- public function only after it) and `python -m episteme.reference.api_settings sync`
--- (the API owner reads label_section_release only after it), on each database.
+-- (the API owner reads label_section_release and label_release only after it), on each
+-- database.
 -- Design: docs/superpowers/specs/2026-11-30-label-history-design.md (section 6).
 --
 -- label_section_release holds one row per DailyMed label section per kept DailyMed
@@ -20,6 +22,14 @@
 -- title_norm: the title lower-cased and whitespace-normalised ('' for no title).
 -- occurrence: 1, 2, ... among the sections of the label with the same loinc_code and
 -- title_norm, in document order (start_offset, end_offset descending, loinc_code, title).
+--
+-- label_release holds one row per DailyMed label per kept release: its SPL version, its
+-- effective date and the UNIIs of its active ingredients (the label_substance rows at
+-- snapshot time; '{}' when there is none). The snapshot writes its partition
+-- label_release_<yyyymmdd> in the same transaction as label_section_release_<yyyymmdd>.
+-- label_changes finds a substance's labels in each release here, so a label that a later
+-- load dropped (its label_substance rows are deleted with it) is still found in the
+-- release that held it.
 
 BEGIN;
 
@@ -39,6 +49,18 @@ CREATE TABLE IF NOT EXISTS episteme.label_section_release (
 -- A partitioned index: every partition the snapshot creates gets its own.
 CREATE INDEX IF NOT EXISTS label_section_release_set_id_idx
     ON episteme.label_section_release (set_id);
+
+CREATE TABLE IF NOT EXISTS episteme.label_release (
+    release_id     text   NOT NULL,
+    set_id         text   NOT NULL,
+    spl_version    int    NOT NULL,
+    effective_date date,
+    uniis          text[] NOT NULL,
+    PRIMARY KEY (release_id, set_id)
+) PARTITION BY LIST (release_id);
+-- A partitioned index (every partition gets its own): the labels of a set of UNIIs.
+CREATE INDEX IF NOT EXISTS label_release_uniis_idx
+    ON episteme.label_release USING gin (uniis);
 
 -- The result limit of label_changes (the row cap; seed value equals
 -- config.API_RESULT_LIMITS, a test compares them; `api_settings sync` applies overrides).
@@ -63,13 +85,15 @@ EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format THEN
 END
 $$;
 
--- label_changes: the label changes of a substance's moiety family between two kept
--- releases. Returns one jsonb object {rows, notes, provenance, matched, missing}.
+-- label_changes (complete; the Python lookup calls it): the label changes of a
+-- substance's moiety family between two kept releases. Returns one jsonb object {rows,
+-- notes, provenance, matched, missing}.
 --   * Period: p_from and p_to are needed and p_from <= p_to; else no rows and the one note
 --     'period not valid: ...'. An unknown substance: the note 'substance <key> not found'.
 --   * Kept DailyMed releases: the reg_release rows of dataset 'dailymed_sections' with
---     status 'loaded', a YYYY-MM-DD release_id and their partition
---     label_section_release_<yyyymmdd>. None: 'dailymed_sections' in missing.
+--     status 'loaded', a YYYY-MM-DD release_id and both partitions
+--     label_section_release_<yyyymmdd> and label_release_<yyyymmdd>. None:
+--     'dailymed_sections' in missing.
 --   * Base = the newest kept release on or before p_from; with none, the first kept
 --     release and the note 'history starts <first>; changes before it are not
 --     determinable'. End = the newest kept release on or before p_to (none: no US
@@ -77,9 +101,10 @@ $$;
 --     <newest>'. Base = end: the note 'one release only in the period' and no US rows.
 --     Otherwise the note 'net changes between two releases; a change made and undone
 --     between them is not visible'.
---   * Labels: the DailyMed set ids of label_substance rows whose unii is the UNII of a
---     member of the family (as current_label), in both releases. label_substance holds
---     the current load only: a label whose link is gone is not found.
+--   * Labels: the set ids whose label_release row in the base or in the end release lists
+--     a UNII of a member of the family (uniis && the family UNIIs). A label is present in
+--     a release when it has a label_release row there: a label of the base release only is
+--     found even after its current label_substance rows are gone.
 --   * US rows, by section identity (set_id, loinc_code, title_norm, occurrence): a
 --     different text_hash is 'section_changed', a section of the end release only
 --     'section_added', of the base release only 'section_removed'; a label of one
@@ -103,16 +128,16 @@ $$;
 --     last_updated_date differs from the base release (or it is not in the base release),
 --     or its last_updated_date (DD/MM/YYYY) is in the period. Each EU row has the note
 --     'EU: revision date only; no section-level history', also once in notes. Order:
---     product number. EU rows follow the US rows.
---   * Cap: the first limit_for('label_changes') rows, then the note 'truncated: <kept> of
---     <total>'. matched: the rows returned.
+--     product number. EU rows follow the US rows. A product that is new in the end
+--     release counts as 'eu_revised' (it has no revision in the base release).
+--   * No cap (the public function caps). matched: the number of rows.
 --   * Time budget: deadline statement_timestamp() + limit_for('time_budget_ms'), checked
 --     before the US step and before the EU step (a step that has started finishes). Spent
 --     before a step: no rows at all and only the note 'not run: time budget of <n> ms
 --     spent; no partial result'.
--- Dataset and release ids are SQL literals in the reg_record and label_section_release
--- queries, so that the plan prunes to one partition per release.
-CREATE OR REPLACE FUNCTION episteme_api.label_changes(
+-- Dataset and release ids are SQL literals in the reg_record, label_release and
+-- label_section_release queries, so that the plan prunes to one partition per release.
+CREATE OR REPLACE FUNCTION episteme_api_internal.label_changes(
     p_substance_key bigint, p_from date, p_to date)
 RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER
@@ -132,7 +157,6 @@ DECLARE
     c_eu_basis  constant text :=
         'revision_number or last_updated_date differs between the EMA medicines releases, '
         'or last_updated_date is in the period';
-    v_limit     int := episteme_api_internal.limit_for('label_changes');
     v_budget    int := episteme_api_internal.limit_for('time_budget_ms');
     v_deadline  timestamptz :=
         statement_timestamp() + make_interval(secs => v_budget / 1000.0);
@@ -154,7 +178,6 @@ DECLARE
     v_us_rows   jsonb := '[]'::jsonb;
     v_eu_rows   jsonb := '[]'::jsonb;
     v_rows      jsonb;
-    v_total     int;
     v_spent     boolean := false;
     v_lu        date;
     v_basis     text;
@@ -196,13 +219,15 @@ BEGIN
 
         -- US: the kept DailyMed releases.
         IF to_regclass('episteme.label_section_release') IS NOT NULL
-           AND to_regclass('episteme.reg_release') IS NOT NULL
-           AND to_regclass('episteme.label_substance') IS NOT NULL THEN
+           AND to_regclass('episteme.label_release') IS NOT NULL
+           AND to_regclass('episteme.reg_release') IS NOT NULL THEN
             SELECT array_agg(rr.release_id ORDER BY rr.release_id COLLATE "C") INTO v_kept
               FROM episteme.reg_release rr
              WHERE rr.dataset = c_dataset AND rr.status = 'loaded'
                AND rr.release_id ~ '^\d{4}-\d{2}-\d{2}$'
                AND to_regclass('episteme.label_section_release_'
+                               || replace(rr.release_id, '-', '')) IS NOT NULL
+               AND to_regclass('episteme.label_release_'
                                || replace(rr.release_id, '-', '')) IS NOT NULL;
         END IF;
         IF coalesce(cardinality(v_kept), 0) = 0 THEN
@@ -232,9 +257,19 @@ BEGIN
                 END IF;
                 EXECUTE format($q$
                     WITH lab AS (
-                        SELECT DISTINCT substr(ls.article_id, 10) AS set_id
-                          FROM episteme.label_substance ls
-                         WHERE ls.unii = ANY ($1) AND starts_with(ls.article_id, 'dailymed:')
+                        SELECT l.set_id FROM episteme.label_release l
+                         WHERE l.release_id = %L AND l.uniis && $1
+                        UNION
+                        SELECT l.set_id FROM episteme.label_release l
+                         WHERE l.release_id = %L AND l.uniis && $1
+                    ), bl AS (
+                        SELECT l.set_id, l.spl_version AS v
+                          FROM episteme.label_release l
+                         WHERE l.release_id = %L AND l.set_id IN (SELECT lab.set_id FROM lab)
+                    ), el AS (
+                        SELECT l.set_id, l.spl_version AS v, l.effective_date AS eff
+                          FROM episteme.label_release l
+                         WHERE l.release_id = %L AND l.set_id IN (SELECT lab.set_id FROM lab)
                     ), b AS (
                         SELECT r.set_id, r.spl_version, r.loinc_code, r.title, r.title_norm,
                                r.occurrence, r.text_hash
@@ -245,11 +280,6 @@ BEGIN
                                r.title, r.title_norm, r.occurrence, r.text_hash
                           FROM episteme.label_section_release r
                          WHERE r.release_id = %L AND r.set_id IN (SELECT lab.set_id FROM lab)
-                    ), bl AS (
-                        SELECT b.set_id, max(b.spl_version) AS v FROM b GROUP BY b.set_id
-                    ), el AS (
-                        SELECT e.set_id, max(e.spl_version) AS v, max(e.effective_date) AS eff
-                          FROM e GROUP BY e.set_id
                     ), both_l AS (
                         SELECT bl.set_id, bl.v AS vb, el.v AS ve, el.eff
                           FROM bl JOIN el ON el.set_id = bl.set_id
@@ -342,7 +372,8 @@ BEGIN
                                     k.title_norm COLLATE "C" NULLS FIRST,
                                     k.occurrence NULLS FIRST), '[]'::jsonb)
                       FROM k
-                    $q$, v_base, v_end, v_base, v_end, c_dataset, v_end)
+                    $q$, v_base, v_end, v_base, v_end, v_base, v_end, v_base, v_end,
+                       c_dataset, v_end)
                    INTO v_us_rows
                   USING v_uniis, p_from, c_safety, c_early, c_rule;
             END IF;
@@ -449,13 +480,6 @@ BEGIN
                                 v_budget)];
     END IF;
     v_rows := v_us_rows || v_eu_rows;
-    v_total := jsonb_array_length(v_rows);
-    IF v_total > v_limit THEN
-        SELECT jsonb_agg(t.x ORDER BY t.i) INTO v_rows
-          FROM jsonb_array_elements(v_rows) WITH ORDINALITY AS t(x, i)
-         WHERE t.i <= v_limit;
-        v_notes := v_notes || format('truncated: %s of %s', v_limit, v_total);
-    END IF;
     RETURN jsonb_build_object(
         'rows', v_rows,
         'notes', to_jsonb(v_notes),
@@ -472,8 +496,36 @@ BEGIN
             'eu', jsonb_build_object('dataset', c_eu, 'base_release', v_eu_base,
                                      'end_release', v_eu_end),
             'safety_loinc', to_jsonb(c_safety),
-            'settings', jsonb_build_object('label_changes', v_limit,
-                                           'time_budget_ms', v_budget)));
+            'settings', jsonb_build_object('time_budget_ms', v_budget)));
+END
+$$;
+
+-- Public, capped (family 'label_changes'): the result of the complete function with the
+-- first limit_for('label_changes') rows, then the note 'truncated: <kept> of <total>';
+-- matched is the number of rows returned.
+CREATE OR REPLACE FUNCTION episteme_api.label_changes(
+    p_substance_key bigint, p_from date, p_to date)
+RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    v_out   jsonb := episteme_api_internal.label_changes(p_substance_key, p_from, p_to);
+    v_limit int := episteme_api_internal.limit_for('label_changes');
+    v_total int := jsonb_array_length(v_out -> 'rows');
+BEGIN
+    IF v_total > v_limit THEN
+        v_out := jsonb_set(v_out, '{rows}',
+                           (SELECT jsonb_agg(t.x ORDER BY t.i)
+                              FROM jsonb_array_elements(v_out -> 'rows') WITH ORDINALITY
+                                   AS t(x, i)
+                             WHERE t.i <= v_limit));
+        v_out := jsonb_set(v_out, '{notes}',
+                           (v_out -> 'notes')
+                           || to_jsonb(format('truncated: %s of %s', v_limit, v_total)));
+        v_out := jsonb_set(v_out, '{matched}', to_jsonb(v_limit));
+    END IF;
+    RETURN v_out;
 END
 $$;
 
