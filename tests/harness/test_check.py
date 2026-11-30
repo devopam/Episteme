@@ -87,7 +87,14 @@ def _resolve_for(*names):
 
 
 def test_field_terms_cover_lookups():
-    wanted = {"approval_status", "safety_actions", "current_label", "trials", "faers_counts"}
+    wanted = {
+        "approval_status",
+        "safety_actions",
+        "current_label",
+        "label_changes",
+        "trials",
+        "faers_counts",
+    }
     assert set(FIELD_TERMS) >= wanted
 
 

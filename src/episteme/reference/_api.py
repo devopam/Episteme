@@ -16,6 +16,7 @@ The Python lookups call the complete ("internal") functions of schema
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 
 import psycopg
@@ -45,6 +46,10 @@ INTERNAL_FUNCTIONS: frozenset[str] = frozenset(
         "label_changes",
     }
 )
+
+# The note of every EU row (migration 0020), and the start of the basis note.
+EU_NOTE = "EU: revision date only; no section-level history"
+BASIS_PREFIX = "changes between release "
 
 # Column order of episteme_api_internal.article_row.
 ARTICLE_COLUMNS: tuple[str, ...] = (
@@ -203,4 +208,45 @@ def article_rows_to_result(
     return LookupResult(
         claims=tuple(claims),
         coverage=Coverage(matched=len(claims), missing=tuple(missing), notes=tuple(notes)),
+    )
+
+
+def envelope_to_result(rows: Sequence[tuple]) -> LookupResult:
+    """Map the one-row, one-jsonb result of ``label_changes`` (migration 0020) to a
+    ``LookupResult``. The envelope is ``{rows, notes, provenance, matched, missing}``; each
+    row holds the claim fields of a ``claim_row`` (``text``, ``method``, ``confidence``,
+    ``confidence_basis``, ``source``, ``release_id``, ``source_file``, ``record_key``,
+    ``jurisdiction``) and the change in ``change``, which becomes the claim value. The
+    notes of a row (``effective before the period``) are added to the claim text. When the
+    US comparison ran over two different releases, the first note states the basis:
+    ``changes between release <base> and <end>; <change rule>``. Raises ``ValueError`` for
+    a result that is not one jsonb object."""
+    if len(rows) != 1 or len(rows[0]) != 1:
+        raise ValueError("label_changes returns one row with one jsonb value")
+    env = rows[0][0]
+    if isinstance(env, str | bytes):
+        env = json.loads(env)
+    if not isinstance(env, dict):
+        raise ValueError("label_changes returns a jsonb object")
+    claims: list[Claim] = []
+    for row in env.get("rows") or []:
+        extra = [n for n in row.get("notes") or [] if n != EU_NOTE]
+        text = row["text"] + "".join(f" ({n})" for n in extra)
+        claims.append(_claim({**row, "text": text, "value": row["change"]}))
+    notes = list(env.get("notes") or [])
+    prov = env.get("provenance") or {}
+    us = prov.get("us") or {}
+    if us.get("base_release") and us.get("end_release") and us["base_release"] != us["end_release"]:
+        notes.insert(
+            0,
+            f"{BASIS_PREFIX}{us['base_release']} and {us['end_release']}; "
+            f"{prov.get('change_rule')}",
+        )
+    return LookupResult(
+        claims=tuple(claims),
+        coverage=Coverage(
+            matched=int(env.get("matched", len(claims))),
+            missing=tuple(env.get("missing") or ()),
+            notes=tuple(notes),
+        ),
     )

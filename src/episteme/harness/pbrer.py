@@ -12,8 +12,10 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Literal
 
+from episteme.config import LABEL_SAFETY_LOINC
+from episteme.reference._api import BASIS_PREFIX
 from episteme.reference.claims import Claim, Coverage, LookupResult
-from episteme.reference.lookups import FAERS_LABEL
+from episteme.reference.lookups import FAERS_LABEL, LABEL_HISTORY_GAP
 from episteme.reference.rules import (
     MAH_MARKER,
     Finding,
@@ -29,7 +31,7 @@ Lookup = Callable[[str, dict], LookupResult]
 SECTION_SOURCES: dict[str, tuple[str, ...]] = {
     "2": ("approval_status",),
     "3": ("safety_actions",),
-    "4": ("current_label",),
+    "4": ("current_label", "label_changes"),
     "7": ("trials",),
     "9": ("faers_counts",),
     "11": ("literature",),
@@ -55,6 +57,8 @@ PROSE_BODY = SKELETON_PLACEHOLDER + "to be drafted from the facts in the section
 NO_SOURCE_BODY = SKELETON_PLACEHOLDER + "no public source is mapped to this section in v1."
 
 _NEEDS_DATES = {"safety_actions", "faers_counts"}
+_HISTORY_STARTS = "history starts "
+_LABEL_HISTORY_DATASET = "dailymed_sections"
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,26 @@ def _merge(results: list[LookupResult]) -> LookupResult:
     )
 
 
+def _no_history(changes: LookupResult, end: date) -> bool:
+    """True when the ``label_changes`` result shows no history for the interval: no kept
+    DailyMed release, or a history that starts after the interval end."""
+    if _LABEL_HISTORY_DATASET in changes.coverage.missing:
+        return True
+    for n in changes.coverage.notes:
+        if n.startswith(_HISTORY_STARTS):
+            try:
+                if date.fromisoformat(n[len(_HISTORY_STARTS) :][:10]) > end:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _without_gap_note(r: LookupResult) -> LookupResult:
+    notes = tuple(n for n in r.coverage.notes if n != LABEL_HISTORY_GAP)
+    return LookupResult(r.claims, Coverage(r.coverage.matched, r.coverage.missing, notes))
+
+
 def assemble_facts(
     lookup: Lookup,
     substance: LookupResult,
@@ -105,16 +129,26 @@ def assemble_facts(
     sections: dict[str, LookupResult] = {}
     for section_id, names in SECTION_SOURCES.items():
         results = []
+        by_name: dict[str, int] = {}
         for name in names:
             kwargs = dict(base)
             if name in _NEEDS_DATES:
                 kwargs.update(start=start, end=end)
+            if name == "label_changes":
+                kwargs.update(from_date=start, to_date=end)
             if name == "literature":
                 kwargs["topic"] = None
             r = lookup(name, kwargs)
             if name in INTERVAL_NOTES:
                 r = _merge([r, LookupResult((), Coverage(0, notes=(INTERVAL_NOTES[name],)))])
+            by_name[name] = len(results)
             results.append(r)
+        # ``current_label`` always notes that its own data holds no history; with a
+        # ``label_changes`` result that has history for the interval, the note would be wrong.
+        if "current_label" in by_name and "label_changes" in by_name:
+            if not _no_history(results[by_name["label_changes"]], end):
+                i = by_name["current_label"]
+                results[i] = _without_gap_note(results[i])
         sections[section_id] = _merge(results)
     return PbrerFacts(substance, interval, sections)
 
@@ -142,13 +176,42 @@ def _title_page(facts: PbrerFacts) -> str:
     return f"Substance: {name}\nReporting interval: {start.isoformat()} to {end.isoformat()}"
 
 
+def _section4_rank(c: Claim) -> int:
+    """0 safety-section change, 1 other US change, 2 EU revision, 3 current label section."""
+    if c.method != "computed":
+        return 3
+    if c.provenance.jurisdiction == "EU":
+        return 2
+    parts = (c.provenance.record_key or "").split("#")
+    return 0 if len(parts) > 1 and parts[1] in LABEL_SAFETY_LOINC else 1
+
+
+def _section4_lines(r: LookupResult) -> list[str]:
+    """Section 4: safety-section changes first, then other changes, then EU revisions, then
+    the current label sections, the basis line and the other notes and gaps."""
+    claims = sorted(r.claims, key=_section4_rank)  # stable: SQL order inside a rank
+    basis = [n for n in r.coverage.notes if n.startswith(BASIS_PREFIX)]
+    rest = LookupResult(
+        (),
+        Coverage(
+            r.coverage.matched,
+            r.coverage.missing,
+            tuple(n for n in r.coverage.notes if n not in basis),
+        ),
+    )
+    return [_claim_line(c) for c in claims] + basis + gap_lines(rest)
+
+
 def _body(section_id: str, mah_data: bool, result: LookupResult | None) -> str:
     if mah_data:
         # Company data only: no public fact and no other text goes here.
         return MAH_MARKER
     if result is None:
         return PROSE_BODY if section_id in PROSE_SECTIONS else NO_SOURCE_BODY
-    lines = [_claim_line(c) for c in result.claims] + gap_lines(result)
+    if section_id == "4":
+        lines = _section4_lines(result)
+    else:
+        lines = [_claim_line(c) for c in result.claims] + gap_lines(result)
     if "faers_counts" in SECTION_SOURCES.get(section_id, ()):
         lines.insert(0, FAERS_LABEL)
     return "\n".join(lines) if lines else GAP_PREFIX + "no matching records"

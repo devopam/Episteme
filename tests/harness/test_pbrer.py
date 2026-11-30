@@ -64,7 +64,7 @@ def test_section_sources_match_spec_map():
     assert SECTION_SOURCES == {
         "2": ("approval_status",),
         "3": ("safety_actions",),
-        "4": ("current_label",),
+        "4": ("current_label", "label_changes"),
         "7": ("trials",),
         "9": ("faers_counts",),
         "11": ("literature",),
@@ -211,3 +211,92 @@ def test_trials_and_literature_carry_the_interval_note():
 def test_title_page_shows_substance_and_interval():
     body = skeleton(facts())["Title Page"]
     assert "Examplinib" in body and "2025-01-01" in body and "2025-12-31" in body
+
+
+# --- label_changes in section 4 ---------------------------------------------------------
+SEC4 = "4. Changes to Reference Safety Information"
+
+
+def _change(text, loinc, jur="US"):
+    key = f"dailymed:S#{loinc}#t#1" if loinc else "EMEA/H/C/1"
+    return Claim(
+        text=text,
+        value="section_changed",
+        method="computed",
+        provenance=Provenance("dailymed_sections", "2026-06-30", None, key, jur),
+        confidence=1.0,
+        confidence_basis="rule",
+    )
+
+
+def _lookup4(changes: LookupResult, calls=None):
+    base = make_lookup()
+
+    def lookup(name, kwargs):
+        if name == "label_changes":
+            if calls is not None:
+                calls.append(kwargs)
+            return changes
+        if name == "current_label":
+            return LookupResult(
+                (_claim("label section", "dailymed"),), Coverage(1, notes=(LABEL_GAP,))
+            )
+        return base(name, kwargs)
+
+    return lookup
+
+
+LABEL_GAP = "change history not determinable"
+
+
+def _sec4(changes, calls=None):
+    f = assemble_facts(
+        _lookup4(changes, calls), substance_result(), START, END, tenant="t", caller="c"
+    )
+    return skeleton(f)[SEC4]
+
+
+def test_pbrer_section4_uses_label_changes():
+    calls: list = []
+    body = _sec4(LookupResult((_change("US change", "34066-1"),), Coverage(1)), calls)
+    assert calls[0]["from_date"] == START and calls[0]["to_date"] == END
+    assert "US change [dailymed_sections, release 2026-06-30" in body
+
+
+def test_pbrer_section4_lists_safety_first():
+    other = _change("OTHER", "34068-7")
+    safety = _change("SAFETY", "34066-1")
+    eu = _change("EUREV", None, "EU")
+    notes = ("changes between release 2025-12-31 and 2026-06-30; rule", "a note")
+    body = _sec4(LookupResult((eu, other, safety), Coverage(3, notes=notes)))
+    lines = body.splitlines()
+    idx = {
+        k: next(i for i, ln in enumerate(lines) if ln.startswith(k))
+        for k in (
+            "SAFETY",
+            "OTHER",
+            "EUREV",
+            "label section",
+            "changes between",
+            "Coverage note: a note",
+        )
+    }
+    assert idx["SAFETY"] < idx["OTHER"] < idx["EUREV"] < idx["label section"]
+    assert idx["label section"] < idx["changes between"] < idx["Coverage note: a note"]
+
+
+def test_pbrer_section4_gap_note_only_without_history():
+    with_hist = LookupResult((_change("X", "34066-1"),), Coverage(1))
+    assert LABEL_GAP not in _sec4(with_hist)
+    starts_later = LookupResult(
+        (),
+        Coverage(0, notes=("history starts 2026-03-31; changes before it are not determinable",)),
+    )
+    assert LABEL_GAP in _sec4(starts_later)
+    starts_ok = LookupResult(
+        (),
+        Coverage(0, notes=("history starts 2025-02-01; changes before it are not determinable",)),
+    )
+    assert LABEL_GAP not in _sec4(starts_ok)
+    none_kept = LookupResult((), Coverage(0, missing=("dailymed_sections",)))
+    assert LABEL_GAP in _sec4(none_kept)

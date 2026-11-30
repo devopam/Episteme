@@ -205,6 +205,8 @@ def _realistic_lookup(name, kwargs):
         )
     if name == "current_label":
         return LookupResult((), Coverage(0, missing=("dailymed",), notes=(LABEL_HISTORY_GAP,)))
+    if name == "label_changes":
+        return LookupResult((), Coverage(0, missing=("dailymed_sections",)))
     if name == "trials":
         return LookupResult((), Coverage(0, missing=("aact",)))
     if name == "faers_counts":

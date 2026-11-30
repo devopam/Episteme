@@ -38,6 +38,7 @@ __all__ = [
     "approval_status",
     "current_label",
     "faers_counts",
+    "label_changes",
     "label_section_text",
     "latest_release",
     "relation_exists",
@@ -56,6 +57,7 @@ PBRER_DATASETS: dict[str, tuple[str, ...]] = {
     "approval_status": APPROVAL_DATASETS,
     "safety_actions": SAFETY_DATASETS,
     "current_label": ("dailymed",),
+    "label_changes": ("dailymed_sections", "ema_medicines"),
     "trials": ("aact",),
     "faers_counts": ("faers",),
     "literature": ("article_mesh",),
@@ -111,6 +113,26 @@ def current_label(
     the change history is always a gap. Runs the SQL function
     ``episteme_api_internal.current_label`` (migration 0015)."""
     return _api.rows_to_result(_api.call(conn, "current_label", int(substance_key)))
+
+
+def label_changes(
+    conn: psycopg.Connection,
+    substance_key: int,
+    from_date: date,
+    to_date: date,
+    *,
+    tenant: str,
+    caller: str,
+) -> LookupResult:
+    """Label changes of the substance's moiety family between two kept DailyMed releases
+    (US, by section; the change rule is in the basis note) and EU product revisions
+    (revision date only), for the period ``[from_date, to_date]``. The SQL function
+    ``episteme_api_internal.label_changes`` (migration 0020) returns one jsonb envelope,
+    not ``claim_row`` rows; ``_api.envelope_to_result`` maps it. The claim value is the
+    change kind."""
+    return _api.envelope_to_result(
+        _api.call(conn, "label_changes", int(substance_key), from_date, to_date)
+    )
 
 
 def label_section_text(
