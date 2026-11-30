@@ -411,6 +411,8 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     # Not a row cap: narrower MeSH descriptors that search_passages adds in all when
     # include_narrower is set.
     "narrower_max": (50, 200),
+    # Rows returned by label_changes (default, cap): the label change history (migration 0020).
+    "label_changes": (200, 2000),
 }
 _API_LIMIT_PREFIX = "EPISTEME_API_LIMIT_"
 

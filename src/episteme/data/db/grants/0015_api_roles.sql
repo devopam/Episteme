@@ -12,9 +12,10 @@
 -- Idempotent: run this file again after a migration that adds a function to
 -- episteme_api or episteme_api_internal, or that drops and recreates one (the new
 -- function belongs to episteme_sys_admin until then, and the reader cannot call a new
--- public function). The AACT loader applies only the AACT file itself when it switches
--- to a new release (load_aact._switch); run `api_settings sync` again after any other
--- rebuild of a table the functions read.
+-- public function: for example episteme_api.label_changes of migration 0020). The AACT
+-- loader applies only the AACT file itself when it switches to a new release
+-- (load_aact._switch); run `api_settings sync` again after any other rebuild of a table
+-- the functions read.
 -- Plain SQL, no psql meta-commands. One transaction.
 --
 -- No password here. The operator sets the reader's password to the value of the .env key

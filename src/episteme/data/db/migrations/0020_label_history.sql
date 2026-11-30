@@ -1,5 +1,10 @@
--- Migration 0020 -- label change history: the fingerprint table label_section_release.
--- Idempotent. Apply after 0019, as episteme_sys_admin (owner). One transaction.
+-- Migration 0020 -- label change history: the fingerprint table label_section_release
+-- and the lookup episteme_api.label_changes (with the helper dmy_date and the result
+-- limit family label_changes).
+-- Idempotent. Apply after 0019, as episteme_sys_admin (owner). One transaction. Then run
+-- the roles file grants/0015_api_roles.sql as superuser (the reader may execute the new
+-- public function only after it) and `python -m episteme.reference.api_settings sync`
+-- (the API owner reads label_section_release only after it), on each database.
 -- Design: docs/superpowers/specs/2026-11-30-label-history-design.md (section 6).
 --
 -- label_section_release holds one row per DailyMed label section per kept DailyMed
@@ -34,5 +39,442 @@ CREATE TABLE IF NOT EXISTS episteme.label_section_release (
 -- A partitioned index: every partition the snapshot creates gets its own.
 CREATE INDEX IF NOT EXISTS label_section_release_set_id_idx
     ON episteme.label_section_release (set_id);
+
+-- The result limit of label_changes (the row cap; seed value equals
+-- config.API_RESULT_LIMITS, a test compares them; `api_settings sync` applies overrides).
+INSERT INTO episteme_api_internal.result_limit (family, default_limit, max_limit)
+VALUES ('label_changes', 200, 2000)
+ON CONFLICT (family) DO NOTHING;
+
+-- A DD/MM/YYYY date of the EMA feeds (the EMA medicines dates), or NULL: an empty value,
+-- another shape or an impossible date (31/02/2026) gives NULL, never an error.
+CREATE OR REPLACE FUNCTION episteme_api_internal.dmy_date(p text)
+RETURNS date
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+    IF p IS NULL OR p !~ '^\d{2}/\d{2}/\d{4}$' THEN
+        RETURN NULL;
+    END IF;
+    RETURN make_date(substr(p, 7, 4)::int, substr(p, 4, 2)::int, substr(p, 1, 2)::int);
+EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format THEN
+    RETURN NULL;
+END
+$$;
+
+-- label_changes: the label changes of a substance's moiety family between two kept
+-- releases. Returns one jsonb object {rows, notes, provenance, matched, missing}.
+--   * Period: p_from and p_to are needed and p_from <= p_to; else no rows and the one note
+--     'period not valid: ...'. An unknown substance: the note 'substance <key> not found'.
+--   * Kept DailyMed releases: the reg_release rows of dataset 'dailymed_sections' with
+--     status 'loaded', a YYYY-MM-DD release_id and their partition
+--     label_section_release_<yyyymmdd>. None: 'dailymed_sections' in missing.
+--   * Base = the newest kept release on or before p_from; with none, the first kept
+--     release and the note 'history starts <first>; changes before it are not
+--     determinable'. End = the newest kept release on or before p_to (none: no US
+--     comparison). The newest kept release older than p_to: the note 'history ends
+--     <newest>'. Base = end: the note 'one release only in the period' and no US rows.
+--     Otherwise the note 'net changes between two releases; a change made and undone
+--     between them is not visible'.
+--   * Labels: the DailyMed set ids of label_substance rows whose unii is the UNII of a
+--     member of the family (as current_label), in both releases. label_substance holds
+--     the current load only: a label whose link is gone is not found.
+--   * US rows, by section identity (set_id, loinc_code, title_norm, occurrence): a
+--     different text_hash is 'section_changed', a section of the end release only
+--     'section_added', of the base release only 'section_removed'; a label of one
+--     release only is 'label_added' or 'label_removed' (one row, no section); a label
+--     with a new spl_version and no section row is 'version_only'. Change rule (in
+--     provenance and in each row's confidence_basis): 'changed = different sha256 of the
+--     whitespace-normalised section text'. safety_section: the LOINC code is in c_safety
+--     (equal to config.LABEL_SAFETY_LOINC; a test compares them). effective_date: of the
+--     label in the end release (NULL for a removed label or an unknown date);
+--     effective_before_period when it is before p_from (the row note 'effective before the
+--     period'). product: the stored label title (article_body). Order: safety sections
+--     first, then set_id, loinc_code, title_norm, occurrence (COLLATE "C", a label row
+--     before its sections).
+--   * EU rows: the products of the two 'ema_medicines' releases that bracket the
+--     period: base = the newest loaded release on or before p_from (else the first),
+--     end = the newest on or before p_to (else the first). A product is matched by the
+--     EPAR route (an ema_epar label of the family in label_substance; its articles
+--     source_record_id is the product number) or by name (substance_names overlap the
+--     family names, as approval_status); match_basis 'epar' wins over 'name'. A product of
+--     the end release is a row ('eu_revised') when its revision_number or
+--     last_updated_date differs from the base release (or it is not in the base release),
+--     or its last_updated_date (DD/MM/YYYY) is in the period. Each EU row has the note
+--     'EU: revision date only; no section-level history', also once in notes. Order:
+--     product number. EU rows follow the US rows.
+--   * Cap: the first limit_for('label_changes') rows, then the note 'truncated: <kept> of
+--     <total>'. matched: the rows returned.
+--   * Time budget: deadline statement_timestamp() + limit_for('time_budget_ms'), checked
+--     before the US step and before the EU step (a step that has started finishes). Spent
+--     before a step: no rows at all and only the note 'not run: time budget of <n> ms
+--     spent; no partial result'.
+-- Dataset and release ids are SQL literals in the reg_record and label_section_release
+-- queries, so that the plan prunes to one partition per release.
+CREATE OR REPLACE FUNCTION episteme_api.label_changes(
+    p_substance_key bigint, p_from date, p_to date)
+RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    c_dataset   constant text := 'dailymed_sections';
+    c_eu        constant text := 'ema_medicines';
+    c_rule      constant text :=
+        'changed = different sha256 of the whitespace-normalised section text';
+    c_safety    constant text[] := ARRAY['34066-1', '34070-3', '43685-7', '34071-1',
+                                         '42232-9', '34084-4', '34073-7', '43684-0'];
+    c_early     constant text := 'effective before the period';
+    c_eu_note   constant text := 'EU: revision date only; no section-level history';
+    c_net       constant text :=
+        'net changes between two releases; a change made and undone between them is not visible';
+    c_eu_basis  constant text :=
+        'revision_number or last_updated_date differs between the EMA medicines releases, '
+        'or last_updated_date is in the period';
+    v_limit     int := episteme_api_internal.limit_for('label_changes');
+    v_budget    int := episteme_api_internal.limit_for('time_budget_ms');
+    v_deadline  timestamptz :=
+        statement_timestamp() + make_interval(secs => v_budget / 1000.0);
+    v_notes     text[] := ARRAY[]::text[];
+    v_missing   text[] := ARRAY[]::text[];
+    v_members   bigint := 0;
+    v_keys      bigint[];
+    v_uniis     text[];
+    v_names     text[];
+    v_epar      text[];
+    v_kept      text[];
+    v_first     text;
+    v_newest    text;
+    v_base      text;
+    v_end       text;
+    v_eu_kept   text[];
+    v_eu_base   text;
+    v_eu_end    text;
+    v_us_rows   jsonb := '[]'::jsonb;
+    v_eu_rows   jsonb := '[]'::jsonb;
+    v_rows      jsonb;
+    v_total     int;
+    v_spent     boolean := false;
+    v_lu        date;
+    v_basis     text;
+    r           record;
+BEGIN
+    <<work>>
+    BEGIN
+        IF p_from IS NULL OR p_to IS NULL OR p_from > p_to THEN
+            v_notes := v_notes || format(
+                'period not valid: p_from and p_to are needed and p_from must not be after '
+                'p_to (got %s to %s)',
+                coalesce(to_char(p_from, 'YYYY-MM-DD'), 'NULL'),
+                coalesce(to_char(p_to, 'YYYY-MM-DD'), 'NULL'));
+            EXIT work;
+        END IF;
+        IF to_regclass('episteme.substance') IS NOT NULL
+           AND to_regclass('episteme.substance_xref') IS NOT NULL THEN
+            SELECT count(*), array_agg(f.substance_key ORDER BY f.substance_key),
+                   array_agg(f.unii ORDER BY f.substance_key)
+                       FILTER (WHERE coalesce(f.unii, '') <> '')
+              INTO v_members, v_keys, v_uniis
+              FROM episteme_api_internal.substance_family(p_substance_key) AS f;
+        END IF;
+        IF v_members = 0 THEN
+            v_notes := v_notes || format('substance %s not found', p_substance_key);
+            EXIT work;
+        END IF;
+        v_uniis := coalesce(v_uniis, ARRAY[]::text[]);
+        -- The family's names, as reg_lookup (approval_status) matches them.
+        SELECT coalesce(array_agg(DISTINCT n.nm), ARRAY[]::text[]) INTO v_names
+          FROM (SELECT btrim(regexp_replace(episteme_api_internal.norm_name(f.preferred_name),
+                                            '\s+', ' ', 'g')) AS nm
+                  FROM episteme_api_internal.substance_family(p_substance_key) AS f
+                UNION ALL
+                SELECT x.id_value
+                  FROM episteme.substance_xref x
+                 WHERE x.substance_key = ANY (v_keys) AND x.id_type = 'name') AS n
+         WHERE n.nm IS NOT NULL AND n.nm <> '';
+
+        -- US: the kept DailyMed releases.
+        IF to_regclass('episteme.label_section_release') IS NOT NULL
+           AND to_regclass('episteme.reg_release') IS NOT NULL
+           AND to_regclass('episteme.label_substance') IS NOT NULL THEN
+            SELECT array_agg(rr.release_id ORDER BY rr.release_id COLLATE "C") INTO v_kept
+              FROM episteme.reg_release rr
+             WHERE rr.dataset = c_dataset AND rr.status = 'loaded'
+               AND rr.release_id ~ '^\d{4}-\d{2}-\d{2}$'
+               AND to_regclass('episteme.label_section_release_'
+                               || replace(rr.release_id, '-', '')) IS NOT NULL;
+        END IF;
+        IF coalesce(cardinality(v_kept), 0) = 0 THEN
+            v_missing := v_missing || c_dataset;
+        ELSE
+            v_first := v_kept[1];
+            v_newest := v_kept[cardinality(v_kept)];
+            SELECT max(k COLLATE "C") INTO v_base
+              FROM unnest(v_kept) AS t(k) WHERE to_date(k, 'YYYY-MM-DD') <= p_from;
+            SELECT max(k COLLATE "C") INTO v_end
+              FROM unnest(v_kept) AS t(k) WHERE to_date(k, 'YYYY-MM-DD') <= p_to;
+            IF v_base IS NULL THEN
+                v_base := v_first;
+                v_notes := v_notes || format(
+                    'history starts %s; changes before it are not determinable', v_first);
+            END IF;
+            IF to_date(v_newest, 'YYYY-MM-DD') < p_to THEN
+                v_notes := v_notes || format('history ends %s', v_newest);
+            END IF;
+            IF v_end = v_base THEN
+                v_notes := v_notes || 'one release only in the period'::text;
+            ELSIF v_end IS NOT NULL THEN
+                v_notes := v_notes || c_net;
+                IF clock_timestamp() >= v_deadline THEN
+                    v_spent := true;
+                    EXIT work;
+                END IF;
+                EXECUTE format($q$
+                    WITH lab AS (
+                        SELECT DISTINCT substr(ls.article_id, 10) AS set_id
+                          FROM episteme.label_substance ls
+                         WHERE ls.unii = ANY ($1) AND starts_with(ls.article_id, 'dailymed:')
+                    ), b AS (
+                        SELECT r.set_id, r.spl_version, r.loinc_code, r.title, r.title_norm,
+                               r.occurrence, r.text_hash
+                          FROM episteme.label_section_release r
+                         WHERE r.release_id = %L AND r.set_id IN (SELECT lab.set_id FROM lab)
+                    ), e AS (
+                        SELECT r.set_id, r.spl_version, r.effective_date, r.loinc_code,
+                               r.title, r.title_norm, r.occurrence, r.text_hash
+                          FROM episteme.label_section_release r
+                         WHERE r.release_id = %L AND r.set_id IN (SELECT lab.set_id FROM lab)
+                    ), bl AS (
+                        SELECT b.set_id, max(b.spl_version) AS v FROM b GROUP BY b.set_id
+                    ), el AS (
+                        SELECT e.set_id, max(e.spl_version) AS v, max(e.effective_date) AS eff
+                          FROM e GROUP BY e.set_id
+                    ), both_l AS (
+                        SELECT bl.set_id, bl.v AS vb, el.v AS ve, el.eff
+                          FROM bl JOIN el ON el.set_id = bl.set_id
+                    ), bs AS (
+                        SELECT b.* FROM b WHERE b.set_id IN (SELECT set_id FROM both_l)
+                    ), es AS (
+                        SELECT e.* FROM e WHERE e.set_id IN (SELECT set_id FROM both_l)
+                    ), sec AS (
+                        SELECT coalesce(es.set_id, bs.set_id) AS set_id,
+                               coalesce(es.loinc_code, bs.loinc_code) AS loinc_code,
+                               coalesce(es.title_norm, bs.title_norm) AS title_norm,
+                               coalesce(es.occurrence, bs.occurrence) AS occurrence,
+                               coalesce(es.title, bs.title) AS title,
+                               CASE WHEN bs.set_id IS NULL THEN 'section_added'
+                                    WHEN es.set_id IS NULL THEN 'section_removed'
+                                    ELSE 'section_changed' END AS change
+                          FROM bs
+                          FULL JOIN es
+                            ON es.set_id = bs.set_id AND es.loinc_code = bs.loinc_code
+                           AND es.title_norm = bs.title_norm AND es.occurrence = bs.occurrence
+                         WHERE bs.set_id IS NULL OR es.set_id IS NULL
+                            OR bs.text_hash <> es.text_hash
+                    ), c AS (
+                        SELECT s.set_id, s.loinc_code, s.title_norm, s.occurrence, s.title,
+                               s.change, l.vb, l.ve, l.eff
+                          FROM sec s JOIN both_l l ON l.set_id = s.set_id
+                        UNION ALL
+                        SELECT l.set_id, NULL, NULL, NULL, NULL, 'version_only', l.vb, l.ve,
+                               l.eff
+                          FROM both_l l
+                         WHERE l.vb <> l.ve
+                           AND NOT EXISTS (SELECT 1 FROM sec s WHERE s.set_id = l.set_id)
+                        UNION ALL
+                        SELECT bl.set_id, NULL, NULL, NULL, NULL, 'label_removed', bl.v, NULL,
+                               NULL
+                          FROM bl
+                         WHERE NOT EXISTS (SELECT 1 FROM el WHERE el.set_id = bl.set_id)
+                        UNION ALL
+                        SELECT el.set_id, NULL, NULL, NULL, NULL, 'label_added', NULL, el.v,
+                               el.eff
+                          FROM el
+                         WHERE NOT EXISTS (SELECT 1 FROM bl WHERE bl.set_id = el.set_id)
+                    ), k AS (
+                        SELECT c.*, coalesce(c.loinc_code = ANY ($3), false) AS safety,
+                               coalesce(c.eff < $2, false) AS early,
+                               (SELECT ab.title FROM episteme.article_body ab
+                                 WHERE ab.source = 'dailymed'
+                                   AND ab.article_id = 'dailymed:' || c.set_id
+                                 LIMIT 1) AS product
+                          FROM c
+                    )
+                    SELECT coalesce(jsonb_agg(jsonb_build_object(
+                               'region', 'us',
+                               'set_id', k.set_id,
+                               'product', k.product,
+                               'loinc_code', k.loinc_code,
+                               'title', k.title,
+                               'change', k.change,
+                               'safety_section', k.safety,
+                               'spl_version_before', k.vb,
+                               'spl_version_after', k.ve,
+                               'effective_date', to_char(k.eff, 'YYYY-MM-DD'),
+                               'effective_before_period', k.early,
+                               'base_release', %L,
+                               'end_release', %L,
+                               'notes', CASE WHEN k.early THEN jsonb_build_array($4)
+                                             ELSE '[]'::jsonb END,
+                               'text', k.set_id || ' ' || replace(k.change, '_', ' ')
+                                   || CASE WHEN k.loinc_code IS NULL THEN ''
+                                           ELSE ': section ' || k.loinc_code || ' '
+                                                || coalesce(nullif(k.title, ''), '(no title)')
+                                      END
+                                   || ', SPL version ' || coalesce(k.vb::text, 'none')
+                                   || ' to ' || coalesce(k.ve::text, 'none')
+                                   || ', effective '
+                                   || coalesce(to_char(k.eff, 'YYYY-MM-DD'), 'unknown'),
+                               'method', 'computed',
+                               'confidence', 1.0,
+                               'confidence_basis', $5,
+                               'source', %L,
+                               'release_id', %L,
+                               'source_file', NULL,
+                               'record_key', 'dailymed:' || k.set_id
+                                   || coalesce('#' || k.loinc_code || '#' || k.title_norm
+                                               || '#' || k.occurrence::text, ''),
+                               'jurisdiction', 'US',
+                               'licence', episteme_api_internal.licence_for('dailymed'))
+                           ORDER BY k.safety DESC, k.set_id COLLATE "C",
+                                    k.loinc_code COLLATE "C" NULLS FIRST,
+                                    k.title_norm COLLATE "C" NULLS FIRST,
+                                    k.occurrence NULLS FIRST), '[]'::jsonb)
+                      FROM k
+                    $q$, v_base, v_end, v_base, v_end, c_dataset, v_end)
+                   INTO v_us_rows
+                  USING v_uniis, p_from, c_safety, c_early, c_rule;
+            END IF;
+        END IF;
+
+        -- EU: the EMA medicines releases that bracket the period.
+        IF clock_timestamp() >= v_deadline THEN
+            v_spent := true;
+            EXIT work;
+        END IF;
+        IF to_regclass('episteme.reg_record') IS NOT NULL
+           AND to_regclass('episteme.reg_release') IS NOT NULL THEN
+            SELECT array_agg(rr.release_id ORDER BY rr.release_id COLLATE "C") INTO v_eu_kept
+              FROM episteme.reg_release rr
+             WHERE rr.dataset = c_eu AND rr.status = 'loaded';
+        END IF;
+        IF coalesce(cardinality(v_eu_kept), 0) = 0 THEN
+            v_missing := v_missing || c_eu;
+            EXIT work;
+        END IF;
+        -- A monthly id (YYYY-MM) sorts before every day of its month (COLLATE "C").
+        SELECT coalesce(max(k COLLATE "C"), v_eu_kept[1]) INTO v_eu_base
+          FROM unnest(v_eu_kept) AS t(k) WHERE k <= to_char(p_from, 'YYYY-MM-DD') COLLATE "C";
+        SELECT coalesce(max(k COLLATE "C"), v_eu_kept[1]) INTO v_eu_end
+          FROM unnest(v_eu_kept) AS t(k) WHERE k <= to_char(p_to, 'YYYY-MM-DD') COLLATE "C";
+        v_epar := ARRAY[]::text[];
+        IF cardinality(v_uniis) > 0
+           AND to_regclass('episteme.label_substance') IS NOT NULL
+           AND to_regclass('episteme.articles') IS NOT NULL THEN
+            SELECT coalesce(array_agg(DISTINCT a.source_record_id), ARRAY[]::text[]) INTO v_epar
+              FROM episteme.label_substance ls
+              JOIN episteme.articles a ON a.source = 'ema_epar' AND a.id = ls.article_id
+             WHERE ls.unii = ANY (v_uniis) AND starts_with(ls.article_id, 'ema_epar:')
+               AND coalesce(a.source_record_id, '') <> '';
+        END IF;
+        FOR r IN EXECUTE format($q$
+            SELECT e.record_key, e.payload, e.source_file, b.payload AS pb
+              FROM episteme.reg_record e
+              LEFT JOIN episteme.reg_record b
+                     ON b.dataset = %L AND b.release_id = %L AND b.record_key = e.record_key
+             WHERE e.dataset = %L AND e.release_id = %L
+               AND (e.substance_names && $1 OR e.record_key = ANY ($2))
+             ORDER BY e.record_key COLLATE "C"
+            $q$, c_eu, v_eu_base, c_eu, v_eu_end)
+            USING v_names, v_epar
+        LOOP
+            v_lu := episteme_api_internal.dmy_date(r.payload ->> 'last_updated_date');
+            IF NOT (r.pb IS NULL
+                    OR (r.payload ->> 'revision_number') IS DISTINCT FROM
+                       (r.pb ->> 'revision_number')
+                    OR (r.payload ->> 'last_updated_date') IS DISTINCT FROM
+                       (r.pb ->> 'last_updated_date')
+                    OR coalesce(v_lu BETWEEN p_from AND p_to, false)) THEN
+                CONTINUE;
+            END IF;
+            v_basis := CASE WHEN r.record_key = ANY (v_epar) THEN 'epar' ELSE 'name' END;
+            v_eu_rows := v_eu_rows || jsonb_build_array(jsonb_build_object(
+                'region', 'eu',
+                'set_id', NULL,
+                'product', r.payload ->> 'name_of_medicine',
+                'loinc_code', NULL,
+                'title', NULL,
+                'change', 'eu_revised',
+                'safety_section', false,
+                'spl_version_before', NULL,
+                'spl_version_after', NULL,
+                'effective_date', to_char(v_lu, 'YYYY-MM-DD'),
+                'effective_before_period', coalesce(v_lu < p_from, false),
+                'base_release', v_eu_base,
+                'end_release', v_eu_end,
+                'product_number', r.record_key,
+                'revision_number', r.payload ->> 'revision_number',
+                'revision_number_before', r.pb ->> 'revision_number',
+                'last_updated_date', to_char(v_lu, 'YYYY-MM-DD'),
+                'match_basis', v_basis,
+                'notes', CASE WHEN coalesce(v_lu < p_from, false)
+                              THEN jsonb_build_array(c_eu_note, c_early)
+                              ELSE jsonb_build_array(c_eu_note) END,
+                'text', 'EU product information revised on '
+                        || coalesce(to_char(v_lu, 'YYYY-MM-DD'), 'unknown date')
+                        || ' (revision ' || coalesce(nullif(r.payload ->> 'revision_number', ''),
+                                                     'unknown')
+                        || '), ' || coalesce(r.payload ->> 'name_of_medicine', '(no name)')
+                        || ' ' || r.record_key,
+                'method', 'computed',
+                'confidence', 1.0,
+                'confidence_basis', c_eu_basis,
+                'source', c_eu,
+                'release_id', v_eu_end,
+                'source_file', r.source_file,
+                'record_key', r.record_key,
+                'jurisdiction', 'EU',
+                'licence', episteme_api_internal.licence_for(c_eu)));
+        END LOOP;
+        IF jsonb_array_length(v_eu_rows) > 0 THEN
+            v_notes := v_notes || c_eu_note;
+        END IF;
+    END work;
+
+    IF v_spent THEN
+        v_us_rows := '[]'::jsonb;
+        v_eu_rows := '[]'::jsonb;
+        v_notes := ARRAY[format('not run: time budget of %s ms spent; no partial result',
+                                v_budget)];
+    END IF;
+    v_rows := v_us_rows || v_eu_rows;
+    v_total := jsonb_array_length(v_rows);
+    IF v_total > v_limit THEN
+        SELECT jsonb_agg(t.x ORDER BY t.i) INTO v_rows
+          FROM jsonb_array_elements(v_rows) WITH ORDINALITY AS t(x, i)
+         WHERE t.i <= v_limit;
+        v_notes := v_notes || format('truncated: %s of %s', v_limit, v_total);
+    END IF;
+    RETURN jsonb_build_object(
+        'rows', v_rows,
+        'notes', to_jsonb(v_notes),
+        'matched', jsonb_array_length(v_rows),
+        'missing', to_jsonb(v_missing),
+        'provenance', jsonb_build_object(
+            'change_rule', c_rule,
+            'period', jsonb_build_object('from', to_char(p_from, 'YYYY-MM-DD'),
+                                         'to', to_char(p_to, 'YYYY-MM-DD')),
+            'us', jsonb_build_object('dataset', c_dataset, 'base_release', v_base,
+                                     'end_release', v_end,
+                                     'kept_releases', to_jsonb(coalesce(v_kept,
+                                                                        ARRAY[]::text[]))),
+            'eu', jsonb_build_object('dataset', c_eu, 'base_release', v_eu_base,
+                                     'end_release', v_eu_end),
+            'safety_loinc', to_jsonb(c_safety),
+            'settings', jsonb_build_object('label_changes', v_limit,
+                                           'time_budget_ms', v_budget)));
+END
+$$;
 
 COMMIT;

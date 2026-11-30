@@ -102,6 +102,7 @@ MIGRATION_MARKERS: dict[str, list[str]] = {
     "0020_label_history.sql": [
         "table:episteme.label_section_release",
         "index:episteme.label_section_release_set_id_idx",
+        "function:episteme_api.label_changes(bigint, date, date)",
     ],
 }
 
