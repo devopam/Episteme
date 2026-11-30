@@ -28,6 +28,7 @@ STAGES = {
     "serialize",
     "embed",
     "passages",
+    "snapshot",
 }
 DISPATCHER_FLAGS = {
     "--dry-run",
@@ -143,6 +144,8 @@ def _allowed(src: str, stage: str) -> bool:
         return src == "europepmc_lite"
     if stage == "embed":
         return src == "mesh"
+    if stage == "snapshot":
+        return src == "dailymed"
     return False
 
 
