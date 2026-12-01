@@ -239,6 +239,10 @@ DEFAULT_BM25_MAINTENANCE_WORK_MEM = "1GB"
 # statement_timeout of the SQL lookup API reader role (episteme_api_reader), in seconds;
 # `api_settings sync` sets it on the role. 0 = no timeout. A second guard after the row caps.
 DEFAULT_API_READER_STATEMENT_TIMEOUT_S = 30
+# statement_timeout (seconds) of the passage search call only: question_mcp sets it with
+# SET LOCAL for that call (owner 2026-12-02). 0 = no timeout. The other calls keep the
+# reader role's timeout.
+DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S = 60
 # Ids in flight per submit batch of the PMC download.
 DEFAULT_PMC_SUBMIT_BATCH = 2_000
 # SFT slice: rows per read batch, and rows per output part.
@@ -421,6 +425,9 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     # this many candidate ids per statement, with a deadline check between the chunks
     # (migration 0022).
     "probe_chunk": (2000, 20000),
+    # Not a row cap: the time (ms) search_passages may spend; passage search only, owner
+    # 2026-12-02 (migration 0023). The other lookups keep time_budget_ms.
+    "passage_time_budget_ms": (45000, 45000),
 }
 _API_LIMIT_PREFIX = "EPISTEME_API_LIMIT_"
 
@@ -719,6 +726,8 @@ class Settings:
     bm25_maintenance_work_mem: str = DEFAULT_BM25_MAINTENANCE_WORK_MEM
     # statement_timeout of episteme_api_reader (EPISTEME_API_READER_STATEMENT_TIMEOUT_S).
     api_reader_statement_timeout_s: int = DEFAULT_API_READER_STATEMENT_TIMEOUT_S
+    # statement_timeout of the passage search call (EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S).
+    passage_statement_timeout_s: int = DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S
     # episteme_api_reader's password (EPISTEME_API_READER_PASSWORD); the operator sets the
     # role's password to it, and the --reader MCPg profile connects with it.
     api_reader_password: str = field(default="", repr=False)
@@ -1002,6 +1011,9 @@ def get_settings() -> Settings:
         or DEFAULT_BM25_MAINTENANCE_WORK_MEM,
         api_reader_statement_timeout_s=_get_non_negative_int_or_default(
             "EPISTEME_API_READER_STATEMENT_TIMEOUT_S", DEFAULT_API_READER_STATEMENT_TIMEOUT_S
+        ),
+        passage_statement_timeout_s=_get_non_negative_int_or_default(
+            "EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S
         ),
         api_reader_password=_get("EPISTEME_API_READER_PASSWORD", "") or "",
         question_log_dir=Path(

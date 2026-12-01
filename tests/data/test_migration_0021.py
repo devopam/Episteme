@@ -384,10 +384,11 @@ def test_search_passages_names_are_qualified():
 
 
 def test_search_passages_is_in_schema_sql():
-    new = _functions(_MIGRATION)
+    """schema.sql carries search_passages once. 0023 replaces its body: schema.sql
+    carries the 0023 body (checked in test_migration_0023)."""
+    later = _functions(_MIGRATIONS / "0023_passage_time_budget.sql")
+    assert _SEARCH in later
     schema_text = (_DB_DIR / "schema.sql").read_text(encoding="utf-8")
-    schema = _functions(_DB_DIR / "schema.sql")
-    assert schema.get(_SEARCH) == new[_SEARCH]
     assert schema_text.count(f"CREATE OR REPLACE FUNCTION {_SEARCH}(") == 1
 
 
@@ -405,8 +406,8 @@ def test_search_passages_variables_do_not_shadow_sql_names():
 # ---------------------------------------------------------------------------
 @pytest.mark.pg
 def test_0021_idempotent(pg_conn):
-    """0021 applied twice. Then 0022 again (also on a failure), so episteme_test keeps the
-    newest passage_candidates body."""
+    """0021 applied twice. Then 0022 and 0023 again (also on a failure), so episteme_test
+    keeps the newest passage_candidates and search_passages bodies."""
     try:
         with pg_conn.cursor() as cur:
             for name in (
@@ -435,6 +436,7 @@ def test_0021_idempotent(pg_conn):
         pg_conn.rollback()
         with pg_conn.cursor() as cur:
             cur.execute((_MIGRATIONS / "0022_passages_probe_fence.sql").read_text(encoding="utf-8"))
+            cur.execute((_MIGRATIONS / "0023_passage_time_budget.sql").read_text(encoding="utf-8"))
         pg_conn.commit()
     assert "enable_seqscan=off" in settings
     assert "search_path=pg_catalog, pg_temp" in settings

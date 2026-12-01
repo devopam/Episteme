@@ -3314,7 +3314,7 @@ $$;
 -- -----------------------------------------------------------------------------
 -- Passage search (migration 0019): article_passage, abstract_doc, descriptor_tsquery,
 -- descriptor_term_queries, bm25_chunks, article_meta, search_passages, article_passages
--- (search_terms above carries the 0019 body; search_passages here carries the 0021
+-- (search_terms above carries the 0019 body; search_passages here carries the 0023
 -- body). The BM25 indexes need pg_textsearch and are built by the operator (bm25_index);
 -- without them search_passages notes 'missing index: <name>'.
 -- -----------------------------------------------------------------------------
@@ -3584,7 +3584,9 @@ $$;
 --     passage_candidates.
 --   * A missing or invalid BM25 index, or no pg_textsearch: note 'missing index:
 --     <name>' and that tier is empty (never a sequential scan).
---   * Time budget: deadline statement_timestamp() + limit_for('time_budget_ms'),
+--   * Time budget: deadline statement_timestamp() +
+--     limit_for('passage_time_budget_ms') (45 s; migration 0023, owner 2026-12-02;
+--     the other lookups keep time_budget_ms, 20 s),
 --     checked before each candidate step and each scoring query (passage_candidates
 --     checks it before each of its route queries). A step that would start late: no
 --     rows in either tier, no capped note, the note 'not run: time budget; search with
@@ -3595,7 +3597,9 @@ $$;
 --     scores of the two tiers are never compared.
 --   * provenance: descriptors (searched, input order), added_narrower {UI: [UI, ...]},
 --     query (q_any text), rank_text, indexes, settings (the limits used and
---     include_narrower), releases (the is_latest reg_release of pmc and pubmed),
+--     include_narrower; time_budget_ms and passage_time_budget_ms both hold the
+--     budget used, the passage_time_budget_ms value), releases (the is_latest
+--     reg_release of pmc and pubmed),
 --     candidate_articles {full_text, abstract} (the qualifying articles kept after the
 --     cap; abstract counts them before the PubMed de-duplication), year_bands (the
 --     abstract year bands read).
@@ -3623,7 +3627,7 @@ DECLARE
     v_cands     int := episteme_api_internal.limit_for('bm25_candidates');
     v_cap       int := episteme_api_internal.limit_for('candidate_articles');
     v_nmax      int := episteme_api_internal.limit_for('narrower_max');
-    v_budget    int := episteme_api_internal.limit_for('time_budget_ms');
+    v_budget    int := episteme_api_internal.limit_for('passage_time_budget_ms');
     v_deadline  timestamptz :=
         pg_catalog.statement_timestamp() + pg_catalog.make_interval(secs => v_budget / 1000.0);
     v_settings  jsonb;
@@ -3675,6 +3679,7 @@ BEGIN
         'max_articles', episteme_api_internal.limit_for('max_articles'),
         'narrower_max', v_nmax,
         'time_budget_ms', v_budget,
+        'passage_time_budget_ms', v_budget,
         'include_narrower', v_narrow);
     IF pg_catalog.to_regclass('episteme.reg_release') IS NOT NULL THEN
         FOREACH v_src IN ARRAY ARRAY['pmc', 'pubmed'] LOOP

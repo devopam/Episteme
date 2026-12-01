@@ -130,8 +130,8 @@ def test_schema_sql_carries_the_0019_bodies_and_table():
     } <= set(new)
     schema_text = (_DB_DIR / "schema.sql").read_text(encoding="utf-8")
     schema = _functions(_DB_DIR / "schema.sql")
-    # 0021 replaces search_passages (articles first); schema.sql carries the 0021 body
-    # (checked in test_migration_0021).
+    # 0021 replaces search_passages (articles first), then 0023 (passage time budget);
+    # schema.sql carries the 0023 body (checked in test_migration_0023).
     later = _functions(_MIGRATIONS / "0021_passages_articles_first.sql")
     assert "episteme_api.search_passages" in later
     for name, text in new.items():

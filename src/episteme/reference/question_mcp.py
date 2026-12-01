@@ -129,20 +129,44 @@ class QuestionDB(Protocol):
 class ReaderDB:
     """``QuestionDB`` over psycopg, as ``episteme_api_reader``. One autocommit connection,
     opened on the first call and opened again after it breaks; no call leaves a
-    transaction open."""
+    transaction open.
 
-    def __init__(self, conninfo: str) -> None:
+    The passage search call runs in its own transaction with ``SET LOCAL
+    statement_timeout`` = ``passage_statement_timeout_s`` (owner 2026-12-02; 0 = none).
+    The setting ends with that transaction: the other calls keep the role's timeout."""
+
+    def __init__(
+        self,
+        conninfo: str,
+        passage_statement_timeout_s: int = config.DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S,
+    ) -> None:
+        if passage_statement_timeout_s < 0:
+            raise ValueError("passage_statement_timeout_s must be >= 0")
         self._conninfo = conninfo
+        self._passage_timeout_s = int(passage_statement_timeout_s)
         self._conn: Any = None
 
-    def _rows(self, query: str, params: tuple) -> list[dict[str, Any]]:
+    def _rows(
+        self, query: str, params: tuple, statement_timeout_s: int | None = None
+    ) -> list[dict[str, Any]]:
+        """The rows of ``query``. With ``statement_timeout_s``, the query runs in one
+        transaction after ``SET LOCAL statement_timeout``."""
         import psycopg
+        from psycopg import sql
         from psycopg.rows import dict_row
 
         if self._conn is None or self._conn.closed:
             self._conn = psycopg.connect(self._conninfo, autocommit=True, row_factory=dict_row)
         try:
-            with self._conn.cursor() as cur:
+            if statement_timeout_s is None:
+                with self._conn.cursor() as cur:
+                    cur.execute(query, params)
+                    return list(cur.fetchall())
+            timeout = sql.SQL("SET LOCAL statement_timeout = {}").format(
+                sql.Literal(f"{statement_timeout_s}s")
+            )
+            with self._conn.transaction(), self._conn.cursor() as cur:
+                cur.execute(timeout)
                 cur.execute(query, params)
                 return list(cur.fetchall())
         except psycopg.OperationalError:
@@ -189,6 +213,7 @@ class ReaderDB:
         rows = self._rows(
             "SELECT episteme_api.search_passages(%s::text[], %s::boolean) AS result",
             (list(descriptor_uis), include_narrower),
+            statement_timeout_s=self._passage_timeout_s,
         )
         return rows[0]["result"]
 
@@ -1019,7 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
     except config.ConfigError as exc:
         print(f"question_mcp: {exc}", file=sys.stderr)
         return 2
-    db = ReaderDB(conninfo)
+    db = ReaderDB(conninfo, settings.passage_statement_timeout_s)
     service = QuestionService(db, settings.question_log_dir or settings.data_root / "_question_log")
     try:
         build_server(service).run("stdio")
