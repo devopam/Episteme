@@ -63,3 +63,15 @@ def test_lookup_result_json_round_trip():
     assert isinstance(again.claims, tuple)
     assert isinstance(again.claims[1].alternatives, tuple)
     assert isinstance(again.coverage.missing, tuple)
+
+
+def test_claim_flags_round_trip_and_stay_out_of_json_when_empty():
+    from episteme.reference.claims import Claim, Provenance
+
+    prov = Provenance("s", None, None, None, None)
+    plain = Claim("t", None, "computed", prov, 1.0, "b")
+    assert plain.flags == () and "flags" not in plain.to_json()
+    flagged = Claim("t", None, "computed", prov, 1.0, "b", flags=("safety_section",))
+    assert flagged.to_json()["flags"] == ["safety_section"]
+    assert Claim.from_json(flagged.to_json()) == flagged
+    assert Claim.from_json(plain.to_json()) == plain

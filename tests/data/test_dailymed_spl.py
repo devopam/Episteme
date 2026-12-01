@@ -38,6 +38,21 @@ def test_parse_spl_reads_set_id_version_codes():
     assert out["ndcs"] == ["12345-678", "99999-111"]
 
 
+def test_parse_spl_effective_date():
+    full = spl.parse_spl(spl_xml(SID, effective="20240315123000"))
+    assert full["effective_date"] == "2024-03-15"
+    assert full["effective_year"] == 2024
+    year_only = spl.parse_spl(spl_xml(SID, effective="2024"))
+    assert year_only["effective_date"] is None
+    assert year_only["effective_year"] == 2024
+    bad_month = spl.parse_spl(spl_xml(SID, effective="20241345"))
+    assert bad_month["effective_date"] is None
+    xml = spl_xml(SID)
+    missing = spl.parse_spl(xml.replace(b'<effectiveTime value="20240115"/>', b""))
+    assert missing["effective_date"] is None
+    assert missing["effective_year"] is None
+
+
 def test_actim_ingredient_is_the_moiety_itself():
     out = spl.parse_spl(spl_xml(SID, ingredients=[ingredient("ACTIM", "DDDDDDDDDD", "MOIETY")]))
     assert out["substances"] == [{"unii": "DDDDDDDDDD", "role": "active_moiety"}]

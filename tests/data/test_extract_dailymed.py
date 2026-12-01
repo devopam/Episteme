@@ -333,6 +333,25 @@ def test_the_row_follows_the_contract(raw, out):
     assert row["abstract"] is None and row["pmid"] is None and row["is_retracted"] is False
 
 
+def test_book_meta_has_effective_date(raw, out):
+    outer_zip(
+        raw / "dm_spl_release_human_otc_part1.zip",
+        {
+            _name("otc", S_AB): _inner(
+                S_AB,
+                4,
+                doc_code="34390-5",
+                effective="20220301",
+                sections=[section("34067-9", "1 USES", ["Relieves the symptoms. " * 12])],
+            )
+        },
+    )
+    dm.extract_dailymed(raw, out, release_kinds=("prescription", "otc"))
+    meta = json.loads(_rows(out, "dailymed_bab__part00001")[0]["book_meta"])
+    assert meta["effective_date"] == "2022-03-01"
+    assert meta["version"] == 4 and meta["doc_type"] == "34390-5"
+
+
 def test_only_the_selected_kinds_and_known_files_are_read(raw, out):
     outer_zip(
         raw / "dm_spl_release_human_rx_part1.zip", {_name("prescription", S_AB): _inner(S_AB)}
