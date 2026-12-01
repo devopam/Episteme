@@ -144,8 +144,11 @@ class ReaderDB:
         conninfo: str,
         passage_statement_timeout_s: int = config.DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S,
     ) -> None:
-        if passage_statement_timeout_s < 0:
-            raise ValueError("passage_statement_timeout_s must be >= 0")
+        if not 0 <= passage_statement_timeout_s <= config.MAX_PASSAGE_STATEMENT_TIMEOUT_S:
+            raise ValueError(
+                "passage_statement_timeout_s must be 0 to "
+                f"{config.MAX_PASSAGE_STATEMENT_TIMEOUT_S}, not {passage_statement_timeout_s}"
+            )
         self._conninfo = conninfo
         self._passage_timeout_s = int(passage_statement_timeout_s)
         self._conn: Any = None

@@ -1288,6 +1288,9 @@ def test_reader_passage_timeout_follows_the_setting():
     assert conn.events[1] == ("execute", "SET LOCAL statement_timeout = '0s'", True)
     with pytest.raises(ValueError):
         qm.ReaderDB("x", -1)
+    with pytest.raises(ValueError):
+        qm.ReaderDB("x", 3601)
+    qm.ReaderDB("x", 3600)
 
 
 def test_reader_other_calls_get_no_timeout_and_no_transaction():

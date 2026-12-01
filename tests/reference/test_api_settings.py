@@ -226,11 +226,15 @@ def test_passage_timeout_config_default_and_override(clean):
         clean.setenv("EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", "0")
         cfg.get_settings.cache_clear()
         assert cfg.get_settings().passage_statement_timeout_s == 0
+        clean.setenv("EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", "3600")
+        cfg.get_settings.cache_clear()
+        assert cfg.MAX_PASSAGE_STATEMENT_TIMEOUT_S == 3600
+        assert cfg.get_settings().passage_statement_timeout_s == 3600
     finally:
         cfg.get_settings.cache_clear()
 
 
-@pytest.mark.parametrize("bad", ["-1", "x", "1.5"])
+@pytest.mark.parametrize("bad", ["-1", "x", "1.5", "3601", "2147484"])
 def test_passage_timeout_bad_value_falls_back_to_default(clean, bad):
     clean.setenv("EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", bad)
     cfg.get_settings.cache_clear()

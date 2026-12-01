@@ -2464,7 +2464,7 @@ The pg test `test_0021_idempotent` applies the 0021 bodies again in `episteme_te
 | `EPISTEME_API_LIMIT_CANDIDATE_ARTICLES` | `500,5000` | Qualifying articles that the search keeps for each tier, newest first (`<default>,<max>`; `api_settings sync`) |
 | `EPISTEME_API_LIMIT_PROBE_CHUNK` | `2000,20000` | Candidate articles that one text check of a further descriptor reads in one statement; the time budget is checked before each chunk (migration 0022; `<default>,<max>`; `api_settings sync`) |
 | `EPISTEME_API_LIMIT_PASSAGE_TIME_BUDGET_MS` | `45000,45000` | Time (ms) that `search_passages` may spend; passage search only. A step that would start after it gives the `not run` result (migration 0023, owner decision 2026-12-02; `<default>,<max>`; `api_settings sync`) |
-| `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` | `60` | `statement_timeout` (seconds) of the passage search call only. `question_mcp` runs that call in one transaction with `SET LOCAL statement_timeout`; the other calls keep the reader role's 30 s. 0 = no timeout (owner decision 2026-12-02) |
+| `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` | `60` | `statement_timeout` (seconds) of the passage search call only. `question_mcp` runs that call in one transaction with `SET LOCAL statement_timeout`; the other calls keep the reader role's 30 s. 0 to 3600; 0 = no limit. Another value falls back to 60 (owner decision 2026-12-02) |
 
 ### 5.22 Label change history (migration 0020, `dailymed snapshot`, `label_changes`)
 

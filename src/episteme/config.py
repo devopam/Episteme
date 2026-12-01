@@ -91,9 +91,10 @@ def _get_positive_int(name: str, default: int) -> int:
     return value
 
 
-def _get_non_negative_int_or_default(name: str, default: int) -> int:
+def _get_non_negative_int_or_default(name: str, default: int, maximum: int | None = None) -> int:
     """Like ``_get_positive_int_or_default`` but 0 is allowed (for example "no
-    timeout"): a non-integer or a negative value logs a warning and returns ``default``."""
+    timeout"): a non-integer or a negative value logs a warning and returns ``default``.
+    With ``maximum``, a value above it also logs a warning and returns ``default``."""
     raw = _get(name)
     if raw is None:
         return default
@@ -101,8 +102,9 @@ def _get_non_negative_int_or_default(name: str, default: int) -> int:
         value = int(raw)
     except ValueError:
         value = -1
-    if value < 0:
-        _LOG.warning("%s must be an integer >= 0, got %r; using %d", name, raw, default)
+    if value < 0 or (maximum is not None and value > maximum):
+        upper = "" if maximum is None else f" and <= {maximum}"
+        _LOG.warning("%s must be an integer >= 0%s, got %r; using %d", name, upper, raw, default)
         return default
     return value
 
@@ -243,6 +245,9 @@ DEFAULT_API_READER_STATEMENT_TIMEOUT_S = 30
 # SET LOCAL for that call (owner 2026-12-02). 0 = no timeout. The other calls keep the
 # reader role's timeout.
 DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S = 60
+# Largest passage statement_timeout (seconds). A larger value falls back to the default:
+# PostgreSQL rejects a statement_timeout above INT_MAX ms, and SET LOCAL would fail.
+MAX_PASSAGE_STATEMENT_TIMEOUT_S = 3600
 # Ids in flight per submit batch of the PMC download.
 DEFAULT_PMC_SUBMIT_BATCH = 2_000
 # SFT slice: rows per read batch, and rows per output part.
@@ -1013,7 +1018,9 @@ def get_settings() -> Settings:
             "EPISTEME_API_READER_STATEMENT_TIMEOUT_S", DEFAULT_API_READER_STATEMENT_TIMEOUT_S
         ),
         passage_statement_timeout_s=_get_non_negative_int_or_default(
-            "EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S
+            "EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S",
+            DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S,
+            maximum=MAX_PASSAGE_STATEMENT_TIMEOUT_S,
         ),
         api_reader_password=_get("EPISTEME_API_READER_PASSWORD", "") or "",
         question_log_dir=Path(
