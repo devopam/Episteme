@@ -171,33 +171,88 @@ def _row(status: str = "searched", total: float = 100.0, repeat_ok: bool = True)
     }
 
 
+def _sum(rows: list[dict], **kw) -> dict:
+    return pa._summarize(rows, kw.pop("total", len(rows)), kw.pop("limited", False))
+
+
 def test_summary_counts_and_percentiles() -> None:
-    rows = [_row(total=float(i)) for i in range(1, 11)]
-    rows += [_row("cancelled", 30000.0, False), _row("not_run", 5.0)]
-    s = pa._summarize(rows)
+    rows = [_row(total=t) for t in (10.0, 20.0, 30.0, 40.0)]
+    rows += [_row("not_run", 50.0), _row("cancelled", 99999.0, False)]
+    s = _sum(rows)
     assert s["cancelled"] == 1 and s["not_run"] == 1
-    # Cancelled rows are left out: 10 + 1 not_run (5.0) values.
-    assert s["latency_ms"] == {"n": 11, "p50": 5.0, "p90": 9.0, "max": 10.0}
-    assert pa._summarize([])["latency_ms"] == {"n": 0, "p50": None, "p90": None, "max": None}
+    # Cancelled rows are left out; not_run rows stay. Nearest rank: p90 of 5 values is the
+    # 5th (50.0); linear interpolation would give 46.0.
+    assert s["latency_ms"] == {"n": 5, "p50": 30.0, "p90": 50.0, "max": 50.0}
+    four = _sum([_row(total=t) for t in (10.0, 20.0, 30.0, 40.0)])["latency_ms"]
+    assert four["p50"] == 20.0 and four["p90"] == 40.0  # linear: 25.0 and 37.0
+    assert _sum([])["latency_ms"] == {"n": 0, "p50": None, "p90": None, "max": None}
 
 
 def test_gate_pass_and_fail_cases() -> None:
-    ok = pa._summarize([_row(total=1000.0), _row(total=2000.0)])["gate"]
+    ok = _sum([_row(total=1000.0), _row(total=2000.0)])["gate"]
     assert ok == {
+        "complete": True,
         "no_not_run_or_cancelled": True,
         "all_repeat_ok": True,
         "p90_under_15000": True,
         "max_under_30000": True,
         "pass": True,
     }
-    assert pa._summarize([_row(), _row("not_run")])["gate"]["no_not_run_or_cancelled"] is False
-    assert pa._summarize([_row(), _row(repeat_ok=False)])["gate"]["all_repeat_ok"] is False
-    slow = pa._summarize([_row(total=16000.0)])["gate"]
+    assert _sum([_row(), _row("not_run")])["gate"]["no_not_run_or_cancelled"] is False
+    assert _sum([_row(), _row(repeat_ok=False)])["gate"]["all_repeat_ok"] is False
+    slow = _sum([_row(total=16000.0)])["gate"]
     assert slow["p90_under_15000"] is False and slow["pass"] is False
-    huge = pa._summarize([_row(total=31000.0)])["gate"]
+    huge = _sum([_row(total=31000.0)])["gate"]
     assert huge["max_under_30000"] is False
-    cancelled = pa._summarize([_row(), _row("cancelled", 1.0, False)])["gate"]
+    cancelled = _sum([_row(), _row("cancelled", 1.0, False)])["gate"]
     assert cancelled["max_under_30000"] is False and cancelled["pass"] is False
+    rc = _row()
+    rc["repeat_status"] = "cancelled"
+    rc["repeat_ok"] = False
+    g = _sum([rc])
+    assert g["repeat_cancelled"] == 1
+    assert g["gate"]["no_not_run_or_cancelled"] is False
+    assert _sum([_row()], total=2)["gate"]["complete"] is False
+    assert _sum([_row()], limited=True)["gate"]["pass"] is False
+
+
+def test_limited_run_never_passes(tmp_path: Path) -> None:
+    out = pa.run(FakeService(), QUESTIONS, tmp_path, limit=1)
+    assert out["total_questions"] == 2 and out["completed"] == 1
+    assert out["gate"]["complete"] is False and out["gate"]["pass"] is False
+    full = pa.run(FakeService(), QUESTIONS, tmp_path / "full")
+    assert full["gate"]["complete"] is True and full["gate"]["pass"] is True
+
+
+def test_cancelled_first_call_marks_repeat_skipped(tmp_path: Path) -> None:
+    row = pa.run(CancelService({1}), QUESTIONS[:1], tmp_path)["questions"][0]
+    assert row["repeat_status"] == "skipped"
+
+
+def test_cancelled_repeat_keeps_error(tmp_path: Path) -> None:
+    out = pa.run(CancelService({2}), QUESTIONS[:1], tmp_path)
+    assert out["questions"][0]["repeat_error"] == "canceling statement due to statement timeout"
+    assert out["repeat_cancelled"] == 1
+    assert out["gate"]["no_not_run_or_cancelled"] is False
+
+
+def test_first_call_row_saved_before_repeat(tmp_path: Path) -> None:
+    class RepeatRaises(FakeService):
+        def _search_passages_for(self, *a):
+            if len(self.calls) >= 1:
+                raise RuntimeError("boom")
+            return super()._search_passages_for(*a)
+
+    try:
+        pa.run(RepeatRaises(), QUESTIONS, tmp_path)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("expected RuntimeError")
+    rows = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))["questions"]
+    assert len(rows) == 1 and rows[0]["status"] == "searched"
+    assert rows[0]["repeat_status"] == "pending" and rows[0]["repeat_ok"] is False
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_files_written_after_each_question(tmp_path: Path) -> None:
@@ -247,3 +302,13 @@ def test_main_exit_code_follows_gate(monkeypatch, tmp_path: Path, capsys) -> Non
     assert _run_main(monkeypatch, tmp_path, FakeService()) == 0
     assert "gate {" in capsys.readouterr().out
     assert _run_main(monkeypatch, tmp_path, CancelService({1})) == 1
+
+
+def test_main_exit_1_when_gate_fails_but_repeats_pass(monkeypatch, tmp_path: Path) -> None:
+    class NotRun(FakeService):
+        def _search_passages_for(self, *a):
+            r = super()._search_passages_for(*a)
+            r["status"] = "not_run"
+            return r
+
+    assert _run_main(monkeypatch, tmp_path, NotRun()) == 1

@@ -14,8 +14,14 @@ Outputs in ``--out``:
 
 ``repeat_ok`` is true when both runs give the same articles and provenance.
 A call that the reader cancels (statement timeout) is recorded as ``cancelled`` and the run
-goes on. ``results.json`` also has ``cancelled``, ``not_run``, ``latency_ms`` and ``gate``.
-Both files are written again after every question.
+goes on. A cancelled first call gets no repeat: status ``cancelled``, ``repeat_status``
+``skipped``. A cancelled repeat keeps its message in ``repeat_error``.
+``results.json`` also has ``total_questions``, ``completed``, ``cancelled``, ``repeat_cancelled``,
+``not_run``, ``latency_ms`` and ``gate``. The gate passes only for a complete run (no
+``--limit``, all questions done).
+Both files are written after the first call of every question and again after its repeat.
+Each file is written to ``<name>.tmp`` and then renamed. There is no transaction across the
+two files. Run one acceptance at a time per output directory.
 The exit code is 0 only when the gate passes and no question failed the repeat check.
 Needs the reader database and the local cross-encoder cache (run on the local machine).
 
@@ -30,6 +36,7 @@ import argparse
 import json
 import logging
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -63,6 +70,7 @@ def _call(service: Any, question: dict[str, Any]) -> tuple[dict[str, Any], float
         if cancel is None or not isinstance(exc, cancel):
             raise
         message = str(exc).strip()
+        # First line only: keep the sheet short.
         result = {
             "status": "cancelled",
             "error": message.splitlines()[0] if message else type(exc).__name__,
@@ -91,13 +99,17 @@ def _latency(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _summarize(
+    rows: list[dict[str, Any]], total_questions: int = 0, limited: bool = False
+) -> dict[str, Any]:
+    repeat_cancelled = sum(1 for r in rows if r.get("repeat_status") == "cancelled")
     cancelled = sum(1 for r in rows if r["status"] == "cancelled")
     not_run = sum(1 for r in rows if r["status"] == "not_run")
     latency = _latency(rows)
-    any_cancelled = cancelled > 0 or any(r.get("repeat_status") == "cancelled" for r in rows)
+    any_cancelled = cancelled > 0 or repeat_cancelled > 0
     gate = {
-        "no_not_run_or_cancelled": not_run == 0 and cancelled == 0,
+        "complete": not limited and len(rows) == total_questions,
+        "no_not_run_or_cancelled": not_run == 0 and not any_cancelled,
         "all_repeat_ok": all(r["repeat_ok"] for r in rows),
         "p90_under_15000": latency["p90"] is not None and latency["p90"] < 15000,
         "max_under_30000": (not any_cancelled and latency["max"] is not None)
@@ -105,12 +117,15 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
     gate["pass"] = all(gate.values())
     return {
+        "total_questions": total_questions,
+        "completed": len(rows),
         "questions": rows,
         "repeat_failures": sum(1 for r in rows if not r["repeat_ok"]),
         "not_reranked": sum(
             1 for r in rows if (r["counts"] or {}).get("candidates") and r["reranked"] is False
         ),
         "cancelled": cancelled,
+        "repeat_cancelled": repeat_cancelled,
         "not_run": not_run,
         "latency_ms": latency,
         "gate": gate,
@@ -118,10 +133,14 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _write(out_dir: Path, summary: dict[str, Any], sheet: list[str]) -> None:
-    (out_dir / "sheet.md").write_text("\n".join(sheet), encoding="utf-8")
-    (out_dir / "results.json").write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    _atomic_write(out_dir / "sheet.md", "\n".join(sheet))
+    _atomic_write(out_dir / "results.json", json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _article_line(art: dict[str, Any]) -> str:
@@ -169,9 +188,10 @@ def run(
     out_dir.mkdir(parents=True, exist_ok=True)
     selected = questions[:limit] if limit is not None else questions
     rows: list[dict[str, Any]] = []
-    summary = _summarize(rows)
+    limited = limit is not None
+    total = len(questions)
     sheet = ["# Passage search acceptance sheet", ""]
-    _write(out_dir, summary, sheet)
+    _write(out_dir, _summarize(rows, total, limited), sheet)
     for q in selected:
         first, total_ms = _call(service, q)
         stats = first.get("stats") or {}
@@ -188,24 +208,28 @@ def run(
             "counts": stats.get("counts"),
             "reranked": prov.get("reranked"),
             "notes": prov.get("notes"),
+            "repeat_ok": False,
+            "repeat_status": "pending",
         }
-        if first.get("status") == "cancelled":
+        cancelled_first = first.get("status") == "cancelled"
+        if cancelled_first:
             row["error"] = first.get("error")
-            row["repeat_ok"] = False
-        else:
+            row["repeat_status"] = "skipped"
+        rows.append(row)
+        sheet.append(_sheet_entry(q, first))
+        _write(out_dir, _summarize(rows, total, limited), sheet)
+        if not cancelled_first:
             second, _ = _call(service, q)
             if second.get("status") == "cancelled":
                 row["repeat_status"] = "cancelled"
-                row["repeat_ok"] = False
+                row["repeat_error"] = second.get("error")
             else:
+                row["repeat_status"] = "done"
                 row["repeat_ok"] = first.get("articles") == second.get("articles") and first.get(
                     "provenance"
                 ) == second.get("provenance")
-        rows.append(row)
-        sheet.append(_sheet_entry(q, first))
-        summary = _summarize(rows)
-        _write(out_dir, summary, sheet)
-    return summary
+            _write(out_dir, _summarize(rows, total, limited), sheet)
+    return _summarize(rows, total, limited)
 
 
 def main(argv: list[str] | None = None) -> int:
