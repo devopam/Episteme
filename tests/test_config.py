@@ -291,3 +291,85 @@ def test_no_wait_default_is_false(fresh_config):
 
 def test_no_wait_is_read(fresh_config):
     assert fresh_config("EPISTEME_NO_WAIT=1\n").get_settings().no_wait is True
+
+
+_PASSAGE_DEFAULTS = {
+    "passage_min_words": 20,
+    "passage_max_words": 300,
+    "rerank_max": 10,
+    "rerank_max_tokens": 256,
+    "rerank_question_max_tokens": 64,
+    "rerank_budget_ms": 8000,
+}
+_PASSAGE_ENV = {
+    "passage_min_words": "EPISTEME_PASSAGE_MIN_WORDS",
+    "passage_max_words": "EPISTEME_PASSAGE_MAX_WORDS",
+    "rerank_max": "EPISTEME_RERANK_MAX",
+    "rerank_max_tokens": "EPISTEME_RERANK_MAX_TOKENS",
+    "rerank_question_max_tokens": "EPISTEME_RERANK_QUESTION_MAX_TOKENS",
+    "rerank_budget_ms": "EPISTEME_RERANK_BUDGET_MS",
+}
+
+
+def test_passage_settings_defaults(fresh_config):
+    cfg = fresh_config("")
+    s = cfg.get_settings()
+    for field, value in _PASSAGE_DEFAULTS.items():
+        assert getattr(s, field) == value
+    assert cfg.MEDCPT_CROSS_MODEL == "ncbi/MedCPT-Cross-Encoder"
+    assert cfg.MEDCPT_CROSS_REVISION == "71caf65d4927987813984f54c284405a13fcca49"
+
+
+def test_passage_settings_env_override(fresh_config):
+    q_env = _PASSAGE_ENV["rerank_question_max_tokens"]
+    m_env = _PASSAGE_ENV["rerank_max_tokens"]
+    text = "".join(f"{env}=7\n" for env in _PASSAGE_ENV.values() if env not in (q_env, m_env))
+    text += f"{q_env}=3\n{m_env}=100\n"  # question limit <= pair length - 16
+    cfg = fresh_config(text)
+    s = cfg.get_settings()
+    expected = {"rerank_question_max_tokens": 3, "rerank_max_tokens": 100}
+    for field in _PASSAGE_ENV:
+        assert getattr(s, field) == expected.get(field, 7)
+
+
+def test_rerank_question_max_tokens_240_of_256_is_ok(fresh_config):
+    cfg = fresh_config("EPISTEME_RERANK_QUESTION_MAX_TOKENS=240\n")
+    assert cfg.get_settings().rerank_question_max_tokens == 240
+
+
+@pytest.mark.parametrize("q", ["241", "256", "300"])
+def test_rerank_question_max_tokens_needs_room_for_the_passage(fresh_config, q):
+    cfg = fresh_config(f"EPISTEME_RERANK_QUESTION_MAX_TOKENS={q}\n")
+    with pytest.raises(cfg.ConfigError, match="special tokens"):
+        cfg.get_settings()
+
+
+def test_lowering_pair_length_alone_needs_a_lower_question_limit(fresh_config):
+    cfg = fresh_config("EPISTEME_RERANK_MAX_TOKENS=79\n")  # the default question limit is 64
+    with pytest.raises(cfg.ConfigError, match="EPISTEME_RERANK_QUESTION_MAX_TOKENS"):
+        cfg.get_settings()
+
+
+def test_table_passage_weight_default(fresh_config):
+    assert fresh_config("").get_settings().table_passage_weight == 0.5
+
+
+@pytest.mark.parametrize(("raw", "value"), [("1", 1.0), ("0.25", 0.25), ("1e-3", 0.001)])
+def test_table_passage_weight_is_read(fresh_config, raw, value):
+    cfg = fresh_config(f"EPISTEME_TABLE_PASSAGE_WEIGHT={raw}\n")
+    assert cfg.get_settings().table_passage_weight == value
+
+
+@pytest.mark.parametrize("bad", ["0", "-0.5", "1.01", "2", "abc", "nan", "inf"])
+def test_table_passage_weight_outside_range_is_refused(fresh_config, bad):
+    cfg = fresh_config(f"EPISTEME_TABLE_PASSAGE_WEIGHT={bad}\n")
+    with pytest.raises(cfg.ConfigError, match="EPISTEME_TABLE_PASSAGE_WEIGHT"):
+        cfg.get_settings()
+
+
+@pytest.mark.parametrize("field", sorted(_PASSAGE_ENV))
+@pytest.mark.parametrize("bad", ["0", "-3", "abc"])
+def test_passage_settings_reject_non_positive(fresh_config, field, bad):
+    cfg = fresh_config(f"{_PASSAGE_ENV[field]}={bad}\n")
+    with pytest.raises(cfg.ConfigError):
+        cfg.get_settings()

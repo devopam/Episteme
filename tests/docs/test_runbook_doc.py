@@ -17,7 +17,19 @@ from ._repo import (
 )
 
 RUNBOOK = "10-data-sources-runbook.md"
-STAGES = {"all", "download", "extract", "load", "graph", "materialize", "enrich", "serialize"}
+STAGES = {
+    "all",
+    "download",
+    "extract",
+    "load",
+    "graph",
+    "materialize",
+    "enrich",
+    "serialize",
+    "embed",
+    "passages",
+    "snapshot",
+}
 DISPATCHER_FLAGS = {
     "--dry-run",
     "--force",
@@ -31,9 +43,17 @@ DISPATCHER_FLAGS = {
     "--zip",
 }
 # flags that consume the next token as their value
-VALUE_FLAGS = {"--reason", "--max-files", "--since", "--raw-dir", "--repo-type", "--zip"}
-# stages that honour --max-files (extract/serialize/download) or forward it (all)
-MAX_FILES_STAGES = {"download", "extract", "serialize", "all"}
+VALUE_FLAGS = {
+    "--reason",
+    "--max-files",
+    "--since",
+    "--raw-dir",
+    "--repo-type",
+    "--zip",
+    "--budget-s",
+}
+# stages that honour --max-files (extract/serialize/download/passages) or forward it (all)
+MAX_FILES_STAGES = {"download", "extract", "serialize", "passages", "all"}
 # downloads that accept --max-files but ignore it (hf download resumes by itself)
 MAX_FILES_IGNORED = {"apollo", "guidelines", "hf_corpus"}
 _RUN = (REPO / "scripts" / "data" / "run_pipeline.sh").read_text(encoding="utf-8")
@@ -95,7 +115,16 @@ def _allowed(src: str, stage: str) -> bool:
     if src not in wrapper_table():
         return False
     if src == "pmc":
-        return stage in {"download", "extract", "load", "graph", "materialize", "enrich", "all"}
+        return stage in {
+            "download",
+            "extract",
+            "load",
+            "graph",
+            "materialize",
+            "enrich",
+            "passages",
+            "all",
+        }
     if stage in ("download", "all"):
         return True
     if stage == "extract":
@@ -113,12 +142,20 @@ def _allowed(src: str, stage: str) -> bool:
         )
     if stage == "enrich":
         return src == "europepmc_lite"
+    if stage == "embed":
+        return src == "mesh"
+    if stage == "snapshot":
+        return src == "dailymed"
     return False
 
 
 def _wrapper_text(src: str) -> str:
     rel = wrapper_table()[src]
     return (REPO / "scripts" / "data" / rel).read_text(encoding="utf-8")
+
+
+def _embed_wrapper_text() -> str:
+    return (REPO / "scripts" / "data" / "mesh" / "embed_mesh.sh").read_text(encoding="utf-8")
 
 
 def test_the_runbook_shows_commands():
@@ -162,6 +199,13 @@ def test_flags_are_real_and_used_sensibly():
             i += 1
         for f in flags:
             if f in DISPATCHER_FLAGS:
+                continue
+            if stage == "embed":  # mesh only: the embed wrapper passes its flags to embed_mesh
+                assert f in ("--limit", "--batch"), f"{f} is not a flag of mesh embed: {rest}"
+                assert f in _embed_wrapper_text(), rest
+                continue
+            if stage == "snapshot":  # dailymed only: --release-id rides the passthrough list
+                assert f == "--release-id", f"{f} is not a flag of dailymed snapshot: {rest}"
                 continue
             # a passthrough flag must be understood by the source's own download wrapper
             assert stage in ("download", "all"), f"{f} passes through on download only: {rest}"
@@ -314,4 +358,4 @@ def test_fast_path_uses_wired_stages_and_bounds_only_download():
             assert stage in {"download", "serialize", "all"}, rest  # never on load or graph
     # openalex is structured: the fast path must not use extract or graph for it
     assert not any(r[0] == "openalex" and r[1] in {"extract", "graph"} for r in inv)
-    assert "EUROPEPMC_PREPRINT_BASE" in sec and "would harvest 0 ids" in sec
+    assert "EUROPEPMC_PREPRINT_BASE" in sec and "an unreachable base is an error" in sec

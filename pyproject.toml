@@ -14,6 +14,8 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
+    "mcp>=2.3.0",
+    "numpy>=2.2.6",
     "psutil>=7.0.0",
     "python-dotenv>=1.2.4",
     "tqdm>=4.70.1",
@@ -39,6 +41,7 @@ data = [
     "ijson>=3.6.0",
     "openpyxl>=3.1.5",
     "pypdf>=6.0",
+    "pycountry>=24.6.1",
 ]
 model = [
     "torch>=2.14.1",
@@ -66,6 +69,8 @@ where = ["src"]
 "episteme.ops.gate_rules" = ["*.json"]
 "episteme.data.regulatory" = ["*.toml"]
 "episteme.data.aact" = ["*.csv"]
+"episteme.data.reference_docs" = ["*.txt"]
+"episteme.reference.rules" = ["data/*.json"]
 
 [tool.ruff]
 line-length = 100

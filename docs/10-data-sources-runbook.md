@@ -22,7 +22,7 @@ Audit and integrity rules: `docs/11-gxp-data-integrity.md`. Row contract: `docs/
 ### 0.2 Ground rules
 
 1. **Agents and CI run against `episteme_test`, never `episteme`.** Prefix every pipeline command with `PGDATABASE=episteme_test`. A real environment variable beats `.env`, so the prefix always wins. Each Bash invocation is a fresh shell in most agent harnesses, so an earlier `export` does not persist: put the prefix on every command.
-2. **Confirm the server before any DB step** (section 2.2). This machine can have more than one PostgreSQL installed (a PG 17 client is first on `PATH`); the pipeline database is the native PG19beta3 on `localhost:5433`.
+2. **Confirm the server before any DB step** (section 2.2). This machine can have more than one PostgreSQL installed (a PG 17 client is first on `PATH`); the pipeline database is the native PG19 (19.0) on `localhost:5433`.
 3. **Shell:** Git Bash on Windows (or any bash). Run from the repository root; the default roots are relative paths (`./01_raw`, `./02_processed`, `./03_corpus`) and the `pmc` downloader writes to `<EPISTEME_RAW_ROOT>/pmc/oa_comm`.
 4. **Never print `.env`.** It holds credentials. Section 1.3 shows how to check that a key is set without showing its value.
 5. **Do not run a bulk download unbounded** unless that is the actual task. Use `--max-files N` (section 4.3) and read section 5 for which sources honour it.
@@ -37,8 +37,8 @@ Prerequisites: section 1.1 tools (including `aws`), `.env` (section 1), a reacha
 # 1. preflight: prints only "set" / "MISSING", never a value (expect all set)
 bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; for k in EPISTEME_ACTOR PGHOST PGPORT PGUSER PGPASSWORD EPISTEME_SYS_ADMIN_PASSWORD; do if [ -n "${!k:-}" ]; then echo "$k=set"; else echo "$k=MISSING"; fi; done'
 
-# 2. confirm the server and database (expect: episteme_test|19beta3)
-PGDATABASE=episteme_test PSQL="/c/Program Files/PostgreSQL/19/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -At -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -c "select current_database(), current_setting(\$\$server_version\$\$)"'
+# 2. confirm the server and database (expect: episteme_test|19.0, any 19.x)
+PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -At -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -c "select current_database(), current_setting(\$\$server_version\$\$)"'
 
 # 3a. download one works_jsonl shard (the listing of the S3 prefix can take minutes)
 PGDATABASE=episteme_test EPISTEME_ACTOR=episteme_sys_admin bash scripts/data/run_pipeline.sh openalex download --max-files 1
@@ -60,6 +60,7 @@ Run steps 3b to 5 only if the previous step exited 0; `audit chain OK` does not 
 
 - Every `run_pipeline.sh` run records `run_start` (no output) and prints a prerequisites table (`aria2c`, `aws`, `curl`, `hf`, ... `MISSING` rows are informational; a missing `aws` is not informational for this path).
 - Step 3a: `stage: download`, then the `aws` progress line and a `download: s3://... to ...` line for the oldest `updated_date=` shard (a `.gz` of a few MB; it lands under `<raw>/openalex/data/jsonl/works/`; there is no separate listing line, and the step took about a minute), `write_sync_stamp`, then `pipeline done: openalex download`.
+- OpenAlex entities: `<raw>/openalex/data/jsonl/` can hold every entity (authors, institutions, sources, concepts, funders and works). The serializer reads only the files under the `works` folder (`works/updated_date=*/part_*.gz`). If no `works` folder exists under the raw dir, it reads every matching file (fixture trees). The markers and keys do not change. The serializer prints `files=<N> workers=<W>` before it works and `progress <done>/<total>` every `EPISTEME_OPENALEX_PROGRESS_EVERY` files; with more than one worker it uses worker processes.
 - Step 3b: the serializer prints `schema=... source=openalex`, `raw_dir=<path> workers=1`, then `done inputs=1 ok=1 failed=0 rows=<n> records_seen=<m> accepted=<n> rejected_non_biomedical=<k>`. `rows` is only the works tagged Medicine or Biology, so it is smaller than `records_seen`; the count depends on the shard, so do not compare it to a fixed number. Exit 1 with `ERROR: no openalex works_jsonl files under <dir>` means step 3a fetched nothing.
 - Step 3c: one `ok <shard> rows=... event=load_commit` line and `done shards=1 failed=0`, then `pipeline done: openalex load`.
 
@@ -67,17 +68,17 @@ If a step fails: the dispatcher prints `stage failed: <name>` and `resume with: 
 
 On Windows, psycopg pool shutdown noise can appear on stderr from `run_pipeline.sh` (at the start, from the `run_start` audit, and at the end), `verify_audit_trail.sh` and `source_inventory.sh`. Both forms were observed: `hint: you can try to call 'close()' explicitly or to use the pool as context manager` and `couldn't stop thread 'pool-1-...'`. It is harmless when the exit code is 0. They can bury the result line, and a `tail` may show only noise, so grep for the line you want (`audit chain OK`) as in step 4. The exit status after `| grep` is grep's, not the verifier's; the proof is the `audit chain OK` line itself. The inventory table in step 5 lists every wired source, not only `openalex`; rows from earlier work (for example another source with data) are expected, and `n/a` on sources with no data is normal.
 
-**Alternative fast path: Europe PMC preprints.** This runs download, extract, load and graph for three preprints, but it depends on `ftp.ebi.ac.uk` being reachable from your machine (the id list `pprid.txt.gz`). The base URL is the key `EUROPEPMC_PREPRINT_BASE` in `scripts/data/_lib/sources.env`; override it in `.env` if you have a mirror.
+**Alternative fast path: Europe PMC preprints.** This runs download, extract, load and graph for one bulk file (about 10,000 preprints, about 150 MB), but it depends on `ftp.ebi.ac.uk` being reachable from your machine (the bulk files `PPR<a>_PPR<b>.xml.gz`, about 1.5 GB in total). The base URL is the key `EUROPEPMC_PREPRINT_BASE` in `scripts/data/_lib/sources.env`; override it in `.env` if you have a mirror.
 
 ```bash
-PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_preprint all --max-files 3
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_preprint all --max-files 1
 ```
 
-Expected: `stage: download` then `europepmc_preprint: ids=<N> fetched=3 skipped=0 errors=<E>`, `stage: extract` then `done inputs=3 ok=3 failed=0 rows=<n>`, `stage: load` then one `ok <shard> ... event=load_commit` line and `done shards=1 failed=0`, `stage: graph` then `done source_files=...`, and `pipeline done: europepmc_preprint all` with exit code 0. A per-preprint 404, 429 or 503 counts in `errors` and is not fatal. If the id list itself cannot be fetched, the downloader aborts with a raw Python traceback (a `ConnectionError` naming `pprid.txt.gz`), exit code 1, `stage failed: download` and `resume with: ...`; nothing was written to the database. Check with `curl -I` against the base URL plus `/pprid.txt.gz`, retry later, or use the `openalex` path above. The `--dry-run` preview is not a reachability check: with the upstream unreachable it prints a WARN, `would harvest 0 ids`, and exits 0. Treat `0` there as an error, not as nothing to do.
+Expected: `stage: download` then `europepmc_preprint: files=<N> fetched=1 skipped=0 errors=0` (the first bulk file, about 150 MB; `--max-files` caps the files fetched), `stage: extract` then `done inputs=1 ok=1 failed=0 rows=<n> skipped_no_ppr_id=<a> skipped_no_text=<b> skipped_duplicate_id=<c>` (about 10,000 records in the first file), `stage: load` then one `ok <shard> ... event=load_commit` line per part and `done shards=<parts> failed=0`, then the retire step (`europepmc_preprint: no deleted part pending; nothing retired` on a first run), `stage: graph` then `done source_files=...`, and `pipeline done: europepmc_preprint all` with exit code 0. If the download fails, check reachability with `curl -I` against the base URL (`EUROPEPMC_PREPRINT_BASE`), retry later, or use the `openalex` path above. The `--dry-run` preview lists the bulk files found in the folder listing; an unreachable base is an error.
 
 Exit codes of `run_pipeline.sh`: 0 success; 1 a stage failed (the message is `stage failed: <name>` and `resume with: ...`); 130 or 143 a stage was stopped (Ctrl-C, SIGTERM, or the parent watchdog; section 4.7); 2 usage error, missing `EPISTEME_ACTOR`, or `--force` without `--reason`; 3 unknown source, or a source and stage combination that is not wired (section 4.2). Failures that originate inside a stage wrapper (a missing endpoint key such as `OPENALEX_S3` or `COSMOS_API_BASE`, a bad `--max-files`, an unknown mode) exit 2 or 1 when the wrapper is run directly, but through `run_pipeline.sh` they surface as rc 1 (`stage failed: <name>`): every non-zero stage code other than 130 and 143 becomes 1. On Windows, Python stages may also print pool shutdown noise on stderr (`couldn't stop thread 'pool-1-...'` or a `hint: you can try to call 'close()'...` line; observed with `run_pipeline.sh`, `verify_audit_trail.sh` and `source_inventory.sh`, see section 0.3); they were not seen to affect the exit code.
 
-If step 2 does not print `episteme_test|19beta3`, stop: you are talking to a different server or database.
+If step 2 does not print `episteme_test|19.x` (19.0 now), stop: you are talking to a different server or database.
 
 ---
 
@@ -91,7 +92,7 @@ Configuration is read from three places. Shell scripts load them in this order, 
 |---|---|---|
 | Git Bash (or bash) | every `scripts/data/*.sh` | `bash --version` |
 | Python venv `.venv` with `pip install -e ".[data]"` | all Python stages; scripts look for `.venv/Scripts/python.exe`, then `.venv/bin/python`, then `python`. Override with `PYTHON=/path/to/python`. | `.venv/Scripts/python.exe -c "import episteme"` |
-| PostgreSQL 19 client (`psql`) | section 2 and the migration commands. Scripts prefer `/c/Program Files/PostgreSQL/19/bin/psql`; override with `PSQL=...`. | `"/c/Program Files/PostgreSQL/19/bin/psql" --version` |
+| PostgreSQL 19 client (`psql`) | section 2 and the migration commands. Scripts prefer `/c/PostgreSQL/19.0/pgsql/bin/psql`; override with `PSQL=...`. | `"/c/PostgreSQL/19.0/pgsql/bin/psql" --version` |
 | `curl` | every listing-based download, size checks | `curl --version` |
 | `aria2c` | fast segmented downloads; without it downloads fall back to sequential `curl` (slow, warned) | `aria2c --version` |
 | `aws` CLI (or `s5cmd`) | `openalex` only | `aws --version` |
@@ -112,6 +113,11 @@ Values are never shown in this document. Put them in `.env` (gitignored) or the 
 | `EPISTEME_DB_PASSWORD` | Password `init_database.sh` sets for `episteme_app`. |
 | `EPISTEME_SYS_ADMIN_PASSWORD` | Password of `episteme_sys_admin`, the DDL role used by `db/*.sh` and the migration commands below. |
 | `POSTGRES_SUPERUSER`, `POSTGRES_SUPERUSER_PASSWORD` | Bootstrap role for `install_extensions.sh` and `init_database.sh`, for `tune_postgres.sh apply`, and for the MCPg admin server (operator only; see section 2). |
+| `EPISTEME_API_READER_PASSWORD` | Password of `episteme_api_reader`, the login role of the read-only MCPg instance (section 5.19). The operator sets the role's password to this value; no file holds it. |
+| `EPISTEME_API_READER_STATEMENT_TIMEOUT_S`, `EPISTEME_API_LIMIT_<FAMILY>`, `EPISTEME_FTS_LOCK_TIMEOUT_S` | Optional tunables of the SQL lookup API (section 5.19): the reader's `statement_timeout` (default 30 s, 0 = none), the row cap per function family (`<default>,<max>`), and the lock timeout of a full-text index build (default 0 = none). `api_settings sync` copies the first two into the database. |
+| `EPISTEME_QUESTION_LOG_DIR` | Optional. Directory of the search log of the `question_mcp` server (section 5.20.4). Default `<data root>/_question_log`. |
+| `EPISTEME_MEDCPT_THREADS`, `EPISTEME_MEDCPT_BATCH` | Optional tunables of the MedCPT encoders (section 5.20.3): torch threads (default 4) and texts per encoder batch (default 32). |
+| `EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS`, `EPISTEME_RERANK_MAX`, `EPISTEME_RERANK_MAX_TOKENS`, `EPISTEME_RERANK_QUESTION_MAX_TOKENS`, `EPISTEME_RERANK_BUDGET_MS`, `EPISTEME_TABLE_PASSAGE_WEIGHT`, `EPISTEME_BM25_MAINTENANCE_WORK_MEM` | Optional tunables of the passage search (section 5.21.8): words per passage (20, 300), the BM25 candidates that the cross-encoder scores for each tier (10), the pair length in tokens (256), the question side of a pair (64), the re-rank budget (8000 ms), the weight of raw table passages (0.5), and the memory of a BM25 build (default `1GB`). |
 | `MCPG_ALTER_SYSTEM_ALLOWLIST` | Optional. Comma-separated settings the MCPg admin server may change (default: the section 2.4 settings plus `max_parallel_maintenance_workers`). `scripts/mcpg-episteme.sh` sets `MCPG_ALLOW_ALTER_SYSTEM` itself: on for `--admin`, off otherwise. |
 | `EPISTEME_DATA_ROOT` | Base of the three roots below (default `.`). |
 | `EPISTEME_RAW_ROOT`, `EPISTEME_PROCESSED_ROOT`, `EPISTEME_CORPUS_ROOT` | Default `<data root>/01_raw`, `<data root>/02_processed`, `<data root>/03_corpus`. |
@@ -148,7 +154,7 @@ Layout under the roots: raw downloads in `<raw>/<source>/` (nested for the Europ
 
 ### 1.4 Windows notes
 
-- `psql` on `PATH` may be an older version; pass `PSQL="/c/Program Files/PostgreSQL/19/bin/psql"` as shown.
+- `psql` on `PATH` may be an older version; pass `PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql"` as shown.
 - The field-shape `--report` mode (section 6.3) crashes with a `cp1252` encoding error on Windows consoles when a record contains non-ASCII text. Run it with `PYTHONIOENCODING=utf-8`.
 
 ---
@@ -157,7 +163,7 @@ Layout under the roots: raw downloads in `<raw>/<source>/` (nested for the Europ
 
 ### 2.1 Roles and databases
 
-Native PostgreSQL 19beta3, `localhost:5433`, databases `episteme` (primary, production name) and `episteme_test` (secondary; agents and CI). Roles: `postgres` (bootstrap only), `episteme_sys_admin` (DDL, migrations, developer), `episteme_app` (pipeline runtime; INSERT and SELECT only on `_audit`).
+Native PostgreSQL 19.0, `localhost:5433`, databases `episteme` (primary, production name) and `episteme_test` (secondary; agents and CI). Roles: `postgres` (bootstrap only), `episteme_sys_admin` (DDL, migrations, developer), `episteme_app` (pipeline runtime; INSERT and SELECT only on `_audit`).
 
 Bootstrapping is an operator task and is normally already done. **Agents do not run these**; `init_database.sh` creates and touches *both* databases including production, and the guard does not cover raw `psql` scripts (docs/11 section 7):
 
@@ -166,26 +172,28 @@ bash scripts/data/db/install_extensions.sh
 bash scripts/data/db/init_database.sh
 ```
 
-- `install_extensions.sh` tries `CREATE EXTENSION vector` and `pg_search` in both databases. On the local PG19beta3 build the extension files are absent: it prints the server error, defers to migration 0001, and still exits 0.
+- `install_extensions.sh` tries `CREATE EXTENSION vector` and `pg_search` in both databases. On the local PG 19.0 build, pgvector 0.8.7 is installed in both databases. The `pg_search` extension files are absent: the script prints the server error, defers to migration 0001, and still exits 0.
 - `init_database.sh` is idempotent: roles and databases only if absent, `extensions.sql`, then `schema.sql` per database. An existing `episteme` schema is left alone unless `EPISTEME_INIT_FORCE=1`, which drops and recreates it (data loss). It needs `PGHOST`, `PGPORT`, `EPISTEME_SYS_ADMIN_PASSWORD` and `EPISTEME_DB_PASSWORD` and never echoes a password.
 
 ### 2.2 Confirm the server before any DB step (mandatory for agents)
 
 ```bash
-PGDATABASE=episteme_test PSQL="/c/Program Files/PostgreSQL/19/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -At -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -c "select current_database(), current_setting(\$\$server_version\$\$)"'
+PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -At -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -c "select current_database(), current_setting(\$\$server_version\$\$)"'
 ```
 
-Expected on the local build: `episteme_test|19beta3`. Any other database name or version means you are on the wrong server or the wrong database: stop and fix `PGPORT`/`PGDATABASE` before continuing. (The check uses `select current_setting('server_version')` written with `$$` quoting so it survives the shell.)
+The `PSQL` path is the PostgreSQL 19.0 client (`C:\PostgreSQL\19.0\pgsql\bin`). The scripts in `scripts/data/db/` prefer this path. Do not use the old 19beta3 client (`/c/Program Files/PostgreSQL/19/bin/psql`).
+
+Expected on the local build: `episteme_test|19.0` (any `19.x`). Upgraded from 19beta3 to 19.0 on 2026-11-24 (`pg_upgrade --copy`, data in `E:\pgdata19`). Any other database name or version means you are on the wrong server or the wrong database: stop and fix `PGPORT`/`PGDATABASE` before continuing. (The check uses `select current_setting('server_version')` written with `$$` quoting so it survives the shell.)
 
 Since SP6, running the automated test suite's `-m pg` tests (e.g. `PGDATABASE=episteme_test .venv/Scripts/python.exe -m pytest -m pg`) needs `TEST_PG_DSN`/`EPISTEME_SYS_ADMIN_PASSWORD` present as real shell environment variables *before pytest starts* — source `.env` into the shell first with `set -a; . ./.env; set +a` (never `cat`/print it), or `tests/data/conftest.py`'s `pg_conn` fixture finds `TEST_PG_DSN` unset and every pg-marked test silently skips rather than failing loudly.
 
-### 2.3 Migrations: 0001 blocked, 0002-0010 applied by hand
+### 2.3 Migrations: 0001 blocked, 0002-0018 applied by hand
 
 Migrations live in `src/episteme/data/db/migrations/`. `scripts/data/db/migrate_database.sh [target_db]` applies them in order and records each in `episteme._migrations`, but it stops at the first failure:
 
 | Migration | Adds | Status on the local build |
 |---|---|---|
-| `0001_add_chunk_vector_columns.sql` | `chunks.embedding` (pgvector) and `chunks.chunk_tsv` | **Cannot apply:** `vector` and `pg_search` are absent on PG19beta3. Needed only for Phase 1 retrieval. |
+| `0001_add_chunk_vector_columns.sql` | `chunks.embedding` (pgvector) and `chunks.chunk_tsv` | **Stays not applied:** the `vector` part can be applied (pgvector 0.8.7 is installed on PG 19.0), but `pg_search` is absent. Needed only for Phase 1 retrieval. |
 | `0002_container_and_book_parts.sql` | `articles.container_id` and `book_meta`, the `bookshelf` partitions, `article_parts` | Required before **any** load (the loader writes those columns) and before `graph`. |
 | `0003_mesh_hierarchy.sql` | `episteme.mesh_hierarchy` | Required before `mesh` graph. |
 | `0004_articles_load_indexes.sql` | `articles (source, source_file)` and `articles (id)` indexes (per partition) | Recommended before any large load: without them each per-file delete scans the whole `articles_default` partition. Apply it with **no load running**: `CREATE INDEX` on the partitioned parent blocks writes to every partition while it builds (`CONCURRENTLY` is not possible on a partitioned parent). |
@@ -196,22 +204,53 @@ Migrations live in `src/episteme/data/db/migrations/`. `scripts/data/db/migrate_
 | `0009_apollo_pubchem_partitions.sql` | `apollo` and `pubchem` LIST partitions: `articles_apollo`, `articles_pubchem`, `article_body_apollo`, `article_body_pubchem` (no year split) | Keeps the loader's per-shard id deletes off the ~30-million-row default partition (an apollo shard spent an hour or more there). **Precondition:** no `apollo` or `pubchem` row in `articles_default` / `article_body_default` (the `CREATE TABLE ... PARTITION OF` scans the default partition and fails otherwise), so on a loaded database purge first (audited `DELETE ... WHERE source = ...`, and remove the purged shards' load markers `<processed root>/_ops/<source>/load_success/<shard>.ok` and their `episteme._lineage` rows, `WHERE source = '<source>'`, so the shards load again). Apply with no load running. |
 | `0010_regulatory_sources.sql` | The regulatory sources: `reg_release`, `reg_record`, `substance`, `substance_xref`, the FAERS typed and signal tables, `recall_lot`, `label_section`, `label_substance`, and the `dailymed` and `ema_epar` LIST partitions (section 5.8 to 5.13) | Apply it only when **no load, graph or enrich job runs**: it scans the default partitions of `articles` and `article_body` under an exclusive lock. **Precondition:** this query returns no row: `SELECT 1 FROM episteme.articles_default WHERE source IN ('dailymed','ema_epar') LIMIT 1`. The file sets `lock_timeout = '60s'`. **On a lock timeout** (`canceling statement due to lock timeout`) nothing is applied (one transaction): find the session that holds `articles` or `article_body` (`pg_locks`, `pg_stat_activity`), let it finish or stop it, and apply the file again. Required before any `dailymed`, `ema`, `ema_epar`, `openfda` or `openfda_faers` load. |
 | `0011_label_section_ordinal.sql` | `label_section` gains `ordinal integer` and `product text` (both nullable; NULL for DailyMed) for the EPAR SmPC sections | Idempotent, one transaction, `lock_timeout = '60s'`. Apply it when no `dailymed` or `ema_epar` load runs. Required before the first `ema_epar` load (the load writes `ordinal` and `product`). The sample gate checks its two columns before every `--sample load`, so apply it to `episteme_test` first |
+| `0012_openalex_partitions.sql` | `openalex` LIST partitions `articles_openalex` and `article_body_openalex` (no year split); `_lineage.dedup_counts` (jsonb); expression indexes `articles_pubmed_doi_lower_idx` and `articles_pmc_doi_lower_idx` on `lower(doi)` of the `pubmed` and `pmc` partitions | Required before any `openalex` load: the load skips works that `pubmed` or `pmc` already hold and refuses to start without these objects (section 5.2, OpenAlex load). Two transactions, each with `lock_timeout = '60s'`. **Precondition:** no `openalex` row in `articles_default` / `article_body_default`; the file stops with `migration 0012: episteme.articles_default holds openalex rows` otherwise, so on a loaded database purge first (audited `DELETE ... WHERE source = 'openalex'`, then remove the purged shards' load markers and `episteme._lineage` rows, as for 0009). Apply with **no load, graph, enrich or query job running**. Transaction 1 creates the partitions: it scans `articles_default` and `article_body_default` (~15 GB) in full under ACCESS EXCLUSIVE, so every read and write of `articles` and `article_body` waits until it commits. Transaction 2 builds the two indexes (`maintenance_work_mem = '1GB'`, set in the file): it reads every `pubmed` and `pmc` row (~38 million on the E: NVMe disk: minutes to a few tens of minutes) and blocks writes to those partitions, not reads. The sample gate checks its markers before every `--sample load`, so apply it to `episteme_test` first |
+| `0013_reference_codes.sql` | `episteme.code_system`, `episteme.code` and the view `episteme.code_current` (one current release per code system; a non-empty licence notice is required) | Required before `refmeta load` (section 5.18). Idempotent, one transaction, `lock_timeout = '60s'`. It does not lock `articles`. Apply it to `episteme_test` before the first test load |
+| `0014_article_text_virtual.sql` | `article_body.text` becomes the stored column `text_override`; a new VIRTUAL column `text` reads the override or the join of `title`, `abstract` and `body_text` | Metadata only: no table rewrite, it takes seconds. It holds ACCESS EXCLUSIVE on `article_body` for a short time: apply it with no load running. Run `precheck --all` first (section 2.3.1). Idempotent, one transaction, `lock_timeout = '60s'` |
+| `0015_api_layer.sql` | The SQL lookup API: schemas `episteme_api` (public, capped functions) and `episteme_api_internal` (settings tables, helpers, complete functions), and the FAERS table `faers_moiety_quarter_outcome` | Idempotent, one transaction. It builds no large index (the full-text and `article_mesh` indexes are operator steps, section 5.19). Apply it with no FAERS load running: it creates a FAERS table. After the roles file has run (section 5.19), re-apply it as `episteme_sys_admin` only through the membership that file grants. The roles file and `api_settings sync` follow it (section 5.19) |
+| `0016_api_perf.sql` | Performance follow-up of the SQL lookup API: replaces `episteme_api_internal.literature_by_mesh`, `graph_neighbours` and `search_text`; adds the helper function `episteme_api_internal.year_windows` and seeds the result limits `literature_window` and `search_rank_chars` | Idempotent, one transaction. No table change. Light. Apply it to `episteme_test`, run `api_settings sync` at once, then do the same on `episteme` (section 5.19.1, step 12). The sync is still required: it applies the `EPISTEME_API_LIMIT_<FAMILY>` overrides. The functions no longer fail before it, because 0016 seeds the two new families (`literature_window` 5, `search_rank_chars` 10000). The covering indexes on `article_mesh` are operator steps (section 5.19.5) |
+| `0017_api_no_timeouts.sql` | Second performance follow-up of the SQL lookup API: no call may pass the reader timeout. Replaces `episteme_api_internal.literature_by_mesh` and `search_text`; adds the helper `literature_topic_keep`; creates the table `episteme.mesh_qualifier` (the MeSH qualifier names); seeds the result limits `literature_topic_scan`, `literature_topic_chunk`, `time_budget_ms` and `search_work_mem_mb`; sets `search_rank_chars` to 2000 where the row still holds the 0016 seed | Idempotent, one transaction. Light. Apply it to `episteme_test`, then to `episteme`. Run the roles file as superuser after it (section 5.19.1, step 13.2): no other step re-runs it, and the new helper `literature_topic_keep` stays owned by `episteme_sys_admin` until it runs. Then run `python -m episteme.reference.api_settings sync` at once, on each database. Until the sync runs, topic calls fail with `permission denied for table mesh_qualifier`: the grants file adds `mesh_qualifier` to the read list of the API owner. Then run `run_pipeline.sh mesh graph` on `episteme` to fill `mesh_qualifier` (section 5.19.1, step 13.4) |
+| `0018_question_terms.sql` | Question to MeSH terms: the tables `episteme.mesh_term` (MeSH descriptor names and entry terms) and `episteme.mesh_term_vec` (MedCPT vectors, `halfvec(768)`, HNSW index `mesh_term_vec_hnsw_idx`); the helper `term_norm`; the functions `match_terms`, `suggest_terms` and `search_terms`; seeds the result limits `match_ngram_max`, `suggest` and `suggest_ef_search` | Needs the `vector` extension (pgvector 0.8.7) in the database: the file stops with `0018 needs the vector extension` otherwise. Idempotent, one transaction. Light: the tables are empty until `mesh graph` and `mesh embed` fill them. Apply it to `episteme_test`, then to `episteme`. Then run the roles file as superuser, then `api_settings sync` (section 5.20.1) |
+| `0019_passages.sql` | Passage search: the table `episteme.article_passage`; the helpers `abstract_doc`, `descriptor_term_queries`, `descriptor_tsquery` and `bm25_chunks`; the functions `episteme_api.search_passages` and `article_passages`; a new `search_terms` (the `terms used` note has no space before `;` when a descriptor has no name row); seeds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max` | Needs the `pg_textsearch` extension in the preload list and in the database: the file stops with `0019 needs the pg_textsearch extension` otherwise (section 5.21.2). Idempotent, one transaction. Light: the table is empty until `pmc passages` fills it. Apply it alone, not in the loop below, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.21.3). The BM25 indexes are operator steps (section 5.21.5) |
+| `0020_label_history.sql` | Label change history: the partitioned tables `episteme.label_section_release` (section fingerprints per DailyMed release) and `episteme.label_release` (one row per label per release); the helper `episteme_api_internal.dmy_date`; the functions `episteme_api_internal.label_changes` (complete) and `episteme_api.label_changes` (capped); seeds the result limit `label_changes` | Idempotent, one transaction. Light: both tables are empty until the first `dailymed snapshot`. Apply it alone, as `episteme_sys_admin`, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.22.1) |
 
-Because `migrate_database.sh` dies at 0001 and never reaches 0002 to 0011, apply those ten directly (0004 with no load running, see the table). All are idempotent (safe to re-run); applied this way they are **not tracked** in `episteme._migrations` (see the header of each file and docs/08 section 9). Use `episteme_sys_admin`, never `episteme_app`:
+Because `migrate_database.sh` dies at 0001 and never reaches 0002 to 0018, apply those seventeen directly (0004 with no load running, see the table). Apply 0019 alone, after pg_textsearch is installed (section 5.21). Apply 0020 alone (section 5.22). All are idempotent (safe to re-run); applied this way they are **not tracked** in `episteme._migrations` (see the header of each file and docs/08 section 9). Use `episteme_sys_admin`, never `episteme_app`:
 
 ```bash
-PGDATABASE=episteme_test PSQL="/c/Program Files/PostgreSQL/19/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; for f in 0002_container_and_book_parts 0003_mesh_hierarchy 0004_articles_load_indexes 0005_bulk_index_state 0006_pubmed_graph 0007_pubmed_partition 0008_pmc_bookshelf_default_partition 0009_apollo_pubchem_partitions 0010_regulatory_sources 0011_label_section_ordinal; do PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -v ON_ERROR_STOP=1 -q -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -f "src/episteme/data/db/migrations/$f.sql" || exit 1; done; echo migrations-applied'
+PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; for f in 0002_container_and_book_parts 0003_mesh_hierarchy 0004_articles_load_indexes 0005_bulk_index_state 0006_pubmed_graph 0007_pubmed_partition 0008_pmc_bookshelf_default_partition 0009_apollo_pubchem_partitions 0010_regulatory_sources 0011_label_section_ordinal 0012_openalex_partitions 0013_reference_codes 0014_article_text_virtual 0015_api_layer 0016_api_perf 0017_api_no_timeouts 0018_question_terms; do PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -v ON_ERROR_STOP=1 -q -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -f "src/episteme/data/db/migrations/$f.sql" || exit 1; done; echo migrations-applied'
 ```
 
-Expect `migrations-applied` and exit 0. Check the result (expect `t|t|t|t|t|t`; the fourth column is 0004's `articles_id_idx`, the fifth is 0005's table and the sixth is 0011's `label_section.ordinal`):
+Expect `migrations-applied` and exit 0. Check the result (expect `t|t|t|t|t|t|t|t`; the fourth column is 0004's `articles_id_idx`, the fifth is 0005's table, the sixth is 0011's `label_section.ordinal` the seventh is 0012's `articles_openalex` and the eighth is 0014's virtual `article_body.text`):
 
 ```bash
-PGDATABASE=episteme_test PSQL="/c/Program Files/PostgreSQL/19/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -At -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -c "select to_regclass(\$\$episteme.article_parts\$\$) is not null, to_regclass(\$\$episteme.mesh_hierarchy\$\$) is not null, exists(select 1 from information_schema.columns where table_schema=\$\$episteme\$\$ and table_name=\$\$articles\$\$ and column_name=\$\$container_id\$\$), to_regclass(\$\$episteme.articles_id_idx\$\$) is not null, to_regclass(\$\$episteme._bulk_index_state\$\$) is not null, exists(select 1 from information_schema.columns where table_schema=\$\$episteme\$\$ and table_name=\$\$label_section\$\$ and column_name=\$\$ordinal\$\$)"'
+PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -At -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -c "select to_regclass(\$\$episteme.article_parts\$\$) is not null, to_regclass(\$\$episteme.mesh_hierarchy\$\$) is not null, exists(select 1 from information_schema.columns where table_schema=\$\$episteme\$\$ and table_name=\$\$articles\$\$ and column_name=\$\$container_id\$\$), to_regclass(\$\$episteme.articles_id_idx\$\$) is not null, to_regclass(\$\$episteme._bulk_index_state\$\$) is not null, exists(select 1 from information_schema.columns where table_schema=\$\$episteme\$\$ and table_name=\$\$label_section\$\$ and column_name=\$\$ordinal\$\$), to_regclass(\$\$episteme.articles_openalex\$\$) is not null, exists(select 1 from pg_attribute where attrelid=\$\$episteme.article_body\$\$::regclass and attname=\$\$text\$\$ and attgenerated=\$\$v\$\$ and not attisdropped)"'
 ```
 
 **Migration 0006 through MCPg.** Where the database is reached through the MCPg MCP server, apply 0006's DDL with `run_ddl` (it is idempotent). `run_ddl` refuses GRANT and REVOKE, so the operator then runs the file's single `REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON episteme.mesh_facet_rule FROM episteme_app;` line once as `episteme_sys_admin` (the psql loop above does this itself). The pipeline writes as `episteme_app`, so every other new table keeps the standard DML grants; only `mesh_facet_rule` is read-only to it, so facet rules change only through `episteme_sys_admin`. Check: `to_regclass('episteme.article_authors')` and `to_regclass('episteme._graph_lineage')` are not null, and `episteme.mesh_facet_rule` holds 31 rows.
 
-On a server where pgvector is installed, `bash scripts/data/db/migrate_database.sh episteme_test` applies 0001 through 0011 and tracks them. Do not run it on the local build.
+#### 2.3.1 Article text without duplication (migration 0014)
+
+Before 0014, each literature row stores its title, abstract and body twice. Migration 0014 makes `text` a virtual column. After 0014, a tool removes the stored copies and returns the disk space. Design: `docs/superpowers/specs/2026-11-16-article-text-virtual-design.md`.
+
+The tool is `bash scripts/data/db/text_override.sh`. It connects as `episteme_sys_admin` and refuses any server except PostgreSQL 19. The wrapper needs the env keys `EPISTEME_ACTOR` and `EPISTEME_SYS_ADMIN_PASSWORD` (names only). The wrapper writes no log. Pipe each run to a log: `... 2>&1 | tee D:/episteme/_runlogs/<name>.log`.
+
+1. Run `bash scripts/data/db/text_override.sh precheck --all` on the database BEFORE 0014. The result must say `ok`: no row with `text IS NULL` and a non-blank part, and no row with `text = ''`. Stop if it does not say `ok`. `precheck --all` reads every row of every `article_body` partition (about 370 GB) in one sequential scan per partition. It takes only ACCESS SHARE and it is a heavy sequential read: run it alone.
+2. Apply `0014_article_text_virtual.sql` with no load running. Do steps 1 and 2 back to back. Once this branch is merged, the loader writes `text_override`, which exists only after 0014. Every production load into `article_body` then fails at COPY until 0014 is applied. Run no load between the precheck and 0014.
+3. Run `bash scripts/data/db/text_override.sh report`. Note the sizes.
+4. Do step 4a and step 4b for one partition at a time. Use this order: `article_body_dailymed`, `article_body_pmc`, then `article_body_pubmed` (owner go first), then `article_body_openalex` (owner go first). `NAME` is the full partition name. Run one heavy job at a time.
+   - 4a. Run `bash scripts/data/db/text_override.sh nullout --partition NAME`, for example `bash scripts/data/db/text_override.sh nullout --partition article_body_dailymed`. It sets `text_override` to NULL where it equals the join. For `article_body_pubmed` and `article_body_openalex` add `--order physical` (see below). Each batch commits. The log shows `scanned=N nulled=M last_key=ID,SOURCE`.
+   - 4b. Run `bash scripts/data/db/text_override.sh repack --partition NAME --yes-repack`. Run no load and no corpus job on that source during REPACK. REPACK writes a new copy of the partition before it drops the old one. Check that E: has free space at least the size of the partition (`report` shows it): about 71 GB for pubmed and 123 GB for openalex. REPACK holds ACCESS EXCLUSIVE on the partition for the whole rewrite. The tool sets `lock_timeout` first.
+5. Write the sizes before and after each REPACK in the drift log (`docs/project-incubation-baseline.md`).
+
+To resume a stopped `nullout`, run it again with `--start-after`. Pass the text after `last_key=` in the last log line (form `<article_id>,<source>`) to `--start-after ID,SOURCE`. A repeated batch changes nothing.
+
+For the big partitions (`article_body_pubmed`, `article_body_openalex`) use `--order physical`: `bash scripts/data/db/text_override.sh nullout --partition NAME --order physical`. The key order reads heap pages scattered over the whole partition (about 180 s per 50,000-row batch on pubmed). The physical order walks block ranges in sequence (a TID Range Scan). It reads the block count once, then updates `--batch-blocks` blocks per transaction (default 4096, about 32 MB). The log shows `blocks=DONE/END nulled=M last_block=B`. To resume a stopped physical run, pass `--start-block B` with the `last_block` of the last log line. `--start-after` is refused in physical mode, and `--start-block` and `--batch-blocks` are refused in key mode (exit 2). The last line is the same in both orders: `nullout NAME: rows=N nulled=M`. In physical order, `rows` is the `reltuples` estimate at the start. Rows loaded after the start are not walked: the loader already writes them in the final form. Stop the key-order run and confirm in `pg_stat_activity` that no `UPDATE ... text_override` is active before you start `--order physical`. If two runs overlap, one can stop with a deadlock error (exit 1); resume it with its logged key or block. Run `repack` only after `nullout` finished: REPACK renumbers the blocks, so a logged block number is not valid after it.
+
+Tunables (names only; defaults in `src/episteme/config.py`): `EPISTEME_TEXT_NULLOUT_BATCH_ROWS` (rows per batch), `EPISTEME_TEXT_NULLOUT_BATCH_BLOCKS` (blocks per physical step) and `EPISTEME_REPACK_LOCK_TIMEOUT_S` (seconds). `--batch-rows` and `--batch-blocks` override the first two for one run.
+
+After 0014, `precheck` is for information only.
+
+On a server where pgvector is installed, `bash scripts/data/db/migrate_database.sh episteme_test` applies 0001 through 0018 and tracks them. Do not run it on the local build.
 
 ### 2.4 Server settings for bulk loads
 
@@ -356,7 +395,7 @@ bash scripts/data/run_pipeline.sh <source> <stage> [--dry-run] [--force] [--reas
 bash scripts/data/run_pipeline.sh corpus materialize
 ```
 
-Stages: `all`, `download`, `extract`, `load`, `graph`, `materialize`, `enrich`, `serialize`. Sources are the keys of the `WRAPPER` table in `scripts/data/run_pipeline.sh` (all listed in `docs/12-source-inventory.md`), plus the alias `corpus` (materialize only).
+Stages: `all`, `download`, `extract`, `load`, `graph`, `materialize`, `enrich`, `serialize`, `embed` (`mesh` only, section 5.20), `passages` (`pmc` only, section 5.1). Sources are the keys of the `WRAPPER` table in `scripts/data/run_pipeline.sh` (all listed in `docs/12-source-inventory.md`), plus the alias `corpus` (materialize only).
 
 Order of checks: usage (no source or stage: exit 2), then `EPISTEME_ACTOR` (exit 2), then argument validation (`--force` without `--reason`: exit 2; `--skip-unit` without `--reason`: exit 2; `--skip-unit` with any stage other than `extract`, `serialize` or `load` (for example `all` or `graph`), or with the `load` stage of `europepmc_id_mappings` or `cdisc_ct`: exit 2; `--skip-gate` without `--reason`, or with `--sample`: exit 2; `--sample` with any stage other than `extract`, `serialize` or `load`, or with `--bulk`, `--force`, `--dry-run`, `--max-files` or `--skip-unit`: exit 2; `--sample` without `PGDATABASE_SECONDARY`: exit 2), then an unknown source (exit 3; these dispatcher checks are the only place rc 2 and 3 come from, except the `--bulk` index drop and rebuild (section 4.7); a wrapper's own failures, including a missing endpoint key, surface as rc 1), an unrecognised stage word (usage, exit 2) and an unwired combination (exit 3; a `--dry-run` of a gated stage stops here, before any gate check), then the sample gate (section 4.9: a full run of a gated stage without a valid pass exits 2; a `--sample` run checks its rules, its sample staging and the migrations of the secondary database), then, for a single stage, the stage lock (section 4.8: a busy lock under `--no-wait` exits 75), then the audit bracket and the stage. All validation happens before any audit row, so a rejected command leaves no dangling `run_start`. A refusal by the lock also leaves no `run_start`.
 
@@ -375,8 +414,12 @@ Tokens the dispatcher does not recognise are not dropped: they are forwarded to 
 | Reference feeds: `ema`, `openfda` | yes | no | no | yes (to `episteme.reg_record`) | no | no | no | download, load (section 5.9, 5.11) |
 | `openfda_faers` | no (the zips come from `openfda download all_human`) | no | no | yes (typed tables, by generation) | no | no | no | not allowed (section 5.12) |
 | `aact` | yes | no | no | yes (to its own schema per release) | no | no | no | download, load (section 5.16) |
+| `refmeta` | yes | no | no | yes (to `episteme.code` / `code_current`) | no | no | no | download, load (section 5.18) |
 | `europepmc_abstracts`, `hf_corpus`, `cdisc_bc`, `cdisc_usdm` | yes | no | no | no | no | no | no | download only |
+| `ich`, `meddra_ptc`, `ema_guidance` | yes | no | no | no | no | no | no | download only (section 5.17) |
 | `corpus` (alias) | no | no | no | no | no | no | yes | not allowed |
+
+Two stages are wired for one source each and are not part of `all`: `mesh embed` (section 5.20) and `pmc passages` (section 5.1, PMC passages). Any other source exits 3 (`embed is wired for mesh only`, `passages is wired for pmc only`).
 
 Any combination not marked yes exits 3 with a message such as `chembl extract is not in SP2 - SP4 (structured serialize)`. Row counts and table effects: `docs/09-extraction-contract.md`.
 
@@ -410,6 +453,7 @@ Every non-dry run records `run_start` and, on completion, `run_end`, both with o
 | `load` | `--force --reason R`; with `--skip-unit`, also each `--skip-unit NAME` (and `--reason R` once) |
 | `graph` | `--force --reason R` when forced (reloads files whose graph hash is unchanged; `pubmed` only acts on it) |
 | `enrich`, `materialize` | nothing |
+| `passages` (`pmc`) | `--max-files N` (N XML files, not buckets), `--force` |
 
 ### 4.6 Bulk-load mode (`--bulk` on `load` and `graph`)
 
@@ -425,8 +469,10 @@ Index groups (`episteme.data.db.bulk_indexes.INDEX_GROUPS`):
 | Group | Used by | Indexes dropped (on every partition) |
 |---|---|---|
 | `articles` | `<source> load --bulk` (the default group) | `articles_pmid_idx`, `articles_pmcid_idx`, `articles_doi_idx`, `articles_mesh_gin`, `articles_authors_gin`, `articles_publication_types_gin` |
-| `pubmed_graph` | `<source> graph --bulk` | the 14 secondary indexes of `article_mesh`, `article_cites`, `article_comments`, `article_chemicals`, `article_keywords`, `article_authors` and `article_facets` (two each: the pmid or src_pmid index plus one lookup index) |
+| `pubmed_graph` | `<source> graph --bulk` | the 15 secondary indexes of `article_mesh`, `article_cites`, `article_comments`, `article_chemicals`, `article_keywords`, `article_authors` and `article_facets` (two each: the pmid or src_pmid index plus one lookup index; `article_mesh` has a third, `article_mesh_lower_name_idx`, see below) |
 
+- **Never `openalex load --bulk`.** The `openalex` load skips works that `pubmed` or `pmc` hold by probing `articles_pmid_idx`, `articles_pmcid_idx` and the `lower(doi)` indexes of migration 0012. `run_pipeline.sh openalex load --bulk` exits 2 before any index drop, and the loader refuses a shard while any of these indexes is missing (section 5.2, OpenAlex load).
+- **The two covering indexes of `article_mesh` are built by hand, once.** No migration creates them (`article_mesh` is partitioned and holds about 345 million rows; a plain `CREATE INDEX` in a migration transaction blocks writes for hours). The literature lookup (`literature_by_mesh`, migrations 0015 and 0016) and `graph_neighbours` need them as index-only scans. `graph --bulk` needs them to exist (`drop` stops with `covered index(es) of group 'pubmed_graph' not found` otherwise). The definitions are `article_mesh_lower_name_idx ON episteme.article_mesh (lower(descriptor_name)) INCLUDE (descriptor_name, pmid)` and `article_mesh_descriptor_ui_idx ON episteme.article_mesh (descriptor_ui, pmid)`. Build or swap them as section 5.19.5 says (no graph load running). `rebuild` runs the saved definition (`CREATE INDEX ... ON ONLY ...` turned into `ON`); it has no `CONCURRENTLY`, so it blocks writes to `article_mesh` while it runs. After that, `--bulk` drops and re-creates both with the other `pubmed_graph` indexes. After `graph --bulk`, run `VACUUM (ANALYZE) episteme.article_mesh` (section 5.19.4).
 - **`graph --bulk` maps every source to `pubmed_graph`.** It is meant for `pubmed` (and `pmc`, which also writes `article_mesh` and `article_cites`). `mesh graph --bulk` would only waste an index rebuild.
 - **Kept:** every `<table>_source_file_idx` (the per-file deletes use them), `articles_id_idx` and `articles_retrieved_at_brin`.
 - **While the stage runs**, lookups on the affected tables are slow. Run nothing else against them.
@@ -579,7 +625,7 @@ One heavy job runs at a time on this machine. A download may run beside a heavy 
 | Stage | Lock |
 |---|---|
 | `download` | the download lock |
-| `extract`, `serialize`, `load`, `graph`, `enrich`, `materialize` (also `corpus materialize`) | the heavy lock |
+| `extract`, `serialize`, `load`, `graph`, `enrich`, `materialize` (also `corpus materialize`), `embed`, `passages` | the heavy lock |
 
 - `migrate_database.sh` and `bulk_load_indexes.sh drop` or `rebuild` also take the heavy lock. `bulk_load_indexes.sh status` takes none.
 - A `--dry-run` takes no lock and writes no status.
@@ -643,7 +689,7 @@ Then delete the lock file. Never delete the lock of a live job.
 | `pmc` (`download_pmc.py`) | before each submit batch of up to 2,000 articles |
 | `s5cmd` and `aws s3 sync` (S3 sources) | none |
 | `hf download` (Hugging Face sources) | none |
-| `europepmc_preprint` (the REST harvester) | none |
+| `europepmc_preprint` (the bulk file downloader) | none |
 
 For the downloads with no pause point, a waiting heavy job waits until the download ends. A pause point also needs a run id (`EPISTEME_RUN_ID`). Any download run outside `run_pipeline.sh` (a wrapper or the `pmc` downloader run directly) has no run id. It takes no download lock and never pauses.
 
@@ -741,7 +787,7 @@ A full run of a gated stage needs a valid pass. The pass comes from a sample run
 - **Loads without staging.** `ema`, `openfda`, `openfda_faers` and `aact` read the raw files in their load, so there is no sample extract. `--sample load` builds the slice itself, then loads. The runner passes `--force` to these loads on its own, so that a marker or a fingerprint of an earlier sample cannot make the load do nothing. You still may not pass `--force` with `--sample`.
 - **Measures come from the database,** not from staging shards: `rows` (the sum of `rows_affected` of this run's load audit rows: an event sum, not a row count, because the `recall_lot`, per-zip and per-generation rows are in it; it only shows that the run did work, so `min_rows` stays 1), `rows_by_dataset`, `meta_total_equals_rows`, `xref_coverage_pct` per dataset, `failed_inputs`, `peak_rss_mb`. A load that did nothing has `rows` 0 and fails `min_rows`.
 - **Two rule keys are new:** `meta_total_equals_rows` (every feed holds as many rows as its `meta.total_records`; EMA JSON feeds) and `min_xref_coverage_pct` (per dataset, the share of distinct normalised substance names that have a `name` row in `substance_xref`; a dataset with no value fails).
-- **AACT measures and rules.** `aact` reads the load summary that its `load_commit` audit row holds for this run (so a load that did nothing has none, and its rules fail), and the live `aact.studies` view. Rules: `max_empty_tables` (0: a table with no row), `min_counts` (`tables_with_rows` at least 49, and `studies` at least 1; the floor is the 52 tables of the dictionary less `mesh_headings`, `mesh_terms` and `study_searches`, which the zip leaves out. A table absent from the zip never enters the load state, so it cannot count as a table without rows. The loader fails before any table loads when another dictionary table is missing from the zip, so the floor holds), `max_orphan_share_pct` is a measure only when every table but `studies` has an orphan count or is listed in the summary's `missing_nct_id` (the tables without an `nct_id` column: `search_terms`), `studies_equal_distinct_nct_id`, `max_orphan_share_pct` (5.0, the largest share of rows per table whose `nct_id` is not in `studies`; the loader's own limit is `EPISTEME_AACT_MAX_ORPHAN_SHARE`), `min_xref_coverage_pct` for `aact_intervention` (0: the share of interventions that `resolve_names` tied to a substance (`substance_key`, with its active moiety in `moiety_key`) is recorded, not limited), `max_peak_rss_mb` (2048), `min_rows` (1) and `max_failed_inputs` (0).
+- **AACT measures and rules.** `aact` reads the load summary that its `load_commit` audit row holds for this run (so a load that did nothing has none, and its rules fail), and the live `aact.studies` view. Rules: `max_empty_tables` (0: a table with no row), `min_counts` (`counts.tables_with_rows_or_upstream_empty` at least 49, and `studies` at least 1; the floor is the 52 tables of the dictionary less `mesh_headings`, `mesh_terms` and `study_searches`, which the zip leaves out. A table absent from the zip never enters the load state, so it cannot count as a table without rows. The loader fails before any table loads when another dictionary table is missing from the zip, so the floor holds), `max_orphan_share_pct` is a measure only when every table but `studies` has an orphan count or is listed in the summary's `missing_nct_id` (the tables without an `nct_id` column: `search_terms`), `studies_equal_distinct_nct_id`, `max_orphan_share_pct` (5.0, the largest share of rows per table whose `nct_id` is not in `studies`; the loader's own limit is `EPISTEME_AACT_MAX_ORPHAN_SHARE`), `min_xref_coverage_pct` for `aact_intervention` (0: the share of interventions that `resolve_names` tied to a substance (`substance_key`, with its active moiety in `moiety_key`) is recorded, not limited), `max_peak_rss_mb` (2048), `min_rows` (1) and `max_failed_inputs` (0). A table is empty upstream when its zip member has the header line only (the 2026-11-03 export ships `search_results.txt` so). The loader and the measures list such a table in `upstream_empty_tables`. It does not count in `empty_tables` if its name is in `EPISTEME_AACT_MAY_BE_EMPTY_TABLES` (default `search_results`). Such a table counts as met in `counts.tables_with_rows_or_upstream_empty` (the report keeps the raw `tables_with_rows` as well), so a correct load passes the 49 floor. A header-only table that is not in the list fails the load (the previous release keeps serving); the gate counts it in `empty_tables` as a second line. The rule `max_upstream_empty_tables` (1) limits the number of upstream-empty tables. A table with data rows upstream and no loaded row fails `max_empty_tables`. The loader refuses a release in which `studies` has no rows.
 - **EPAR section share (report only).** The `ema_epar` extract report holds `documents_with_sections`, `documents_without_sections` and `sections_share_pct`: the `product-information` documents with and without SmPC section rows. No rule limits them. Set a floor from the first sample.
 - **Substance data first.** Load the FDA substance data (section 5.11) into `episteme_test` before the `ema` and `openfda` samples. Without it the coverage is 0 and the rules fail.
 - **The sample bypasses the whole-issue checks** of the loaders, because its slice is partial on purpose: FAERS when its database target is the secondary database (`run_pipeline.sh --sample` sets it), and DailyMed and EPAR when the processed root is under `_sample` (`<processed root>/_sample/<source>/02_processed`).
@@ -752,7 +798,7 @@ A full run of a gated stage needs a valid pass. The pass comes from a sample run
   - `ema_epar` extract: `max_empty_text_pct`, and no `max_failed_inputs` slack: documents with no text (`no_text`, a scan) are reported apart as `no_text_documents` and are not counted in `failed_inputs`, so they cannot hide another failure (the empty-text rule sees their rows);
   - `ema`, `openfda`, `openfda_faers`: every value of `min_xref_coverage_pct` (an anchor dataset of each source, `ema_medicines`, `fda_ndc` and `faers_drug_entry`, has a minimum above 0 so that a missing substance load fails; the others are 0, which only requires a measure);
   - `min_rows` of the three loads (1: some work was done);
-  - `aact` load: `min_counts` (`tables_with_rows` 49), `max_orphan_share_pct` (5.0) and the floor of `aact_intervention` (0; read the real share at the sample and set a floor);
+  - `aact` load: `min_counts` (`tables_with_rows_or_upstream_empty` 49), `max_orphan_share_pct` (5.0) and the floor of `aact_intervention` (0; read the real share at the sample and set a floor);
   - `ema_epar` extract: a floor for `sections_share_pct` (none now).
 
 **Run a sample.** Run the extract, then the load. Each command takes the stage lock like a normal run.
@@ -789,6 +835,8 @@ The slice uses a hard link to each raw file where the file system allows it. Oth
 - It sets `EPISTEME_DB_TARGET=secondary`. The `run_start` and `run_end` audit rows and the load go to `episteme_test`.
 - It sets `EPISTEME_DB_MODE=restricted`, whatever the shell or `.env` says (also `unrestricted` or `read-only`). The DB-mode guard then refuses the production database, also when `PGDATABASE_SECONDARY` names it by mistake. `episteme_test` is allowed in this mode.
 - It redirects only the raw, processed and corpus roots, to the sample folder. The data root and the lock folder stay as in production. A sample run and a production heavy job therefore never run at the same time.
+
+**After pg tests.** The pg tests clear `episteme.substance` and `episteme.substance_xref` of `episteme_test` at teardown (key identity restarted). After a pg test run, load the substance data again (`scripts/data/openfda/load_substance.sh`) before a `--sample` load of `ema`, `openfda` or `openfda_faers`: the run refuses with fewer than `EPISTEME_SAMPLE_MIN_SUBSTANCES` (1000) rows. Re-apply any migration the pg tests removed (section 2.3) in the same step.
 
 **The migration check.** Before a sample `load`, the runner checks that `episteme_test` has the objects of the migrations 0002 to 0010. It checks the objects, not `episteme._migrations`: production has an empty `_migrations` table, because the migrations were applied by hand (section 2.3). Migration 0001 is deferred: pgvector is not on the server. The check prints each migration that lacks an object. Then the run exits 2. If the check itself fails (for example, the database is not reachable), the run exits 1.
 
@@ -975,6 +1023,21 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh pmc download --dry-ru
 PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh pmc all
 ```
 
+**PMC passages (`pmc passages`).** The stage parses the JATS XML under `<raw>/pmc/oa_comm/xml/` into passages (title, abstract parts, body paragraphs, figure and table captions, tables) and loads them into `episteme.article_passage` (migration 0019). Run it after `pmc load`: a file whose article (`pmcid:PMC<id>` in `article_body`, source `pmc`) is not loaded is counted as `missing_articles` and not loaded. It is not part of `pmc all`. It takes the heavy lock and the advisory lock. The sample gate has no rule for it: use `--max-files`, not `--sample`.
+
+- **Unit.** The PMC id bucket of the extract stage (`pmc_b0021`). Only the highest version of each PMC id is read. Each bucket is one transaction: copy the new rows into a temp table, delete the old passages of the bucket's files (by `source_file` = `input_key` of the file, or of a file of the last run that is no longer on disk, or by the article id, so a new version replaces the old one), insert the new rows, one `load_commit` audit row (object `pmc passages <bucket>`), commit. A file that fails to parse or read keeps its old passages. The bucket width (`EPISTEME_PMC_BUCKET_IDS`) is stored in `<processed>/_ops/pmc_passages/bucket_width.json` at the first run; a run at another width stops before it writes anything. The bucket marker is written after the commit, under `<processed>/_ops/pmc_passages/` (apart from the extract markers).
+- **Resume and redo.** A bucket with a marker and the same fingerprint (`input_key`, size and mtime of each XML file) is skipped. A changed, added or removed file redoes the bucket. A bucket that had missing articles is done again when one of them is loaded later. `--force` redoes every bucket. The run stops at the first failed bucket; run it again to resume.
+- **Failed files.** A file that does not parse gets a failed marker (its `input_key`) and is listed in `<processed>/_ops/pmc_passages/failed_inputs.json`; its bucket still loads. A file that parses but holds no title, abstract or body text is counted as `no_passages`, not failed.
+- **Flags.** `--max-files N` reads the first N XML files in bucket order (not N buckets); the last bucket is then partial, and a later full run redoes it. Run directly, the module also takes `--sample` (N files, default 200, spread over the buckets, plus the largest file) and `--report` (parse only, print counts, write nothing, no database).
+- **Words per passage.** `EPISTEME_PASSAGE_MIN_WORDS` (default 20) and `EPISTEME_PASSAGE_MAX_WORDS` (default 300).
+
+```bash
+# a 200-file sample on the test database
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh pmc passages --max-files 200
+# parse only (no database, no writes)
+python -m episteme.data.pmc.load_passages --report --sample --max-files 200
+```
+
 Optional `NCBI_API_KEY` (section 1.2) for higher ESearch limits (fallback path only). `pmc enrich` writes the OpenMetadata manifest; ingest happens only if `OM_HOST` is set (otherwise the manifest file only).
 
 | Issue | Mitigation |
@@ -1006,26 +1069,30 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh apollo graph
 
 #### Europe PMC preprints (`europepmc_preprint`)
 
-Per-preprint full-text XML, harvested one id at a time from the Europe PMC REST API using the id list `pprid.txt.gz` at `EUROPEPMC_PREPRINT_BASE`. The old bulk range archives were discontinued by the upstream (spike of 2026-09-08). Raw: `<raw>/europepmc/preprints/PPR*.xml` plus a `.harvest_state` resume list. Ids are taken newest first so a capped run returns usable preprints. This is the smallest full literature chain; section 0.3 keeps it as the alternative fast path (it needs `ftp.ebi.ac.uk`).
+EBI publishes the preprint full text as bulk files `PPR<a>_PPR<b>.xml.gz` at `EUROPEPMC_PREPRINT_BASE` (8 files of 148 to 269 MB on 2026-10-31; each holds one `<articles>` root of JATS `<article article-type="preprint">` records, about 10,000 in the first file). The folder also holds `pprid.txt.gz` and a privacy notice; the pipeline does not use them. Raw: `<raw>/europepmc/preprints_bulk/PPR<a>_PPR<b>.xml.gz`. The old per-id route (one `fullTextXML` request per preprint, `<raw>/europepmc/preprints/PPR*.xml`, `.harvest_state`) is removed; those files stay on disk but nothing reads them.
+
+**Download.** The downloader reads the folder listing and takes every name that matches `PPR<a>_PPR<b>.xml.gz` (no fixed list: a new range file is found by the pattern). A file that is already in the raw folder with the size the server states is skipped. Other files go to `<name>.part` and are renamed when complete; a stopped download resumes from the `.part` file. `--max-files N` caps the files fetched in one run, `--force` fetches again, `--dry-run` lists and writes nothing. The wrapper accepts `--max-files`, `--force`, `--raw-dir`, `--dry-run`.
+
+**Extract.** One bulk file is one unit (key `PPR<a>_PPR<b>`, from `input_key`). The extractor streams the file record by record (memory is one record) and writes bounded parts `PPR<a>_PPR<b>__partNNNNN`, capped by the runtime profile's `part_rows` and `part_bytes`, as `pmc` does. The unit marker holds a fingerprint (size, mtime and sha256): a file with the same size and mtime is skipped without being read; on a change the sha256 decides (same bytes: the marker is refreshed and the unit is skipped), a changed file is written again from part 1 and the rows of its deleted parts that were loaded are retired by the `retire` step that `load` runs after a good load. `--max-files N` takes the first N bulk files (a unit is about 10,000 records, so a sample run of one file is about 10,000 rows). The row `id` is `doi:<doi>` when the record has a DOI, else `europepmc_preprint:<PPR id>`; the loader replaces a row of the same `id` under another `source_file`, so the preprints loaded from the per-id files are replaced, not doubled. A unit key pads the two ids of the file name to 8 digits (`PPR00007001_PPR00208218`), so the shards sort, and load, in range order. When two records carry one DOI (the `id`), the first in a file is kept and the other is counted in `skipped_duplicate_id`; across two files the row of the higher range loads last and stays. A record is skipped and counted (never fatal) when it has no `PPR<n>` article id (`skipped_no_ppr_id`), neither body nor abstract text (`skipped_no_text`), or an id that the same file already used (`skipped_duplicate_id`). Licence: from the first `<license>` element (its text and `xlink:href`); CC BY and CC BY-ND are `commercial`, CC BY-NC and CC BY-NC-ND are `text_mining`, no recognisable licence is `open_metadata`.
 
 ```bash
-# preview (fetches only the id list; prints "would harvest N ids"; writes nothing)
+# preview (lists the bulk files; writes nothing)
 PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_preprint download --dry-run
 
-# first time, bounded
-PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_preprint all --max-files 3
+# first time, bounded (one bulk file)
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_preprint all --max-files 1
 
 # stage by stage
-PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_preprint download --max-files 3
-PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_preprint extract --max-files 3
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_preprint download --max-files 1
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_preprint extract --max-files 1
 PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_preprint load
 PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_preprint graph
 
-# incremental: same download command; already-harvested ids are skipped
+# incremental: same download command; size-matched files are skipped
 PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_preprint download
 ```
 
-`--since` is accepted by this downloader but is a documented no-op (the id feed has no server-side filter). Per-id 404 (withdrawn, or no full text yet), 429 and 503 are counted in `errors=` and are not fatal; a 404 id is retried on the next run.
+`--sample extract` reads the largest bulk file (rules: `gate_rules/europepmc_preprint.json`, thresholds provisional until the first sample). With `--force`, a file is replaced only after the new one is complete, and only the files that `--max-files` lets through are fetched; a `.part` file as big as the file, or a 416 answer, starts the fetch again. A file that fails to download counts in `errors=` and the run goes on; the next run resumes it. A bulk file that cannot be parsed gets a failed marker and the extract stage exits 1.
 
 #### Europe PMC author manuscripts (`europepmc_manuscript`)
 
@@ -1082,7 +1149,7 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_id_mappings
 
 Integrity check (mandatory before load): the `head` above must show the header `PMID,PMCID,DOI` and real rows. A payload holding error text (an earlier audit found Oracle `ORA-`/`SP2-` error text saved as the file) is a corrupt source: delete it and re-download. The load is idempotent (`ON CONFLICT DO NOTHING`), so a rerun of an unchanged file inserts no new rows; `--force` is accepted and does nothing.
 
-**`europepmc_lite`**: `PMCLiteMetadata.tgz` (about 2 GB), weekly. It enriches existing `episteme.articles` rows (journal, year); it creates no rows, so load an article source first. Raw: `<raw>/europepmc/lite_metadata/`.
+**`europepmc_lite`**: `PMCLiteMetadata.tgz` (about 2 GB), weekly. It enriches existing `episteme.articles` rows (journal, year); it creates no rows, so load an article source first. Raw: `<raw>/europepmc/lite_metadata/`. The UPDATE rewrites a row only when journal, year or mesh would change, so a re-run writes no new row versions. `enrich` commits after each tar member (and after every `EPISTEME_LITE_COMMIT_BATCHES` batches inside a member) and writes a marker per finished member under `<processed>/_ops/europepmc_lite/load_success/`, named from the input key of the tgz, the position of the member in the archive and the member name. The marker holds the target database (name, server address, port) and the run time, so a marker made against another database does not count. A re-run skips finished members. After you load new articles, run `enrich --force --reason <text>` to enrich them from members that are already finished (`run_pipeline.sh` passes `--force` and `--reason` to the wrapper). A new tgz (other size or mtime) is processed again. `--force` redoes all members. The output shows `rows_matched` (pmcids in the feed) and `rows_updated` (rows that changed) apart.
 
 ```bash
 PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh europepmc_lite download
@@ -1166,6 +1233,28 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh openalex all --max-fi
 ```
 
 Semantics of `--max-files` for `openalex download`: empty or `0` runs the unlimited sync; a positive integer fetches that many shard files, oldest `updated_date=` partition first (byte order), skipping files already present at the right size, never counting `manifest.json`; a non-integer (`abc`, `-1`) dies with a message naming the value: exit 2 from the wrapper run directly, but rc 1 through `run_pipeline.sh` (`stage failed: download`). The serializer keeps only works tagged Medicine or Biology at the top concept level.
+
+#### OpenAlex load: only works that pubmed and pmc do not hold
+
+Owner decision 2026-11-11. The serializer keeps `ids.pmid` and `ids.pmcid` of each work (as `pmid`, bare digits, and `pmcid`, `PMC<digits>`) next to the DOI. Real snapshots carry `ids.pmid` (`https://pubmed.ncbi.nlm.nih.gov/<digits>`) but no `ids.pmcid`, so `pmcid` stays empty for now and `skipped_pmcid` is 0. The `openalex` load then skips a work when a `pubmed` or `pmc` row has the same `pmid`, else the same `pmcid`, else the same DOI (compared in lower case on both sides). Per shard, the loader COPYs the rows into temporary tables. Then, per key, it builds a sorted table of the shard's distinct key values, finds the values that `pubmed` or `pmc` hold (index probes in key order, into the `pubmed` and `pmc` partitions only), and deletes the rows with those values. It inserts the rest into `articles_openalex` and `article_body_openalex`. Other sources load as before.
+
+- **Counts.** Each shard's `ok` line and load marker carry `rows_in`, `skipped_pmid`, `skipped_pmcid`, `skipped_doi` and `loaded` (`rows` is `loaded`). A work is counted once, under its first matching key. The `load_commit` or `load_replace` audit row holds the five counts in `new_value`, and the shard's `episteme._lineage` row holds them in `dedup_counts` (jsonb, migration 0012; NULL for sources other than `openalex`, `pubmed` and `pmc`; a `pubmed` or `pmc` row holds only `{"swept_openalex": n}`, so `dedup_counts IS NOT NULL` does not mean an `openalex` row: filter on `source`); `rows_affected` and `episteme._lineage.rows_inserted` are `loaded`.
+- **Order.** Load `pubmed` and `pmc` in full first. The skip compares with what is in the database at the time of the shard.
+- **Reverse sweep.** A `pubmed` or `pmc` load removes the `openalex` rows that it duplicates. Per shard, after the load, it deletes each `openalex` row whose `pmid`, `pmcid` or `lower(doi)` matches a row of the shard. The probe reads `episteme.articles_openalex` directly. The result, the `ok` line and the audit `new_value` carry `swept_openalex` (the number of `openalex` rows removed). The shard's `episteme._lineage.dedup_counts` holds `{"swept_openalex": n}`. The sweep needs migration 0012 and the three key indexes of `articles_openalex` (`articles_openalex_pmid_idx`, `articles_openalex_pmcid_idx`, `articles_openalex_doi_idx`; `--bulk` drops them with the `articles` indexes). It raises without the partitions or `dedup_counts`.
+- **Sweep with `--bulk` (Ruling R2).** While `openalex` rows exist, load `pubmed` and `pmc` without `--bulk`. `run_pipeline.sh` refuses `pubmed` or `pmc` `load --bulk` with exit 2 before it drops any index. The loader refuses too, as a second line. A database with migration 0012 and no `openalex` rows may use `--bulk`: the sweep is skipped (count 0), and a later `openalex` load dedups by itself. A sweep after a bulk rebuild is deferred (drift log).
+- **Check after the load.** Run `SELECT count(*) FROM episteme.articles_openalex WHERE doi <> lower(doi)`. The result must be 0. The serializer lower-cases the DOI, and the sweep compares `lower(doi)`.
+- **No `--bulk` for `openalex`.** `run_pipeline.sh openalex load --bulk` exits 2 before any index drop (`openalex does not support --bulk ...`). The `articles` bulk group drops `articles_pmid_idx`, `articles_pmcid_idx` and `articles_doi_idx`; without them each shard would read the `pubmed` and `pmc` partitions in full. The loader also refuses a shard while any of them, migration 0012's two `lower(doi)` indexes or the `openalex` partitions are missing (`the pubmed/pmc dedup needs ...`). Finish a pending rebuild first (`bash scripts/data/db/bulk_load_indexes.sh rebuild`).
+- **Old shards.** The serializer marks each shard (parquet metadata `episteme.dedup_ids=1`). The load fails a shard without the mark (`<shard> was staged before the serializer kept ids.pmid/ids.pmcid ...`): such a shard has `pmid` empty and would skip by DOI only. Serialize again with `--force` (step 3). The serializer needs pyarrow and stops without it (`openalex serialize needs pyarrow ...`); the load fails a JSONL shard for the same reason.
+- **pmid source.** Only PubMed's own URL (`http(s)://pubmed.ncbi.nlm.nih.gov/<digits>`) or a bare number gives a `pmid`; an `ids.pmid` on any other host is ignored.
+- **Restart.** Unchanged: a shard with a `load_success` marker is skipped; a re-run of a shard deletes its earlier `openalex` rows and loads it again, so the counts repeat.
+
+Rollout of the change (2026-11-11), on a quiet disk:
+
+1. Apply migration 0012 to `episteme_test`, then to `episteme`, with no load, graph, enrich or query job running (section 2.3). If `openalex` rows are in the default partitions, purge them first and remove the load markers (`<processed root>/_ops/openalex/load_success/*.ok`) and `episteme._lineage` rows of every purged shard; otherwise the full load skips those shards. Then, as `episteme_sys_admin`, run `VACUUM (ANALYZE) episteme.articles_pubmed, episteme.articles_pmc;` (fresh statistics and visibility maps for the probes).
+2. Check the id shapes on real data before the long re-serialize. The normalisers give an empty `pmid` or `pmcid` for a shape they do not know, so a wrong shape fails silently (only the DOI would match). Run the report (it writes nothing) on one recent partition: `PYTHONIOENCODING=utf-8 bash scripts/data/openalex/serialize_openalex.sh --report --raw-dir <raw>/openalex/data/jsonl/works/updated_date=<recent date> --max-files 1`. In the table, `pmid` must have a non-null share above 0 (2026-11-11 samples: about 0.5% to 15% per partition). Stop if it is 0.0 and report the raw `ids` values. `pmcid` is 0.0 on current snapshots: OpenAlex works carry no `ids.pmcid` (none in about 150,000 sampled); this is expected.
+3. Serialize again with `--force`, because every row now carries `pmid` and `pmcid`: `bash scripts/data/run_pipeline.sh openalex serialize --force --reason "openalex rows gain pmid/pmcid for the pubmed/pmc dedup"`.
+4. Probe one shard. Load markers are in the processed root, not in the database, so a probe into `episteme_test` through the real processed root would write the marker that makes the real load skip that shard. Test probe: copy one staged shard to `<scratch>/staging/openalex/`, then `PGDATABASE=episteme_test bash scripts/data/openalex/load_openalex.sh --processed-dir <scratch> --only <shard file name>`. Production probe: `bash scripts/data/openalex/load_openalex.sh --only <shard file name>` on a shard with no marker. (`openalex` has no gate rules, so there is no `--sample` run.) Read the `ok` line: on `episteme`, where `pubmed` and `pmc` are loaded, `skipped_pmid` must be greater than 0 for a shard from a recent `updated_date=`; stop and report if it is 0. On `episteme_test` the counts depend on what that database holds. Note the time per shard. Expect about one minute per shard of about 100,000 to 160,000 rows (2026-11-12: 58 s; about 30 hours for 1,868 shards). A production probe can also load from a scratch processed root (as for the test probe, without `PGDATABASE`): no marker lands in the real root, and the full load later deletes and re-copies that shard's rows by `source_file`.
+5. Full load: `bash scripts/data/run_pipeline.sh openalex load` (add `--force --reason ...` if `openalex` shards were loaded into `episteme` before this change and their markers remain). Record the measured overlap (the sum of the `skipped_*` counts over `rows_in`) in the drift log. Then run the DOI check of the "Check after the load" item.
 
 | Issue | Mitigation |
 |---|---|
@@ -1251,6 +1340,24 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh aact download --max-f
 |---|---|
 | A single DailyMed page 404s | Warned and skipped; the rest of the modes continue |
 | AACT `resolved 0 download links` | Page layout change; tracked as deferred follow-up, not a hard failure |
+
+### 5.3.1 Zip files: size-skip and the `.verified` marker
+
+A zip passes the size-skip only with a marker `<file>.verified`. The marker holds the byte size, the modification time and the word `full`. The download script writes it after the full CRC test of the zip passes. A marker is never written for a file that did not pass that test.
+
+- Marker present and size and time match: the zip is skipped with no test.
+- No marker, or a marker that no longer matches: the script runs the full CRC test. A pass writes the marker. A failure moves the zip to `_bad_<date>/` (marker removed) and the zip is fetched again.
+- Reason: a stopped segmented download can leave a zip of full size with a complete central directory and an unfetched middle. The central directory check passes such a zip. On 2026-11-10 six DailyMed release zips were in this state.
+- Directories whose name starts with `_` or `.` (for example `_bad_<date>/`) are not source data. The extractors and loaders do not read zips from them. The `.verified` files are not source data either.
+- First run after this change: each existing zip gets one full CRC test, then the marker.
+- The time in the marker has nanosecond precision (read with Python `os.stat`; GNU `stat` is the fallback; BSD `stat` gives whole seconds only).
+- If the zip changes during the full test, the script does not skip it and does not write a marker. It fetches the zip again (a fresh download is recorded as failed).
+- If no test tool works (no Python and no `unzip`), the script does not skip the zip. It logs a WARN and fetches it again. This is not fatal.
+- A dry run reads the size with `stat`, not `wc -c`.
+- The script reads the size and time before the full test. It writes the marker only if they are the same after the test.
+- A dry run never reads the zip. With no marker it logs "would verify", moves nothing and writes nothing.
+- Without Python, the script uses `unzip -t`. Any non-zero exit of `unzip` means damaged. This includes exit 1 (warnings only): it is treated as damaged on purpose, to be safe. The script keeps a file untested only when no tool works.
+- Every place that deletes or replaces a downloaded file (`--force`, a restart of an unfinished download, quarantine) also deletes `<file>.verified`.
 
 ### 5.4 Acquisition mechanism (`hf_corpus`)
 
@@ -1384,7 +1491,10 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh dailymed load
 - **Old update zips.** An update zip that stays on disk keeps a label that a new full release dropped. When a full release is replaced, delete the older update zips (older than the new release) before the extract.
 - **Retire.** A label that is in no zip of the scan leaves its part. The load wrapper then runs the retire step, only after a good load: it deletes the rows of the retired parts and their label rows, with an audit row. The guards above sit in the extract, before any part is removed.
 - **Failed labels.** A label with a corrupt inner zip or XML is left out, listed in its bucket and counted in `failed_inputs`. The run goes on. A corrupt OUTER zip stops the run before it writes.
+- **Failure names.** `<processed>/_ops/dailymed/failed_inputs.json` holds the count (`failed_inputs`, which the gate reads) and `failed_files`: one `{file, error}` per failure, sorted by file. A label is named by its input key (`<outer zip>__<member path>`), a held or failed bucket by its bucket key (`dailymed_bXX`). Never an absolute path. The scan and each bucket list at most 100 labels; the count stays complete.
+- **Accepted failures: 6 rejected setIds.** The full extract of 2026-11-10 rejected 6 labels with `setId is missing or not a UUID`. The owner decided (2026-11-17) to discard them. They were never loaded, so no row is deleted. Do not retry them and do not fix them by hand. A later run lists them by name in `failed_files`; they are expected there.
 - **Gate.** `dailymed` is gated for `extract` and `load` (section 4.9).
+- **Label history.** After every good load, run `run_pipeline.sh dailymed snapshot` (section 5.22). The extract now keeps the SPL `effective_date` in `book_meta`.
 
 ### 5.9 EMA feeds (`ema`)
 
@@ -1395,7 +1505,7 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh ema download
 PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh ema load
 ```
 
-- **Download.** One file at a time. `EPISTEME_EMA_DELAY_SECONDS` seconds pass between two requests (default 5, was 2). The stage runs inside `stage_guard` without a lock: a stop request (`EPISTEME_STOP_FILE`) or a dead parent ends it cleanly with exit 143 or 130. Files already written stay. The URLs come from the `EMA_*` keys of `scripts/data/_lib/sources.env`. A file is written under a temporary name and renamed when it is whole. Each feed has a success or failed marker, so a re-run skips finished feeds. A file that is cut short is tried once more, then marked failed; the other feeds still run.
+- **Download.** One file at a time. `EPISTEME_EMA_DELAY_SECONDS` seconds pass between two requests (default 5, was 2). The stage runs inside `stage_guard` without a lock: a stop request (`EPISTEME_STOP_FILE`) or a dead parent ends it cleanly with exit 143 or 130. Files already written stay. The URLs come from the `EMA_*` keys of `scripts/data/_lib/sources.env`. The time of each request is kept in `<raw root>/_pacing/<host>.json` (the file of a host is shared by this downloader and by `ema_guidance`, section 5.17, because both use the EMA host; each downloader keeps its own interval: the feed delay here, the `ema_guidance` interval there), so a new run waits for what is left of the delay since the last run's last request. A `Retry-After` of the last throttle is carried to the next run, within the throttle cap. This is exact for the same downloader and approximate across the two EMA downloaders (each subtracts its own interval). An unreadable or unwritable file is a warning, never a stop. Delete the file to reset the wait. A file is written under a temporary name and renamed when it is whole. Each feed has a success or failed marker, so a re-run skips finished feeds. A file that is cut short is tried once more, then marked failed; the other feeds still run.
 - **The verification stop (exit 3).** EMA can answer an automated request with a human-verification page (status 200 and HTML). That page is never data. The stage writes a failed marker for the feed, stops at once, and exits 3 with `FeedVerificationError`. It does not retry and it does not try to get around the check. What to do:
   1. Wait. Do not run the download again in a loop.
   2. Raise `EPISTEME_EMA_DELAY_SECONDS` if the delay was short.
@@ -1429,11 +1539,14 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh ema_epar load
 - **Held buckets.** A known document whose file is missing holds its bucket: it is not written again and its row is not dropped. So does a known document that had a row and changed, when its new file cannot be read: the bucket keeps its parts and its marker, is listed in `held_buckets`, and the next run tries again.
 - **Size cap at download.** A PDF over `EPISTEME_EPAR_MAX_BYTES` is stopped as soon as its declared length or the stream passes the cap. The partial file is deleted, the document gets a failed marker (`over_limit`), it is not retried, and the other documents go on.
 - **SmPC sections.** The extract reads the numbered headings of Annex I (the SmPC) of each `product-information` document, with the start of Annex II as the end of Annex I, and writes them to `label_section` through the label sidecar of the part. One row per section per product; a PDF with several SmPCs gives one row per section per product, with `ordinal` and `product` set. The code is the LOINC code of the DailyMed subject where one exists (for example 4.1 is `34067-9`), else `smpc:<number>`. A document where no heading is found gets no section rows and is counted. The section rule version is in the fingerprint of `product-information` documents only, so a rule change re-extracts them and no other type. See section 5.16 for the counts.
+- **Offline subset (no download).** `--offline-subset` extracts only the PDFs already on disk (35 of the 20,342 documents the feed lists on 2026-11-17: 23 product information, 9 assessment reports, 3 RMP summaries). No EMA request is made. The flag changes no guard: an absent PDF is counted as `not_downloaded`, as without the flag. It only records `"offline_subset": {"present": n, "listed": m}` in the run marker and the summary. The dispatcher does not forward the flag, so run the wrapper itself (`bash scripts/data/ema/extract_ema_epar.sh --offline-subset`, section 5.19). Expect about 4,600 `not_downloaded` failed markers and a `failed_inputs` count of the same size (the extract of 2026-11-23 gave `failed_docs` 4636, all `not_downloaded`). The absent documents form no bucket, and the extract exits 0. The gate does not read this count: `max_failed_inputs` is checked on the `--sample` run, whose slice lists only documents with a PDF on disk, and a full run is gated by that valid pass.
+- **EU label links.** `load_ema_epar.sh` runs the load, then the retire step, then the link step `python -m episteme.data.ema.epar_links`. A shard load replaces the `label_substance` rows of its articles, so the links run after every load. A `product-information` document links when its `ema_medicines` record is `Human` and each `;` part of the active substance matches exactly one substance with a UNII (exact normalised match on `substance_xref` names, method `ema_name_exact`; no fuzzy match). Veterinary products are loaded as text and never linked. The link report is `<processed>/_ops/ema_epar/runs/label_links_<run_id>.json` (`label_documents`, `linked_documents`, `unlinked_by_reason`). The method is in the report and in the `load_commit` audit row; `label_substance` has no method column. The step runs as `episteme_app` and needs EXECUTE on `episteme_api_internal.norm_name`: apply the roles file (section 5.19) before the first link step.
+- **Generated EU medicine records.** `bash scripts/data/ema/build_ema_medicine_records.sh` writes one `ema_epar` article per EU medicine (about 2,754) from the loaded `ema_medicines` and `ema_epar_documents` releases: name, active substance, INN, ATC, therapeutic area, indication, status and dates, and the list of its EPAR documents. Article id `ema_medicine:<product number>`. The parts are `ema_epar_medicines__partNNNNN` (one bucket); the run marker `<processed>/_ops/ema_epar/runs/medicine_records_<run_id>.json` names both feed releases. A re-run with the same releases writes nothing (`--force` writes again). Load the parts with `ema_epar load`. The EPAR extract does not touch these parts, and they do not retire the PDF articles. Same licence as the EPAR rows; not in the training corpus (`corpus_excluded_sources`).
 - **Gate.** `ema_epar` is gated for `extract` and `load` (section 4.9).
 
 ### 5.11 openFDA reference feeds (`openfda`) and the FDA substance data
 
-`openfda download all_human` fetches `drug/*` (the FAERS zips are among them). `run_pipeline.sh openfda all` with no mode downloads the wrapper's default mode, `label`, only: the regulatory load needs `openfda download all_human` and `openfda download substance` (section below) first. `openfda load` reads five feeds of those zips into `episteme.reg_record`: `fda_enforcement`, `fda_ndc`, `fda_drugsfda`, `fda_orangebook` and `fda_shortages`. The field names of `fda_orangebook` and `fda_shortages` are not yet checked against a real file: until the first sample, their keys hash the whole row.
+`openfda download all_human` fetches `drug/*` (the FAERS zips are among them). `run_pipeline.sh openfda all` with no mode downloads the wrapper's default mode, `label`, only: the regulatory load needs `openfda download all_human` and `openfda download substance` (section below) first. `openfda load` reads five feeds of those zips into `episteme.reg_record`: `fda_enforcement`, `fda_ndc`, `fda_drugsfda`, `fda_orangebook` and `fda_shortages`. The field names of `fda_orangebook` were checked against a real file (2026-11: substance `products.active_ingredients.name`, product `products.application_number`); those of `fda_shortages` are not yet checked: until the first sample, their keys hash the whole row.
 
 ```bash
 PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh openfda download all_human
@@ -1482,6 +1595,7 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh openfda_faers load --
 - **Empty signals never swap in.** The load refuses to start when `episteme.substance` is empty in the target database, and refuses the swap when the bridge tied no drug row of the generation to a substance or `faers_pair_quarter` would have no row. To recover after loading the substance data, run `openfda_faers load --force --reason "<why>"`: it starts a new generation and bridges every entry again. The refusal message names this step. A sample run does not skip these checks. `--allow-partial --reason` passes them (one `force_override` audit row each).
 - **Pair cap and batch size.** `EPISTEME_FAERS_PAIR_DRUG_CAP` leaves out of the pair counts the reports that list more moieties than the cap (they are counted in `reports_over_pair_cap`). `EPISTEME_FAERS_BRIDGE_BATCH_ROWS` sets the entries per transaction of the bridge.
 - **Memory and temp use.** The de-duplication across years and the signal build sort large sets. The sample slice therefore holds the largest year whole (section 4.9), and its report records the client peak memory and the database temp bytes of the run (the server memory of the build is bounded by `work_mem` and is not measured).
+- **Seriousness and outcome table (migration 0015).** The signal build also fills `faers_moiety_quarter_outcome`: reports (not reactions) per moiety, quarter, FDA seriousness (`serious`, `non_serious`, `unknown`, from `faers_report.serious`) and outcome code (from the `serious_*` flags; `none` when no flag is set). Only the suspect role counts (openFDA does not split primary and secondary suspect). The table is empty until the next signal build, and `faers_counts` says so in a note. Rebuild it once after 0015 (section 5.19): `--sample` first, then a forced load, which starts a new generation. A generation left unfinished before 0015 has no outcome table, and its resume fails (`signal tables missing`): start it again with `--force --reason "<why>"`. Apply the roles file and `api_settings sync` only while no FAERS generation is unfinished.
 - **Gate.** `openfda_faers` is gated for `load` (section 4.9). A sample run (`db_target` secondary) skips the whole-issue checks, because its slice is partial on purpose.
 
 ### 5.13 `reg_record`: loading, latest and plans
@@ -1515,6 +1629,16 @@ All of them are read in `src/episteme/config.py` (the only module that reads the
 | `EPISTEME_EMA_MAX_BACKOFF_SECONDS` | Cap of every throttle wait, `Retry-After` included; default 600 |
 | `EPISTEME_EMA_MAX_THROTTLES` | Throttles in a row that stop the stage with exit 3; default 5 |
 | `EPISTEME_EMA_READ_TIMEOUT_SECONDS` | Seconds a read from EMA may stall before the request fails (a stop during a stalled read waits at most this long); default 60 |
+| `EPISTEME_EMA_CONNECT_TIMEOUT_S` | Seconds a connect to EMA may take (default 30) |
+| `EPISTEME_REFERENCE_DOCS_CONNECT_TIMEOUT_S`, `EPISTEME_REFERENCE_DOCS_READ_TIMEOUT_S` | Connect and read timeouts of the `ich`, `meddra_ptc` and `ema_guidance` downloads (defaults 30 and 120) |
+| `EPISTEME_REFERENCE_DOCS_MAX_UNPACKED_BYTES` | Size cap of an unpacked reference archive (default 2 GiB) |
+| `EPISTEME_REFERENCE_DOCS_MAX_WAIT_S` | Longest wait for a `Retry-After`, in a run or carried from the last run (default 900) |
+| `EPISTEME_REFERENCE_DOCS_FALLBACK_THROTTLE_WAIT_S` | Wait after a throttle without `Retry-After` (default 30) |
+| `EPISTEME_DAILYMED_COPY_BATCH_ROWS` | Rows per COPY batch of the DailyMed load (default 20000) |
+| `EPISTEME_PMC_SUBMIT_BATCH` | Downloads in flight per batch of `pmc download` (default 2000) |
+| `EPISTEME_SFT_SLICE_BATCH_ROWS`, `EPISTEME_SFT_SLICE_ROWS_PER_PART` | Rows per read batch and per part file of the SFT slice (defaults 2048 and 50000) |
+| `EPISTEME_BOOKSHELF_MAX_PACKAGE_BYTES` | Size cap of one Bookshelf package (default 1 GiB) |
+| `EPISTEME_APOLLO_MIN_BYTES` | Smallest `apollo` file that the sample slice accepts (default 10 MiB) |
 | `EPISTEME_REG_LOCK_TIMEOUT_S` | Seconds the `reg_record` partition DDL waits for its lock |
 | `EPISTEME_FAERS_LOCK_TIMEOUT_S` | Seconds the FAERS swap waits for its lock |
 | `EPISTEME_FAERS_MIN_LIVE_SHARE` | Floor of a new FAERS generation, as a share of the live report count |
@@ -1526,6 +1650,10 @@ All of them are read in `src/episteme/config.py` (the only module that reads the
 | `EPISTEME_EPAR_MAX_PAGES`, `EPISTEME_EPAR_MAX_BYTES` | Size limits of one EPAR PDF |
 | `EPISTEME_EPAR_MAX_WITHDRAWN_SHARE` | Share of the known documents that the feed may drop |
 | `EPISTEME_EPAR_BUCKET_IDS` | Width of an EPAR bucket, in document ids (a change rebuilds every bucket) |
+| `EPISTEME_SAMPLE_MIN_SUBSTANCES` | Minimum rows in `episteme.substance` of the target database for a `--sample` load of `ema`, `openfda` or `openfda_faers` (default 1000); below it the run refuses (exit 2) and names `scripts/data/openfda/load_substance.sh` |
+| `EPISTEME_LITE_BATCH_SIZE`, `EPISTEME_LITE_COMMIT_BATCHES` | `europepmc_lite enrich`: rows per UPDATE batch (default 2000) and batches per commit inside a tar member (default 50) |
+| `EPISTEME_OPENALEX_PROGRESS_EVERY` | `openalex serialize` prints `progress <done>/<total>` to stdout every N files (default 25) |
+| `EPISTEME_AACT_MAY_BE_EMPTY_TABLES` | Comma separated AACT tables that may be header-only in the export (default `search_results`); another header-only table fails the gate |
 | `EPISTEME_AACT_MAX_ORPHAN_SHARE` | Largest share of rows per AACT table whose `nct_id` is not in `studies` (default 0.05); a breach fails the load and the previous release keeps serving |
 | `EPISTEME_LOAD_BATCH_BYTES`, `EPISTEME_WRITE_BATCH_BYTES` | Byte caps of a load batch and of a staging write batch |
 | `EPISTEME_PMC_BUCKET_IDS` | Width of a PMC bucket (a change rebuilds every bucket) |
@@ -1557,7 +1685,8 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh aact load
 - **Row checks.** `studies` must hold as many rows as distinct `nct_id`. A table with no row fails the load. Per table, the share of rows whose `nct_id` is not in `studies` (an orphan) must be at most `EPISTEME_AACT_MAX_ORPHAN_SHARE`. AACT has known orphans, so the default is 0.05, not 0. A breach keeps the previous release and fails the run. A table without an `nct_id` column (`search_terms`) has no orphan count; the load summary lists it in `missing_nct_id`. The tables `mesh_headings`, `mesh_terms` and `study_searches` are not in the zip: the load reports them and does not fail. Our NLM MeSH covers the first two. Any other table of the dictionary that is missing from the zip fails the load before a table loads.
 - **Dictionary.** The package holds a copy of the AACT data dictionary. A column only in the file is loaded and reported. A column only in the dictionary is reported. A deprecated column is loaded. None of these fails the load.
 - **Interventions to moieties.** The distinct names of `interventions.name` and `intervention_other_names.name` go through `resolve_names` (source `aact`): an exact normalised match, no fuzzy match. `intervention_substance` holds the matches: `substance_key` (the matched substance) and `moiety_key` (its active moiety, `substance.moiety_key`, or the substance itself when that is NULL). Join `moiety_key` to the first key column of the FAERS signal tables (`substance_key` there holds the moiety key) to put trial and FAERS data side by side. The load reports the unmatched names and the share of interventions with a match. State both as a gap in coverage. Load the FDA substance data (section 5.11) first: without it every intervention is unmatched.
-- **Indexes.** Each table has an index on `nct_id`. The name and term columns have indexes on `left(col, 500)`, so one long value cannot stop an index. A query must compare `left(name, 500)` to use them.
+- **Indexes.** Each table has an index on `nct_id`. The name and term columns have indexes on `left(col, 500)`, so one long value cannot stop an index. A query must compare `left(name, 500)` to use them. `study_references` also has an index on `pmid` (the `trial` kind of `graph_neighbours`). Loads from 2026-11-17 build it; on a release loaded before, create it once (section 5.19).
+- **API grants.** The view switch also grants the SQL lookup API owner role (`episteme_api_owner`) USAGE and SELECT on the new `aact_r<id>` schema and revokes them on the older ones (`grants/0015_api_aact.sql`). No manual step follows an AACT load. A failure of this step is named in the error and keeps the old release serving.
 - **Trial adverse events next to FAERS.** `reported_events` holds an event term and the participants affected and at risk per arm. State a trial rate with its denominator, and say that a FAERS report count is another kind of evidence.
 - **Switch to a release.** Put the zip of the release under `<raw>/aact/` and run `aact load`. The load takes the newest release zip. To load a named zip, pass `--zip` to the dispatcher. It forwards the flag to `aact load` only and refuses it for any other source or stage and with `--sample`. The gate pass check applies as for any full run:
 
@@ -1571,6 +1700,31 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh aact load --zip /path
 - **Drop an old release schema.** The code never drops the schema of another release. Drop one by hand, only after a newer release is latest, with the owner role and no `aact` load running. First confirm that no view reads it: `SELECT definition FROM pg_views WHERE schemaname = 'aact' AND definition LIKE '%aact_r20261003%'` returns no row. Then run `DROP SCHEMA aact_r20261003 CASCADE;` (replace the date). Do the same for a failed release schema that you do not want to resume, and for a `_prev_` copy that a failed switch left behind. Delete the `reg_release` row of a dropped release only if you want it out of the history.
 - **EPAR section counts.** The `ema_epar` extract counts the `product-information` documents with and without SmPC sections (`documents_with_sections`, `documents_without_sections` in the extract result and in `failed_inputs.json`). A `product-information` document with no text (a scan) is in neither count: it is counted apart as `documents_no_text`, and it is also a `no_text` failed document. The gate report shows the share as `sections_share_pct`. A document without sections is a gap: the agent compares US and EU sections only for documents that have them. Real EPAR text decides the heading rules at the sample: check the shape of the headings of the sample documents, then set a floor.
 - **Gate.** `aact` is gated for `load` (section 4.9). The sample loads the whole file into `episteme_test` and takes about the time of a full load. Run it when the disk is quiet, and run one heavy job at a time.
+
+### 5.17 Reference documents (`ich`, `meddra_ptc`, `ema_guidance`)
+
+These sources fetch the official ICH, MedDRA Points to Consider and EMA guidance documents, so that rules for safety reporting are built from official files and not by hand. They are download-only: no extract, no load, no corpus row. All three use one wrapper, `scripts/data/reference_docs/download_reference_docs.sh`, and one module, `episteme.data.reference_docs.acquire`.
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh ich download --dry-run
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh ich download
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh meddra_ptc download
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh ema_guidance download --max-files 2
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh ema_guidance download --budget-s 540
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh ich download --force --reason "ask ICH again for changed files"
+```
+
+- **Where the files go.** `<raw>/<source>/<rel_path>`. `ich` uses one folder per guideline code (`E2A/`, `E2C(R2)` as `E2C_R2`) and one folder per page for links in page text. `meddra_ptc` and `ema_guidance` keep the files flat. A `.zip` is unpacked to a sibling folder named after the zip. A member that would leave that folder is refused (zip-slip): the zip is deleted, nothing is written to the manifest, and the run ends with exit 1 after the other files.
+- **Manifest.** `<raw>/<source>/_manifest.jsonl` has one line per stored file: `source`, `url`, `rel_path`, `title`, `sha256`, `bytes`, `fetched_at`, `version`, `step_date`, `licence`, `input_key`, `members` (zip member count, else null) and `supersedes`. `input_key` is the path relative to the raw root, as for every other source. Two files with the same `input_key` stop the run before any request.
+- **Adoption.** A file that already sits at its `<raw>/<source>/<rel_path>` and has no manifest line is adopted: the manifest gets a line with `adopted: true` (sha256 of the file on disk) and no request is made. Files fetched by hand under another layout must be moved into this one first. `--adopt-only` makes no request at all: it adopts the files on disk and leaves the rest, so use it first on a tree of hand-fetched files. The log (INFO by default) shows one line per file (`adopt`, `skip` or `fetch`, with `in_manifest` and `on_disk`) and a `summary:` line with the counts.
+- **Resume.** A file whose url is in the manifest, and whose stored file still has the recorded size and sha256, is skipped without a request. A run that stops (exit 3) is resumed by running the same command again.
+- **Changed files.** `--force --reason "<why>"` asks upstream again for every file. The same bytes add nothing. New bytes for the same url are kept as a new file with a date suffix (`name.<yyyymmdd>.pdf`), the old file stays, the manifest gets a new line with `supersedes`, and the run logs `version change`.
+- **Pace.** `ich` and `meddra_ptc` wait `EPISTEME_REFERENCE_DOCS_MIN_INTERVAL_S` (default 2) between requests. `ema_guidance` waits `EPISTEME_EMA_DOC_MIN_INTERVAL_S` (default 60). EMA answers non-browser clients with HTTP 429 at low rates. On a 429 or 503 the run waits for `Retry-After` and tries that file once more. A second throttle in a row, a `Retry-After` of more than 15 minutes, or `--budget-s` used up ends the run with exit 3. For `ema_guidance` these also end the run with exit 3: an HTML page where a document should be (the verification page), HTTP 403 (a block), and a connection error or timeout. For `ich` and `meddra_ptc` an HTML answer, a 403 or a connection error fails that file only; the run goes on and ends with exit 1. Fetched files stay. The time of the last request is kept in `<raw root>/_pacing/<host>.json`, so a new run waits for the rest of the interval, and a `Retry-After` carries to the next run (bounded by `EPISTEME_REFERENCE_DOCS_MAX_WAIT_S`, default 900). The EMA connect timeout is `EPISTEME_EMA_CONNECT_TIMEOUT_S` (default 30). `ema_epar download` (section 5.10) does not use this file. Never fetch EMA through a browser to get round the limit. Never request `/search/` (robots.txt, CAPTCHA). The SPOR API is out of scope.
+- **Chunks for EMA.** Run `ema_guidance download --budget-s 540` (under 10 minutes) until the manifest holds all 55 paths. The list is `src/episteme/data/reference_docs/ema_documents.txt` (paths only; the host is `EMA_BASE` in `sources.env`).
+- **Plans.** `ich` reads the ICH node API for each page in `EPISTEME_REFERENCE_DOCS_ICH_PAGES` (default: the E2B(R3) package page, `efficacy-guidelines`, `quality-guidelines`). Video files are not fetched. `meddra_ptc` reads the English guidance list and takes the Points to Consider item only (Word, PDF and spreadsheet files, and the best-practices document). `--dry-run` for these two still calls the API. The ICH plan waits `EPISTEME_REFERENCE_DOCS_API_PAUSE_S` (default 1) between API calls. A file link is kept only when its host is the host of `ICH_API_BASE` or `ICH_FILES_BASE` (`ich`) or of `MEDDRA_API_BASE` (`meddra_ptc`); other hosts are logged and dropped. No source fetches a path under `/search`. Two files with one name in one folder get a short hash of the url in the name.
+- **User-Agent.** A fixed project string (`EPISTEME_REFERENCE_DOCS_USER_AGENT`). It holds no e-mail address.
+- **Licence.** ICH and MedDRA Points to Consider documents carry the ICH public-licence notice: use with ICH credit, mark every change, do not imply ICH endorsement (docs/02 s2.7.1; confirmed by the owner 2026-11-09). EMA: reuse with credit. MedDRA terminology is licensed and out of scope. Each manifest line carries the licence text.
+- **Exit codes.** 0 done; 3 stopped, run again; 1 done but some files failed (HTTP error, short read or refused zip); 2 bad arguments.
 
 ## 6. Materialize, ingest and field-shape checks
 
@@ -1603,6 +1757,72 @@ PYTHONIOENCODING=utf-8 bash scripts/data/pubmed/extract_pubmed.sh --report --max
 
 Run it after each new download or parser change as the smoke check.
 
+### 6.4 SFT data and training handoff
+
+This section builds the training data on the laptop and hands it to a rented GPU host. Training itself is out of the repo's scope this round. Design: `13-graphrag-design.md` section 9. Licence rules: `02-data-sources.md` sections 2.7 and 2.7.2. In v1, `build_slice` and `generate_batch` have no command line: call them from Python, as shown. Use one new output folder per round, outside `<corpus>/`.
+
+**1. Materialize the corpus.** Section 6.1. The shards land under `<corpus>/pretrain/source=<source>/year=<year>/`.
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh corpus materialize
+```
+
+**2. Build the Stage A slice.** `build_slice` reads the shards as streams. It refuses the shards of `corpus_excluded_sources` and every row whose `subset` is not `commercial`. `EPISTEME_SFT_MIX_WEIGHTS` sets the mix (`source=weight,...`; empty means proportional to the tokens of each source). Tokens are whitespace tokens.
+
+```python
+from pathlib import Path
+from episteme.config import get_settings
+from episteme.sft.slice import build_slice
+
+s = get_settings()
+out = Path("<round folder>")
+build_slice(s.corpus_root, out, target_tokens=<target tokens>, weights=s.sft_mix_weights,
+            excluded=s.corpus_excluded_sources, seed=1)
+```
+
+Output: `<round folder>/stage_a/part-*.parquet` and `<round folder>/stage_a/manifest.json` (kind `slice`, with each input shard, its row and token counts, and a `config_hash`).
+
+**3. Generate the Stage B batches.** Run `generate_batch` once per kind (`grounded_qa`, `tool_draft`, `rule_check`, `abstain`), each into its own folder. Set these keys in `.env` first (names only here): `EPISTEME_TEACHER_API_KEY`, `EPISTEME_TEACHER_MODEL`, `EPISTEME_TEACHER_BUDGET_TOKENS`, `EPISTEME_TEACHER_MAX_TOKENS`, `EPISTEME_TEACHER_REQUEST_TIMEOUT_S`. The endpoint is `TEACHER_BASE_URL` in `sources.env`. Start with a small budget.
+
+```python
+from episteme.sft.batch import generate_batch
+from episteme.sft.teacher import Teacher
+
+teacher = Teacher.from_settings(get_settings())
+generate_batch(teacher, rows, "grounded_qa", 200, out / "stage_b" / "grounded_qa")
+```
+
+- **Input rows.** Every row needs an `id`. `grounded_qa`: `text`, `source`, `subset` (rows of the Stage A parts fit). `abstain`: also `reason` (`MAH data required` or `unverified`). `tool_draft`: `task`, `tool_calls` and `tool_results` (lookup results from the harness). `rule_check`: `document` (a PBRER draft, heading to body) with `source = pbrer_skeleton` and `subset = commercial`, and the `tool_results` the skeleton was built from (their claim sources are checked as for `tool_draft`, `02-data-sources.md` section 2.7.2). No code builds `tool_draft` or `rule_check` rows yet.
+- **Licence gate.** A row that fails the licence rule is counted as `licence` or `licence_pending` and is never sent to the teacher.
+- **Output.** `examples.jsonl` (kept examples, each with its source row, teacher and tool-schema hash), `requests.jsonl` (append-only ledger of paid requests) and `manifest.json` (kind `batch`: kept and rejected counts per reason, `budget_used`, `stopped`).
+- **Stop and resume.** `stopped` is empty when `n` examples are kept, `exhausted` when the rows run out, `budget` at the token cap, `error` when an error ends the run. Run the same call again to resume: kept and paid rows are skipped, and the tokens in the ledger count against the budget. The files are never truncated. An earlier manifest is kept as `manifest.run-<k>.json`.
+
+**4. Copy to the GPU host.** Copy these and nothing else:
+
+- `<round folder>/stage_a/` (the parts and the slice manifest);
+- `<round folder>/stage_b/<kind>/examples.jsonl` and `manifest.json` for each kind.
+
+Keep `requests.jsonl` on the laptop as the audit record. Never copy `.env` or any key.
+
+**5. Train (on the GPU host, out of repo scope).** Train in rounds: a small checked set, a round, a measurement, then the next batch. Write a manifest of kind `round` for each round (`episteme.sft.manifest.write_manifest`): the inputs with their manifests, the base model, the settings and the budget used. Keep a held-out split of the Stage B examples for evaluation.
+
+**6. Export the GGUF.** Merge the adapter into the base model. Quantise to `Q4_K_M` and `Q5_K_M`. Write a model card with these fields (spec section 9.5):
+
+- the base model and its licence;
+- the training slice and the licence classes of its sources;
+- the teacher (provider and model);
+- the evaluation scores.
+
+**7. Evaluate on the laptop.** Serve the GGUF with the llama.cpp server (OpenAI-compatible API, tool calls on). Set `EPISTEME_HARNESS_BASE_URL` to its `/v1` address; the harness loop (`episteme.harness.loop.run`) posts there. Then run the benchmark runner on the reviewed cases:
+
+```bash
+PGDATABASE=episteme_test .venv/Scripts/python.exe -m episteme.bench.runner --cases benchmarks/pbrer --out <scores folder>
+```
+
+- The runner reads the database read-only. It runs only cases with `reviewed_by_owner: true`; the others are counted as `skipped_unreviewed`.
+- **Limit in v1.** The command line scores the deterministic skeleton, which is the baseline. A producer that drafts with the GGUF is not on the command line yet; code can pass one to `episteme.bench.runner.main(produce=...)`. Scoring the GGUF from the command line is deferred (drift log, 2026-11-10).
+- No case files exist yet. The cases are built with `episteme.bench.pbrer_cases.build_cases` after the full loads, and the owner reviews each one.
+
 ---
 
 ## 7. Verify
@@ -1622,6 +1842,676 @@ PGDATABASE=episteme_test bash scripts/data/source_inventory.sh
 
 Without the `PGDATABASE=episteme_test` prefix both fall back to the production name, are refused by the guard under the shipped `restricted` mode, and `source_inventory.sh` shows `n/a` for every row count.
 
+### 5.18 Reference code lists (`refmeta`)
+
+Seven lookup lists: the E2B OID catalogue, the E2B code lists v2.11, LOINC, ISO 3166 code elements, ISO 639-2, UCUM and EDQM Standard Terms (every class the API lists). They load into `episteme.code_system` and `episteme.code`. The view `episteme.code_current` is the one current release of each list. They are not articles and they are not trained on. Design: `docs/superpowers/specs/2026-11-15-reference-metadata-design.md`. The source, licence and cadence of each list are in `docs/02` section 2.3.1.
+
+Apply migration `0013_reference_codes.sql` first (section 2.3). Confirm `server_version` is `19.x`, then load into `episteme_test` before any production load.
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh refmeta download --dry-run
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh refmeta download
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh refmeta load
+```
+
+The flag `--system <name>` (repeatable) limits `refmeta download` and `refmeta load` to the named lists. `run_pipeline.sh` forwards it.
+
+- **Download.** `refmeta download` fetches UCUM (the essence XML and its licence, kept verbatim), the Library of Congress ISO 639-2 list, ISO 3166 (written from the installed `pycountry`), EDQM and LOINC. Name one or more lists with `--system <name>`.
+  - **EDQM** runs only when `EDQM_STAPI_LOGIN` and `EDQM_STAPI_SECRET_KEY` are set. Each request is signed over the URI path without the query string. EDQM does not allow repeated downloads. So the download asks `/versions` first (one request) and fetches nothing when a stored release has the same `versions.json`; when `/versions` fails it stops, unless `--force`. For a new version it asks `/classes`, then fetches each class once with `full_data_by_class` (that endpoint is not paged). The class `MAP` (mappings, served by `/mapping`) is not fetched. A class that answers an error stops the download and no release is written, so a partial list never loads; nothing is retried. The download writes `NOTICE.txt` from the EDQM conditions of use, with the retrieval date. Do not run an EDQM download more often than a new EDQM version needs.
+  - **LOINC** runs only when `LOINC_USERNAME` and `LOINC_SECRET_KEY` are set (HTTP Basic: the LOINC account username, not the e-mail, and its password). One `GET /Loinc` gives the current version; the zip is downloaded only when that version is not stored, and its MD5 must match. LOINC asks not to poll more than once a day. In `.env`, put the password in single quotes: a `$` or `#` in an unquoted or double-quoted value is cut or expanded by the shell.
+  - Without the keys, a combined download skips EDQM and LOINC and exits 0; asking for either one by name exits 3. A PDF of an ISO standard is not a valid input.
+- **Where the files go.** `<raw>/refmeta/<system>/<release>/`, with `NOTICE.txt`. E2B rows point at the IG package already under `<raw>/ich/e2/ig_v1_11/` and are not copied again. The OID source is IG v5.03 section 3.2 tables 1 to 8. Appendix I (F) of that edition only points at the XML code lists.
+- **Load.** One transaction per list: delete that release, insert it, and mark it current. An empty notice or a release with no codes is refused. A second run of the same release into the same database is skipped: the load marker holds the target database, the input (`input_key`) and a digest of the content, so a load into `episteme_test` does not make the production load skip, and a changed file in the same release folder loads again. `--force --reason "<why>"` reloads it. The current release of a list is its newest folder by modification time (the folder names are content hashes): do not copy an older release folder in after a newer one. A list with no files is skipped. A file that is present but invalid fails the run. Every release needs a non-empty `NOTICE.txt` or `CONDITIONS.txt` beside it; the downloads write it.
+- **Lookup.** MCPg reads `episteme.code_current`. Name one system and one code, and keep the version and the licence notice with the answer. Do not dump a whole list. `lookup_code` in `src/episteme/reference/codes.py` returns the same claim shape as the other lookups. The ICSR checker still reads its JSON rule file. No PBRER tool was added.
+
+### 5.19 SQL lookup API (`episteme_api`) and the read-only MCPg instance
+
+The reference lookups are SQL functions in the schema `episteme_api` (migration 0015). A second MCPg instance connects as `episteme_api_reader` and can call only these functions. The Python lookups in `src/episteme/reference/` call the internal functions in `episteme_api_internal`, so MCPg and the harness give the same answers. Design: `docs/superpowers/specs/2026-11-17-graphrag-api-layer-design.md`; the function table is in `docs/13-graphrag-design.md` section 3.
+
+**Roles.** `episteme_api_owner` (NOLOGIN) owns the functions (SECURITY DEFINER) and has SELECT on exactly the relations they read. `episteme_api_reader` (LOGIN) has USAGE on `episteme_api` and EXECUTE on its functions, and nothing in `episteme`. `episteme_app` keeps EXECUTE on the internal functions that the pipeline and the Python lookups call. The settings tables `source_subset` and `result_limit` stay owned by `episteme_sys_admin`; the owner role only reads them.
+
+**Three grants files** (`src/episteme/data/db/grants/`):
+
+- `0015_api_roles.sql`: superuser, one transaction. Roles, memberships, function ownership, PUBLIC revokes, the reader and app grants, default privileges. No password.
+- `0015_api_tables.sql` and `0015_api_aact.sql`: the owner role's reads. `api_settings sync` applies both. The AACT load applies the AACT file itself (section 5.16).
+
+#### 5.19.1 Rollout (in this order; one heavy job at a time)
+
+Confirm `server_version` is `19.x` first (section 2.2). Do each step on `episteme_test`, then on `episteme`. **Every gated stage needs a new `--sample` pass after this merge:** `config.py` changed, so every code hash changed (section 4.9). Tee every long run to `D:/episteme/_runlogs/<name>.log`.
+
+1. **Migration 0015, alone.** Do not run the whole section 2.3 loop on a loaded database: it applies 0002 to 0014 again, and 0010 and 0012 scan the default partitions under an exclusive lock. The whole loop is for a fresh database. Apply only 0015, first with `PGDATABASE=episteme_test`, then with `PGDATABASE=episteme`. Run no FAERS load at the same time.
+
+```bash
+PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; for f in 0015_api_layer; do PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -v ON_ERROR_STOP=1 -q -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -f "src/episteme/data/db/migrations/$f.sql" || exit 1; done; echo migrations-applied'
+```
+
+2. **Roles file, as superuser.** It needs `POSTGRES_SUPERUSER` and `POSTGRES_SUPERUSER_PASSWORD` (names only). Run it while no load runs and no FAERS generation is unfinished: it rewrites catalog ACL rows, and the tables of an unfinished generation would miss the new grant.
+
+```bash
+PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; PGPASSWORD="$POSTGRES_SUPERUSER_PASSWORD" "${PSQL:-psql}" -X -v ON_ERROR_STOP=1 -q -h "$PGHOST" -p "$PGPORT" -U "${POSTGRES_SUPERUSER:-postgres}" -d "$PGDATABASE" -f src/episteme/data/db/grants/0015_api_roles.sql && echo roles-applied'
+```
+
+3. **Settings sync.** It writes `source_subset` (from `LOOKUP_SOURCE_SUBSETS`) and `result_limit` (from `EPISTEME_API_LIMIT_<FAMILY>` or the defaults), applies the owner role's reads (tables file, then AACT file) and sets the reader's `statement_timeout`. It connects as `episteme_sys_admin`.
+
+```bash
+PGDATABASE=episteme_test .venv/Scripts/python.exe -m episteme.reference.api_settings sync
+PGDATABASE=episteme .venv/Scripts/python.exe -m episteme.reference.api_settings sync
+```
+
+Expect `api_settings sync: <n> sources, 17 limits` and `episteme_api_reader statement_timeout = 30s`. The limit count is 17 families from the 0017 change on (13 after 0016; the first 0015 rollout printed 11). A line `role ... does not exist; apply the grants file` means step 2 did not run on that database.
+
+4. **Reader password.** The operator sets it by hand in psql as the superuser, with `\password episteme_api_reader`, and types the value of the `.env` key `EPISTEME_API_READER_PASSWORD`. The roles are cluster-wide, so do this once. The value never goes into a file, a command line or a log.
+5. **FAERS outcome table** (section 5.12). The forced load builds a whole new FAERS generation (every zip, the de-duplication, the indexes and the signals), not only the signal tables: it is the heaviest job of this rollout. Run it alone. Sample first, then the forced load on each database:
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh openfda_faers load --sample
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh openfda_faers load --force --reason "build faers_moiety_quarter_outcome after migration 0015"
+```
+
+   Then the same forced load with `PGDATABASE=episteme`. A generation left unfinished before 0015 cannot resume; the forced load starts a new one.
+6. **EPAR offline subset, then the link step** (section 5.10). First the gate's sample pass (the sample load needs the sample staging of the sample extract; the slice holds only documents with a PDF on disk). Then the extract through its wrapper (the dispatcher does not forward `--offline-subset`), then the full load. The wrapper needs `EPISTEME_ACTOR` (section 1.2), as the dispatcher does:
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh ema_epar extract --sample
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh ema_epar load --sample
+PGDATABASE=episteme_test bash scripts/data/ema/extract_ema_epar.sh --offline-subset
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh ema_epar load
+```
+
+   Two things can stop this step. (a) The load markers (`load_success`) live in the processed directory, which `episteme_test` and `episteme` share. After a load on `episteme_test`, the load on `episteme` skips both parts. Add `--force --reason "<why>"` to the production `ema_epar load`. (b) The load fails with `ema_medicines has no latest release in reg_release` until the `ema` feeds are loaded in the target database: run `ema load --sample`, then `ema load` there first.
+   The load wrapper runs the link step. Check the link report `<processed>/_ops/ema_epar/runs/label_links_<run_id>.json`: expect `label_documents` 23 and `linked_documents` 20, with 21 `label_substance` rows (the run of 2026-11-23; `unlinked_by_reason`: `no_match` 1, `veterinary` 2). The extract writes about 4,600 `not_downloaded` failed markers; they do not stop the gated load (section 5.10).
+7. **Generated EU medicine records** (section 5.10). They need the `ema` feeds loaded in the same database:
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/ema/build_ema_medicine_records.sh
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh ema_epar load
+```
+
+   The second load goes through the gated stage on the step 6 pass (the code and rules are unchanged); if the gate reports no valid pass, run `ema_epar load --sample` again first. It also runs the link step again, with the same result.
+8. **AACT `study_references (pmid)` index, once.** Loads from now on build it. On the current release, as `episteme_sys_admin` with no `aact` load running: `CREATE INDEX ON aact_r<id>.study_references (pmid);` (`<id>` is the `release_id` of the `is_latest` `aact` row of `reg_release`).
+9. **`article_mesh_lower_name_idx`, once.** The literature lookup needs it. Build it as the covering index of section 5.19.5 (no graph load running; it blocks writes to `article_mesh`). A database that gets 0016 needs both covering indexes (step 12).
+10. **Full-text indexes** (below), one partition at a time, smallest first. Build a partition's `_fts_idx` only after its 0014 null-out and REPACK (section 2.3.1); see the rule under "Order" below.
+11. **Reader MCPg instance** (below), set up by the owner. Before it goes live, do two checks and record the results in the drift log. (a) Run `EXPLAIN (ANALYZE, BUFFERS)` of `graph_neighbours(<pmid>, 'shared_mesh')` for 3 to 5 production PMIDs and record the timings. (b) Through the reader MCPg instance, try `SET statement_timeout = 0` and record whether restricted mode refuses it. Then smoke test: one call of every `episteme_api` function through it.
+12. **Migration 0016 (performance follow-up), then the covering indexes.** Do one action at a time, first on `episteme_test`, then on `episteme`. Run no graph load at the same time.
+    1. Apply 0016 as `episteme_sys_admin`, the same way as step 1, with `for f in 0016_api_perf`.
+    2. Apply the roles file again (step 2). 0016 adds the function `year_windows` (section 5.19.4).
+    3. Run `api_settings sync` (step 3). The sync is still required: it applies the `EPISTEME_API_LIMIT_<FAMILY>` overrides. The functions work before it, because 0016 seeds `literature_window` (5, 5) and `search_rank_chars` (10000, 10000) in `result_limit`.
+    4. Build the covering indexes on `episteme` (section 5.19.5), one after the other.
+    5. Run the acceptance check through the reader MCPg instance (`scripts/mcpg-episteme.sh episteme --reader`), on a fresh connection. Make these calls and record the time of each one:
+        - `literature_by_mesh` for acetaminophen (19464), ibuprofen (149266) and simvastatin (69503), with no filter.
+        - `literature_by_mesh` with a year filter (one call).
+        - `literature_by_mesh` with a topic (one call).
+        - `literature_by_mesh` with a rare topic on a large substance (one call; for example aspirin 127871 and a rare MeSH topic).
+        - `graph_neighbours('pmcid:<id>', 'shared_mesh')`.
+        - `search_text` with `p_sources` `'{dailymed,ema_epar}'`.
+
+       Pass: each call takes less than 10 s. Report every time. Report a miss with its time.
+    6. Run `VACUUM (ANALYZE) episteme.article_mesh`. Then run `EXPLAIN (ANALYZE, BUFFERS)` for one literature window probe and for the `shared_mesh` hit step. Confirm an Index Only Scan with Heap Fetches near 0.
+
+13. **Migration 0017 (no timeouts).** Do one action at a time. Run no graph load at the same time. Steps 1 to 3 go first on `episteme_test`, then on `episteme`. `episteme.mesh_qualifier` is filled only on `episteme` (steps 4 to 8): `episteme_test` gets its rows from the tests. Spec: `docs/superpowers/specs/2026-11-24-api-no-timeouts-design.md`.
+    1. Apply 0017 as `episteme_sys_admin`, the same way as step 1, with `for f in 0017_api_no_timeouts`, on `episteme_test`, then on `episteme`.
+    2. Run the roles file as superuser (the command of step 2 of this section) on `episteme_test`, then on `episteme`. Do it after step 1 and before the sync. No other step re-runs the roles file. Until it runs, the new helper `episteme_api_internal.literature_topic_keep` stays owned by `episteme_sys_admin`, and the roles file moves it to `episteme_api_owner`.
+    3. Run `api_settings sync` (step 3 of this section) on `episteme_test`, then on `episteme`. Do this at once. Until it runs, topic calls fail with `permission denied for table mesh_qualifier`: the grants file adds `mesh_qualifier` to the read list of the API owner, and the sync applies the grants. Expect `17 limits`.
+    4. Run `PGDATABASE=episteme EPISTEME_RAW_ROOT=D:/episteme/01_raw bash scripts/data/run_pipeline.sh mesh graph`. It fills `episteme.mesh_qualifier` from the MeSH descriptor file (desc2026). Without `EPISTEME_RAW_ROOT` the phase looks in `./01_raw` and finds no file.
+    5. Run `ANALYZE episteme.mesh_qualifier` right after the fill.
+    6. Check the table: `SELECT count(*) FROM episteme.mesh_qualifier;` Expect 76 for desc2026. While the table is empty, every topic counts as a possible qualifier name (the 0016 behaviour).
+    7. Check the plan of the fenced topic-set read. The reader has no `USAGE` on schema `episteme`, so do not use the reader MCPg instance. Run it as `episteme_sys_admin` on `episteme`, through the admin MCPg instance or the psycopg path of this runbook. The functions force custom plans (`SET plan_cache_mode = force_custom_plan`), so a custom plan run by hand is representative. This example uses warfarin (substance 37523, hits from the descriptor `warfarin`) and the topic `Neoplasms` (descriptor `D009369`). The descriptor set comes from `mesh_tree`, as in the function:
+
+        ```sql
+        EXPLAIN (ANALYZE, BUFFERS)
+        SELECT count(*)
+          FROM (SELECT m.pmid
+                  FROM episteme.article_mesh m
+                 WHERE m.descriptor_ui = ANY (ARRAY(
+                       SELECT t.descriptor_ui
+                         FROM episteme.mesh_tree p
+                         JOIN episteme.mesh_tree t
+                           ON t.tree_number = p.tree_number
+                           OR (t.tree_number ~>=~ (p.tree_number || '.')
+                               AND t.tree_number ~<~ (p.tree_number || '/'))
+                        WHERE p.descriptor_ui = 'D009369'))
+                 LIMIT 3000001) d
+          JOIN (SELECT DISTINCT m.pmid
+                  FROM episteme.article_mesh m
+                 WHERE lower(m.descriptor_name) = 'warfarin') h
+            ON h.pmid = d.pmid;
+        ```
+
+        Pass: the plan shows an Index Only Scan on `article_mesh_descriptor_ui_idx` under a Hash Join, with Heap Fetches near 0. A Bitmap Heap Scan, a Seq Scan or a Nested Loop over `article_mesh` is a miss: report it.
+    8. Run the acceptance check through the reader MCPg instance (`scripts/mcpg-episteme.sh episteme --reader`), on a fresh connection. Use substances not used in prototyping. Make these calls and record the time of each one:
+        - `literature_by_mesh` for warfarin (37523) with a rare descriptor topic.
+        - `literature_by_mesh` for atorvastatin (67435) with the topic `Neoplasms`.
+        - `literature_by_mesh` for warfarin with the rare qualifier `supply & distribution`.
+        - `literature_by_mesh` with one topic that is neither a descriptor name nor a qualifier name. Expect one note row and no article rows.
+        - `search_text('liver')` and `search_text('patients')` with the default sources.
+        - The list of step 12.5.
+
+       Pass: each call takes less than 10 s. Hard limit: no timeout. A call that returns a `partial:` note is reported with its time.
+
+#### 5.19.2 Full-text index builds
+
+`search_text` searches only the partitions that have a valid `<partition>_fts_idx`; the others get a note and a `missing` row. The index is an expression GIN index over `episteme_api_internal.fts_doc(source, title, abstract, body_text, text_override)`: title and abstract, plus the full stored text for `dailymed` and `ema_epar`. No column stores the vector. `europepmc_preprint` rows live in `article_body_default` and are not indexed.
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/db/fts_index.sh status
+PGDATABASE=episteme_test bash scripts/data/db/fts_index.sh build --partition article_body_ema_epar
+PGDATABASE=episteme_test bash scripts/data/db/fts_index.sh build --partition article_body_ema_epar --yes --data-dir E:/pgdata
+```
+
+- **Order.** `article_body_ema_epar`, `article_body_dailymed`, `article_body_bookshelf`, `article_body_pmc`, `article_body_pubmed`, `article_body_openalex`. Build a partition's `_fts_idx` only after its 0014 null-out and REPACK (section 2.3.1). Done for dailymed, pmc, pubmed and openalex on 2026-11-17 (drift log). A later null-out or REPACK of an indexed partition rebuilds its GIN index under ACCESS EXCLUSIVE, so do it before the FTS build. `dailymed` is the sample of a label build: a label whose text gives a `tsvector` over 1 MB fails the whole build (`string is too long for tsvector`) and leaves an INVALID index.
+- **Without `--yes`** the tool checks and prints the plan and builds nothing.
+- **Free space.** The tool refuses (exit 1) when the index disk has less than 2 x the partition's `pg_table_size` free. It needs the data directory: give `--data-dir E:/pgdata` when the role cannot read `data_directory`.
+- **Quiet database.** The build is `CREATE INDEX CONCURRENTLY` with no lock timeout (`EPISTEME_FTS_LOCK_TIMEOUT_S`, default 0), so a multi-hour build cannot fail in its last wait. Before it starts, the tool refuses (exit 1) when other statements are active in the database, and lists them. Run no long statement during a big build. `--force` builds anyway (it then waits for those statements).
+- **INVALID index.** A failed concurrent build leaves an INVALID index. The tool refuses it and names the fix: `DROP INDEX CONCURRENTLY episteme.<partition>_fts_idx;`, then build again.
+- **After a label index exists.** A load of a label whose text gives a `tsvector` over 1 MB fails at INSERT. A change of `fts_doc` needs every `_fts_idx` dropped and built again.
+- **Cost of common words.** `search_text` ranks only the first `search_scan` matches of each partition (default 5000) and adds the note `ranked within the first <N> matches of <source>`. The reader's `statement_timeout` is the second guard.
+
+#### 5.19.3 Reader MCPg instance
+
+`bash scripts/mcpg-episteme.sh episteme --reader` starts MCPg as `episteme_api_reader` with the password from `EPISTEME_API_READER_PASSWORD`. It forces `MCPG_ACCESS_MODE=restricted`, DDL off, ALTER SYSTEM off and no secondary database, whatever `.env` says. `--admin` and `--reader` together exit 2. Example entry (in `.mcp.json`, or in the user config):
+
+```json
+"mcpg-reader": { "command": "bash", "args": ["scripts/mcpg-episteme.sh", "episteme", "--reader"], "env": {} }
+```
+
+The existing instances are unchanged. Through the reader, call `episteme_api.<function>(...)` with `run_select`; every row carries `source`, `release_id` and `licence`. A `note` row explains a gap or a cut (`truncated: <n> of <total>`); a `missing` row names a source that is absent or not loaded.
+
+#### 5.19.4 Upkeep
+
+- **After a migration that adds an API function, or drops and recreates one:** apply the roles file again as superuser (step 2), then `api_settings sync`. `CREATE OR REPLACE` keeps owners and grants; a drop and create loses them.
+- **After an AACT load:** nothing (section 5.16).
+- **After any other rebuild of a table the functions read, or a change of `LOOKUP_SOURCE_SUBSETS`, an `EPISTEME_API_LIMIT_<FAMILY>` key or `EPISTEME_API_READER_STATEMENT_TIMEOUT_S`:** `api_settings sync`.
+- **After the pg tests on `episteme_test`:** the tests rebuild the schema and re-grant the owner's reads themselves; run `api_settings sync` before you use `episteme_test` through the reader.
+- **New functions for the pipeline:** the roles file revokes EXECUTE from PUBLIC on every function `episteme_sys_admin` creates (default privileges, all schemas). A future function for the pipeline needs an explicit `GRANT EXECUTE`.
+- **Never** apply the roles file during a load or while a FAERS generation is unfinished.
+- **After `graph --bulk`:** run `VACUUM (ANALYZE) episteme.article_mesh`. The index-only scans of the lookups need a set visibility map.
+- **After a bulk load into a large table:** run `ANALYZE` on it. Stale statistics made the planner walk the whole `articles_default_pmid_idx` for a `pmcid:` lookup (`articles_default`, 2026-11-24).
+- **Large tables never analyzed:** 98 large tables had no `ANALYZE` since the statistics reset (for example `article_cites_*`, `article_facets_*`, `id_map`). Run `ANALYZE` on them, one table at a time and with no load running. This step is not run yet.
+
+#### 5.19.5 Covering indexes on `article_mesh` (once)
+
+Migration 0016 and the design `docs/superpowers/specs/2026-11-24-api-layer-perf-design.md` need two covering indexes. Build each one under a temporary name, drop the old index, then rename the new one, all three statements in one transaction (`BEGIN` ... `COMMIT`). If the session stops before `COMMIT`, nothing changes: the old index stays and the temporary name does not exist, so you can run the block again. Do not use `CREATE INDEX CONCURRENTLY` here: it cannot run in a transaction. Before the swap, run `bash scripts/data/db/bulk_load_indexes.sh status` (section 4.6). It must exit 0 with no pending rebuild for group `pubmed_graph`. Do the steps as `episteme_sys_admin`, with no graph load running, and one index at a time. A database that has no old index needs only the `CREATE INDEX` statement, under the final name (`article_mesh_lower_name_idx` or `article_mesh_descriptor_ui_idx`). Do not run the `DROP` and `RENAME` statements there. Each build reads about 345 million rows. It blocks writes to `article_mesh`, not reads. Expect tens of minutes and tens of GB of space on E:.
+
+```sql
+BEGIN;
+CREATE INDEX article_mesh_lower_name_cov_idx ON episteme.article_mesh (lower(descriptor_name)) INCLUDE (descriptor_name, pmid);
+DROP INDEX episteme.article_mesh_lower_name_idx;
+ALTER INDEX episteme.article_mesh_lower_name_cov_idx RENAME TO article_mesh_lower_name_idx;
+COMMIT;
+```
+
+Then the same for `article_mesh_descriptor_ui_idx` with the columns `(descriptor_ui, pmid)`:
+
+```sql
+BEGIN;
+CREATE INDEX article_mesh_descriptor_ui_cov_idx ON episteme.article_mesh (descriptor_ui, pmid);
+DROP INDEX episteme.article_mesh_descriptor_ui_idx;
+ALTER INDEX episteme.article_mesh_descriptor_ui_cov_idx RENAME TO article_mesh_descriptor_ui_idx;
+COMMIT;
+```
+
+The partition indexes keep their generated names. Only the name of the parent index matters to `bulk_indexes`. After each index swap transaction, run `ANALYZE episteme.article_mesh` at once. A new expression index has no statistics until `ANALYZE` runs. In the 0016 rollout the planner had none for the new index, chose a parallel sequential scan, and one call took 227 s. At the end run `VACUUM (ANALYZE) episteme.article_mesh` (section 5.19.4).
+
+### 5.20 Question to standard terms (migration 0018, `question_mcp`)
+
+A reviewer asks a question in their own words: an acronym (`SJS`), a lay phrase (`heart attack`) or a description (`skin peeling after an antibiotic`). The feature translates the question into MeSH descriptors. The person confirms the terms. The search runs on the confirmed terms only. Every search result states the terms and the exact query text that it used. Design: `docs/superpowers/specs/2026-11-24-question-to-mesh-terms-design.md`; summary in `docs/13-graphrag-design.md` section 6.2.
+
+Parts:
+
+- **Tables** (migration 0018): `episteme.mesh_term` (the descriptor names and the entry terms of every concept, filled by the `mesh` graph phase) and `episteme.mesh_term_vec` (MedCPT vectors of the vocabulary, filled by `run_pipeline.sh mesh embed`).
+- **Functions** (migration 0018, schema `episteme_api`): `match_terms(p_question)` (exact step), `suggest_terms(p_vector, p_model_revision)` (MedCPT suggestions), `search_terms(p_descriptor_uis, p_sources)` (search on confirmed descriptors; repeatable, never partial).
+- **Models:** MedCPT, two encoders, revisions pinned in `config.py` (docs/02 section 2.8).
+- **MCP server:** `scripts/question-mcp.sh` starts `python -m episteme.reference.question_mcp` as `episteme_api_reader`. Tools: `translate_question` and `search_confirmed`.
+
+#### 5.20.1 Rollout (in this order; one heavy job at a time)
+
+Confirm `server_version` is `19.x` first (section 2.2). Do steps 1 to 3 on `episteme_test`, then on `episteme`. Run no graph load at the same time.
+
+1. **Migration 0018, alone.** Do not run the whole section 2.3 loop on a loaded database. Apply only `0018_question_terms`, as `episteme_sys_admin`, the same way as section 5.19.1 step 1:
+
+```bash
+PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; for f in 0018_question_terms; do PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -v ON_ERROR_STOP=1 -q -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -f "src/episteme/data/db/migrations/$f.sql" || exit 1; done; echo migrations-applied'
+```
+
+   Expect `migrations-applied`. The message `0018 needs the vector extension` means that pgvector is not in that database: run `scripts/data/db/install_extensions.sh` (section 2.1) first.
+2. **Roles file, as superuser.** Run `src/episteme/data/db/grants/0015_api_roles.sql` with the command of section 5.19.1 step 2. Do it after step 1 and before step 3. The roles file moves the new functions to `episteme_api_owner` and gives the reader EXECUTE on `match_terms`, `suggest_terms` and `search_terms`.
+3. **Settings sync.** Run it at once after step 2:
+
+```bash
+PGDATABASE=episteme_test .venv/Scripts/python.exe -m episteme.reference.api_settings sync
+```
+
+   Expect `api_settings sync: <n> sources, 20 limits` (`25 limits` once migration 0019 is applied: it adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`; `26 limits` once migration 0020 is applied: it adds `label_changes`). 0018 adds the families `match_ngram_max` (8, 8), `suggest` (10, 50) and `suggest_ef_search` (200, 200). The sync also applies the reads of the owner role: the grants file adds `mesh_term` and `mesh_term_vec`.
+
+#### 5.20.2 Model download (once)
+
+```bash
+.venv/Scripts/python.exe -m episteme.reference.medcpt download
+```
+
+The command downloads `ncbi/MedCPT-Query-Encoder` and `ncbi/MedCPT-Article-Encoder` at the revisions pinned in `config.py` into the Hugging Face cache (about 0.9 GB). Expect one line `downloaded <model>@<revision>` for each model. Do it once on each machine. No other step downloads a model: the encoders load from the cache only. When a model is not in the cache, the encoder stops with a message that names the model id, the download command and this section.
+
+`--model <name>` downloads another model of `TERM_MODELS` (default `medcpt`). The term-model bake-off (spec section 5.5) compares MedCPT with `bge_base` (`BAAI/bge-base-en-v1.5`, MIT). Run it after the rollout, alone, on `episteme`:
+
+1. Download the comparison model (once):
+
+```bash
+.venv/Scripts/python.exe -m episteme.reference.medcpt download --model bge_base
+```
+
+2. Run the bake-off. It compares the models with an exact inner product (no index) and writes `REPORT.md` to `--out`. It gets the vocabulary vectors of each model in one of two ways:
+
+   - **Stored vectors.** When `episteme.mesh_term_vec` holds vectors of the same model and revision for the current MeSH release, and they match `mesh_term` (the same number of rows and the same set of descriptors), the bake-off reads them from the table in chunks. It does not embed. The report shows `vocab_source: mesh_term_vec` and `vocab_embed_seconds: null`. This is the normal case for MedCPT. These vectors are fp16 (`halfvec`). Embedded vectors are fp32. The report says so. Keep this in mind when two models differ by a small margin.
+   - **Embedding.** In all other cases the bake-off embeds the vocabulary. The report shows `vocab_source: embedded` and, when the reason is a mismatch, `reuse_skipped_reason`. `REPORT.md` has a `vocab source` column for each model and a line `- <model>: reuse skipped: <reason>` under the table.
+
+   Embedding runs in parts of `--part-size` rows (default 20000). The bake-off saves each part when it finishes, as `<out>/<model>/<mesh_release>/<revision>.part-<NNNN>.npy` with `.ids.json`. When the run stops, start the same command again. It skips the parts that are on disk and encodes the others. If the vocabulary (row count or a hash of its texts) or `--part-size` changed, it deletes the parts and starts again. A part with a wrong size or type (for example, cut by a crash) is encoded again. After the last part, the bake-off joins the parts into `<revision>.npy`, `<revision>.ids.json` and `<revision>.meta.json` and deletes the part files. The folder name holds the MeSH release, so a new release never reuses old vectors. A run that finds the joined files does not read the vocabulary again, and it deletes any part files and plan file that remain in the folder. To force a rebuild, delete the folder `<out>/<model>/<mesh_release>`. A cache without `.meta.json` shows `vocab_embed_seconds: null`. The time of the first query encode is not counted (warm-up).
+
+```bash
+PGDATABASE=episteme .venv/Scripts/python.exe -m episteme.bench.term_model_bakeoff --models medcpt,bge_base --acceptance tests/reference/data/question_terms_acceptance.json --out D:/episteme/_runlogs/term_model_bakeoff --part-size 20000
+```
+
+   Record the top-10 hit rates by kind and the times in the drift log. A model switch is not only a config change: see the drift log (model name in `question_mcp`, `embed_mesh` and the acceptance script).
+
+#### 5.20.3 Fill the vocabulary tables
+
+1. **MeSH terms.** Run the `mesh` graph phase. It fills `episteme.mesh_term` from the descriptor file (desc2026), together with `mesh_tree`, `mesh_hierarchy` and `mesh_qualifier`. Set `EPISTEME_RAW_ROOT`: without it, the phase looks in `./01_raw` and finds no file.
+
+```bash
+PGDATABASE=episteme_test EPISTEME_RAW_ROOT=D:/episteme/01_raw bash scripts/data/run_pipeline.sh mesh graph
+```
+
+   Check: `SELECT count(*), min(mesh_release), max(mesh_release) FROM episteme.mesh_term;` Expect more than 200,000 rows and one release (`2026`).
+   Check the `term_norm` parity over the full vocabulary (the Python rule wrote the column; the SQL rule reads questions): `SELECT count(*) FROM episteme.mesh_term WHERE term_norm <> episteme_api_internal.term_norm(term);` Expect `0`. Any other number: stop and report it.
+2. **Trial embed on `episteme_test`.** Embed 2,000 descriptors. Record the time. The sample gate has no rule for `embed`: use `--limit`, not `--sample`. `run_pipeline.sh mesh all` does not run `embed`.
+
+```bash
+time PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh mesh embed --limit 2000 2>&1 | tee D:/episteme/_runlogs/mesh_embed_trial.log
+```
+
+   Expect `done: release=2026 embedded=2000 ...`. The embed reads the scope note of each descriptor from `article_body` (source `mesh`). When `episteme_test` has no `mesh` rows there, the texts are shorter and the trial is faster than the full run. Use the time for each descriptor to estimate the full run (about 31,000 descriptors).
+   **Warning.** Use `--limit` only on `episteme_test`. On `episteme`, a limited or stopped embed leaves a part of the vocabulary without vectors, and `suggest_terms` then proposes only from that part. Do not use the suggestions until the coverage check of step 5 passes.
+3. **Full embed.** Run it alone, first on `episteme_test`, then on `episteme`. A stopped run continues when you start it again: it skips the descriptors that already have vectors of the same release and model revision.
+
+```bash
+PGDATABASE=episteme bash scripts/data/run_pipeline.sh mesh embed 2>&1 | tee D:/episteme/_runlogs/mesh_embed.log
+```
+
+   Before the `episteme` run, do step 1 on `episteme` (`PGDATABASE=episteme`). The embed does not start while `mesh_term` holds more than one release.
+4. **Statistics.** Run `ANALYZE episteme.mesh_term, episteme.mesh_term_vec;` as `episteme_sys_admin` right after the fill, on each database.
+5. **Coverage check.** The last `done:` line of the full run gives `skipped_done + embedded`. It must equal the descriptor count. Check it in the database too (as `episteme_sys_admin`):
+
+```sql
+SELECT (SELECT count(DISTINCT descriptor_ui) FROM episteme.mesh_term WHERE term_kind = 'name') AS descriptors,
+       (SELECT count(DISTINCT descriptor_ui) FROM episteme.mesh_term_vec) AS embedded;
+```
+
+   Pass: the two numbers are equal. When `embedded` is smaller, run `mesh embed` again (it continues) and do not use the suggestions until the check passes.
+
+Tunables (names only): `EPISTEME_MEDCPT_THREADS` (torch threads) and `EPISTEME_MEDCPT_BATCH` (texts per encoder batch). `--batch N` sets the descriptors per transaction for one run.
+
+A new MeSH release: do step 1, then steps 3 and 4. The embed first deletes the vectors of the old release or of another model revision. Until the new embed is done, `suggest_terms` returns the note `vocabulary vectors are from MeSH <a>, terms are from MeSH <b>; run mesh embed` and no suggestions.
+
+#### 5.20.4 MCP client configuration
+
+`scripts/question-mcp.sh [episteme|episteme_test]` (default `episteme`) reads `.env`, needs `EPISTEME_API_READER_PASSWORD`, and starts the server on stdio as `episteme_api_reader`. Example entry (in `.mcp.json`, or in the user config):
+
+```json
+"episteme-question": { "command": "bash", "args": ["C:/Users/<you>/GitHub/Episteme/scripts/question-mcp.sh", "episteme"], "env": {} }
+```
+
+Use the absolute path of `scripts/question-mcp.sh`. A relative path works only when the MCP host starts the server from the repository root.
+
+- **Search log.** Each `translate_question` call and each `search_confirmed` call adds one JSON line to `<EPISTEME_QUESTION_LOG_DIR>/question-<YYYY-MM-DD>.jsonl` (UTC date; default directory `<data root>/_question_log`). The log is the record that the person accepted the terms. Keep it.
+- **Confirm first.** `search_confirmed` asks the person through an MCP elicitation form: the person ticks the terms to accept. The agent cannot give a term list. This control works only when the MCP host shows the form to the person. Use a host that shows elicitation forms to the person and does not answer them itself.
+- **Confirm first covers `question_mcp` only.** A client that calls `search_terms` directly through the reader MCPg instance (section 5.19.3) gets no confirmation form and writes no search log line. Only `search_confirmed` gives the confirm-first record.
+- **No elicitation.** When the client does not support elicitation, `search_confirmed` runs no search and returns the status `no_elicitation`. The other statuses are `searched`, `not_run`, `declined`, `cancelled`, `nothing_accepted`, `unknown_confirmation` and `stale_confirmation`.
+- **`not_run`.** A search call did not finish in the time budget (`not run:` from `search_terms`, `partial:` from `literature_by_mesh`). The tool drops the rows of that call and keeps its notes in `provenance.search_notes` (each with `via`, the call that gave it). Search again with fewer terms.
+- **`stale_confirmation`.** The MeSH release changed after `translate_question`. No search runs. Call `translate_question` again.
+- **Years.** `from_year` and `to_year` apply to `literature_by_mesh` only (`provenance.years_apply_to`). `search_terms` has no year filter.
+- **Basis.** Each MedCPT suggestion shows its model, its model revision (the document-side revision of the stored vectors), its score and the MeSH release, in the result, in the form and in the log.
+- **Restart.** The proposals stay in memory only. After a restart, an old `confirmation_id` gives `unknown_confirmation`: call `translate_question` again.
+- **Reader MCPg instance.** The reader MCPg instance (section 5.19.3) can also call `match_terms` and `search_terms`. It cannot embed a question, so it cannot give `suggest_terms` a useful vector.
+
+#### 5.20.5 Acceptance
+
+Do this on `episteme` after the full embed and the `ANALYZE`. Run it alone.
+
+1. **Index check.** The reader has no USAGE on schema `episteme`, so run this as `episteme_sys_admin` (admin MCPg instance or psql). The probe is a stored vector. The limit is 40 (4 times the `suggest` default), as in `suggest_terms`:
+
+```sql
+SET hnsw.ef_search = 200;
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT v.descriptor_ui
+  FROM episteme.mesh_term_vec v
+ ORDER BY v.embedding <#> (SELECT w.embedding FROM episteme.mesh_term_vec w LIMIT 1)
+ LIMIT 40;
+```
+
+   Pass: the plan shows `Index Scan using mesh_term_vec_hnsw_idx`. A `Seq Scan` with a `Sort` is a miss: report it.
+2. **Acceptance script.** `scripts/ops/question_terms_acceptance.py` runs `translate_question` for each question of `tests/reference/data/question_terms_acceptance.json`, through the reader, with the same code as the MCP server: `match_terms`, then the MedCPT query encoder and `suggest_terms` only when words stay unmatched. It runs no search. It needs `EPISTEME_API_READER_PASSWORD` and the models of section 5.20.2.
+
+```bash
+PGDATABASE=episteme .venv/Scripts/python.exe scripts/ops/question_terms_acceptance.py --out D:/episteme/_runlogs/question_terms_acceptance.json
+```
+
+   It prints one line for each question (`exact=Y|N top10=Y|N <seconds>`), the hit counts by kind (acronym, lay, description) and the times. It writes the JSON report to `--out`, and its own search log to `<out dir>/question_log` (not to the log of the server). Exit 0 when the report is written; exit 2 when the reader password is not set.
+   - Exact hit: every expected descriptor is among the exact terms.
+   - Top-10 hit: every expected descriptor is among the exact terms and the first 10 suggestions.
+   - Time: one `translate_question` call after one warm-up call. Target: less than 5 s warm. The report gives the cold call and the model load separately.
+   - A line `note: model revision ... does not match the stored vectors` means that the vectors come from another model revision: run `mesh embed` again.
+3. **Confirmed search.** Use the MCP server in a client that shows elicitation forms. Do these checks and record the time of each `search_confirmed` call:
+   - Accept the terms of 3 questions (one of each kind). Each result gives `status: searched` and one note `terms used: <UI> <name>; query: <tsquery>` for each accepted descriptor. Pass: no timeout (the 0017 time budget applies).
+   - Do one of these searches again with the same terms. Pass: the same rows and the same query text. Do the same for one broad descriptor that gives a `capped:` note (for example `D009369`, Neoplasms).
+   - Decline once and cancel once. Pass: `declined` and `cancelled`, no rows, and one `confirm` line in the search log for each.
+4. Record the hit counts, the times and every miss in the drift log (`docs/project-incubation-baseline.md`).
+
+### 5.21 Passage search (migration 0019, pg_textsearch, `search_passages`)
+
+A reviewer asks for the passages of full-text articles that answer a question. The feature uses the MeSH terms that the person confirmed (section 5.20). It reads the passages of PMC articles (`episteme.article_passage`) and the abstracts of PubMed records. BM25 (extension `pg_textsearch`) finds the candidates. The MedCPT cross-encoder re-ranks the top candidates. Design: `docs/superpowers/specs/2026-11-26-passage-search-design.md`. As built: `docs/13-graphrag-design.md` section 6.3.
+
+Parts:
+
+- **Table** (migration 0019): `episteme.article_passage`, filled by `pmc passages` (section 5.1).
+- **Functions** (migration 0019, schema `episteme_api`): `search_passages(p_descriptor_uis, p_include_narrower)` and `article_passages(p_article_id)`. Helpers in `episteme_api_internal`: `abstract_doc`, `descriptor_term_queries`, `descriptor_tsquery`, `bm25_chunks`. Migration 0019 also replaces `search_terms` (same rows; the `terms used` note has no space before the `;` when a descriptor has no name row).
+- **Indexes** (operator step, not in the migration): `article_passage_bm25_idx` and `article_body_pubmed_abstract_bm25_idx`, built by `python -m episteme.data.db.bm25_index`.
+- **MCP tool:** `search_passages(confirmation_id, include_narrower, max_articles)` in `question_mcp` (section 5.20.4). It uses the terms that the person confirmed with `search_confirmed`. It starts no new confirmation.
+
+#### 5.21.1 Build pg_textsearch on Windows (once)
+
+pg_textsearch 1.6.0 has no Windows build. The `pg19-amd64` asset of the release is a Linux `.deb`. Build from the source tag. Two build faults need a local fix:
+
+1. MSVC needs `CL=/std:c17`.
+2. The `Makefile.win` of the tag misses 6 objects: `build_merge`, `boolean`, `rls`, `graph_snapshot`, `compaction_job` and `injection`. Apply the patch `D:/episteme/_installers/pg_textsearch/makefile-win-objs.patch` (the object list comes from the Unix `Makefile`).
+
+Build (verified on 2026-11-27): open a `cmd` window, run `vcvars64.bat` of Visual Studio 2022 Build Tools, then:
+
+```bat
+set "CL=/std:c17"
+set "PGROOT=C:\PostgreSQL\19.0\pgsql"
+cd <the pg_textsearch source folder>
+nmake /nologo /F Makefile.win all
+```
+
+Do not use `nmake install`. Install by hand (section 5.21.2 step 1).
+
+Report the two build faults to the upstream project later. Do not post them from this repository.
+
+#### 5.21.2 Install and load (superuser; the server restarts)
+
+1. **Install without overwrite.** Copy `pg_textsearch.dll` to `<PGROOT>\lib`. Copy `pg_textsearch.control` and `sql\pg_textsearch--*.sql` to `<PGROOT>\share\extension`. Use a copy that does not replace an existing file. The folders hold other extensions. Run the copy in Git Bash (`cp -n <files> <folder>`): the `cmd` window of section 5.21.1 has no `cp`. In `cmd`, use `robocopy <src> <dst> <files> /XC /XN /XO` instead.
+   - On an extension upgrade, compare the versions first (`pg_textsearch.control`, and `SELECT extversion FROM pg_extension`). `cp -n` silently keeps an old DLL, so a new build is not installed until you delete the old file.
+2. **Read the preload list.** Run `SHOW shared_preload_libraries;`. Write down every entry.
+3. **Set the preload list.** Copy every entry of step 2 into the new list. Add `pg_textsearch`. Use the list form (the example shows `pg_stat_statements` only):
+
+   ```sql
+   ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements', 'pg_textsearch';
+   ```
+
+   Warning: a single quoted string `'pg_stat_statements,pg_textsearch'` is one library name. The server then does not start. A library that you drop from the list breaks the server or a feature.
+4. **Restart** the server. Check the log: no error for `pg_textsearch`.
+5. **Check the schema of the extension.** The extension goes to schema `public`. Check that `public` is not writable by roles outside the owner group (the PG 19 default): `SELECT has_schema_privilege('PUBLIC', 'public', 'CREATE');` must return `false`. The extension functions and operators are called with `OPERATOR(public.<@>)`, so a writable schema would let another role place a look-alike there. This project keeps the extension in `public` and relies on the PG 19 default. If the check returns `true`, run `REVOKE CREATE ON SCHEMA public FROM PUBLIC;` or create the extension in a dedicated schema (`CREATE EXTENSION pg_textsearch SCHEMA <name>`; the migration finds the schema from `pg_extension`).
+6. **Create the extension in each database**, as superuser: `CREATE EXTENSION pg_textsearch;` in `episteme_test` (done 2026-11-27) and in `episteme` (not yet). `src/episteme/data/db/extensions.sql` also runs it, but only when a superuser runs the file and the library is preloaded; otherwise it prints a notice and skips it.
+
+#### 5.21.3 Migration 0019
+
+Confirm `server_version` is `19.x` first (section 2.2). Apply `0019_passages` alone, as `episteme_sys_admin`, the way section 5.20.1 step 1 does for 0018. It is not part of the section 2.3 loop. The file stops with `0019 needs the pg_textsearch extension` when the extension is absent. It is idempotent and light: the table is empty until `pmc passages` fills it.
+
+Then run the roles file as superuser and `api_settings sync` (section 5.19.1) on each database (`episteme_test` and `episteme`). Expect `25 limits`: 0019 adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`.
+
+- Run `api_settings sync` after every rebuild of a `pubmed` partition. A rebuilt partition loses its column grants.
+- A rebuilt `pubmed` partition also loses `article_body_pubmed_abstract_bm25_idx`. After the rebuild, run `python -m episteme.data.db.bm25_index build --target pubmed_abstracts` (section 5.21.5).
+- The `pg` tests reset `episteme_test`: the acceptance set is lost. Seed it again after a `pg` test run (section 5.21.7).
+
+#### 5.21.4 Passages: sample first, then the full run
+
+1. **Sample, on `episteme_test`:**
+
+   ```bash
+   PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh pmc passages --max-files 200
+   ```
+
+   `run_pipeline.sh pmc passages --max-files 200` reads only the first 200 files, so it does not cover all buckets. Before the full run, run the sample directly: `PGDATABASE=episteme_test python -m episteme.data.pmc.load_passages --sample`. It spreads over the buckets and includes the largest file.
+
+   Result of 2026-11-27: 6 buckets, 201 articles, 5,438 passages (average 120 words, largest 300), 0 failed files, 2,706 s. Nearly all of the time is the discovery of the 935,604 raw files. Each run and each resume pays it.
+2. **Full run, on `episteme`, later.** It waits for the delete of the old cluster `E:\pgdata` (about 800 GB). The owner deletes it on the machine. Run `pmc passages` alone, as one heavy job. The estimate from the sample is 27 to 41 passages per article: about 25 to 38 million passages for 935k PMC articles. The stage is restartable by bucket marker (section 5.1).
+3. **After the run:** `ANALYZE episteme.article_passage`. Then build the passage index (section 5.21.5).
+
+#### 5.21.5 BM25 index builds
+
+Run one build at a time, on a quiet database, as `episteme_sys_admin`. Without `--yes`, the tool checks and prints the plan only.
+
+```bash
+PGDATABASE=episteme_test python -m episteme.data.db.bm25_index status
+PGDATABASE=episteme_test python -m episteme.data.db.bm25_index build --target passages --data-dir E:/pgdata19
+PGDATABASE=episteme_test python -m episteme.data.db.bm25_index build --target passages --data-dir E:/pgdata19 --yes
+PGDATABASE=episteme_test python -m episteme.data.db.bm25_index build --target pubmed_abstracts --data-dir E:/pgdata19 --yes
+```
+
+- Targets and index names: `passages` gives `episteme.article_passage_bm25_idx`; `pubmed_abstracts` gives `episteme.article_body_pubmed_abstract_bm25_idx`. Both use `WITH (text_config='english')`.
+- The build is `CREATE INDEX CONCURRENTLY` by default. `--no-concurrently` makes a plain build that blocks writes. `--force` builds although other statements run.
+- The tool needs free space of 2 times the table size on the disk of the server. As `episteme_sys_admin` it cannot read `data_directory` (the server raises `permission denied`): the tool catches this, rolls back and asks for `--data-dir`. Pass `--data-dir E:/pgdata19`.
+- Memory for the build: `EPISTEME_BM25_MAINTENANCE_WORK_MEM` (default `1GB`). Lock wait: `EPISTEME_FTS_LOCK_TIMEOUT_S`.
+- A build that stops leaves an INVALID index. `status` shows it. Drop it, then build again.
+- Run `ANALYZE` on the table after a build.
+
+**Plan check (once per tier, after the build).** Run `EXPLAIN (ANALYZE, BUFFERS)` on one chunk query of each tier, as `episteme_sys_admin`. `<ext>` is the schema of the extension (`public`). Take `<chunk>` and `<rank text>` from a real call (the provenance of `search_passages` names the query text). Use `<passage_scan>` from `api_settings` (default 2000).
+
+Passage tier:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT p.article_id, p.ord
+  FROM episteme.article_passage p
+ WHERE p.text @@ '<chunk>'::tsquery
+ ORDER BY p.text OPERATOR(<ext>.<@>) <ext>.to_bm25query('<rank text>', 'episteme.article_passage_bm25_idx'),
+          p.article_id COLLATE "C", p.ord
+ LIMIT <passage_scan>;
+```
+
+Abstract tier:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT b.article_id
+  FROM episteme.article_body b
+ WHERE b.source = 'pubmed'
+   AND episteme_api_internal.abstract_doc(b.title, b.abstract) @@ '<chunk>'::tsquery
+ ORDER BY episteme_api_internal.abstract_doc(b.title, b.abstract)
+          OPERATOR(<ext>.<@>) <ext>.to_bm25query('<rank text>', 'episteme.article_body_pubmed_abstract_bm25_idx'),
+          b.article_id COLLATE "C"
+ LIMIT <passage_scan>;
+```
+
+Run both in a session with `SET default_text_search_config = 'pg_catalog.english';` (the function sets it too).
+
+A good plan shows:
+
+- `Index Scan using article_passage_bm25_idx` (or `article_body_pubmed_abstract_bm25_idx`). A `Seq Scan` is a failure: the table is read in full.
+- An `Incremental Sort` above the scan is normal. The `ORDER BY` has the tie-breakers `article_id` and `ord`, which the index does not give.
+- The top-k seed of pg_textsearch attaches only when the `Limit` node sits directly over the `Index Scan` (`src/planner/hooks.c:3182` of the extension). With the `Incremental Sort` in between, the plan still uses the index but reads more entries. Compare the `Rows Removed` and buffer counts to the time limit below.
+- A time well under the 30 s reader timeout.
+
+Sizes and times from the acceptance set on `episteme_test` (307,708 passages; 129,523 PubMed abstracts): passage index 77 MB in 38 s; abstract index 57 MB in 33 s. The trial on 728,563 PubMed title and abstracts: BM25 331 MB in 200 s, against 304 MB in 160 s for the GIN index. Estimates for the full build: passage index 6 to 10 GB; PubMed abstract index about 18 GB (40 million rows).
+
+A BM25 index path is off for a `tsquery` with more than 64 exact operands (pg_textsearch limit, `TP_BOOLEAN_MAX_EXACT_OPERANDS`). The planner then reads the whole table (33 s on 308k passages). `search_passages` splits the query into chunks of at most 64 operands (`bm25_chunks`). The result is the same.
+
+#### 5.21.6 Cross-encoder download (once)
+
+```bash
+python -m episteme.reference.medcpt download --model cross
+```
+
+It downloads `ncbi/MedCPT-Cross-Encoder` at the pinned revision `71caf65d4927987813984f54c284405a13fcca49` into the Hugging Face cache. This is the only call that downloads it. The server loads it from the cache only, with no contact to the Hub. The model loads on the first `search_passages` call. The load time is not part of the re-rank budget: warm the server with one call before a timed run.
+
+#### 5.21.7 Acceptance
+
+Seed the acceptance set on `episteme_test` with `D:/episteme/_runlogs/stage36-passage-accept/run.sh` (about 2 hours; read-only on `episteme`). Then run:
+
+```bash
+PGDATABASE=episteme_test python -m episteme.bench.passage_acceptance --out D:/episteme/_runlogs/stage36-passage-accept/full
+```
+
+It runs the 41 questions of `tests/reference/data/question_terms_acceptance.json` with their expected descriptors as the confirmed terms, each twice. It writes `sheet.md` (top 3 articles with the top passage and its section path, for the owner) and `results.json` (times, counts, `reranked`, `repeat_ok`).
+
+Result of 2026-11-27, on the seeded set (48 descriptors; 7,537 PMC articles with 307,708 passages; 129,523 PubMed abstracts):
+
+- 41 of 41 searched, 41 of 41 re-ranked, 41 of 41 identical on repeat, 0 without articles.
+- Whole call: median 8.4 s, p90 11.7 s, maximum 16.9 s. SQL: median 1.5 s, maximum 6.3 s. Re-rank: median 6.8 s, maximum 8.9 s.
+- Spot check: Stevens-Johnson syndrome and toxic epidermal necrolysis after allopurinol, and drug-induced liver injury: the top passages are on topic, with section paths. One raw table passage ranked third for "MI with ibuprofen". Open owner question: do table passages get a lower weight?
+- Sheet: `D:/episteme/_runlogs/stage36-passage-accept/full/sheet.md`.
+
+The acceptance above ran on 308k passages. Before `search_passages` goes live on `episteme` (25 to 38 million passages and 40 million abstracts), repeat it at full scale: whole-call latency under the 30 s reader timeout, the rate of `capped:` notes, and the `EXPLAIN` check of section 5.21.5. This gate is in the drift log (`docs/project-incubation-baseline.md`, entry 2026-11-26).
+
+#### 5.21.8 Settings
+
+| Key | Default | Meaning |
+|---|---|---|
+| `EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS` | 20, 300 | Words per passage (section 5.1) |
+| `EPISTEME_RERANK_MAX` | 10 | BM25 candidates that the cross-encoder scores, for each tier. The rest of the tier keeps the BM25 order |
+| `EPISTEME_RERANK_MAX_TOKENS` | 256 | Token length of one (question, passage) pair |
+| `EPISTEME_RERANK_QUESTION_MAX_TOKENS` | 64 | Token length of the question side of a pair. At most `EPISTEME_RERANK_MAX_TOKENS` minus 16 |
+| `EPISTEME_RERANK_BUDGET_MS` | 8000 | Time for the re-rank of both tiers. A batch that would start after it gives the BM25 order for the whole result and the note `not reranked: budget` |
+| `EPISTEME_TABLE_PASSAGE_WEIGHT` | 0.5 | Weight of a raw table passage (`kind` `table`; captions keep 1), 0 < w <= 1. The ordering multiplies the BM25 score, and the sigmoid of the cross-encoder score, by it. Another value stops the server. Owner decision 2026-11-30 |
+| `EPISTEME_BM25_MAINTENANCE_WORK_MEM` | `1GB` | `maintenance_work_mem` of a BM25 build |
+| `EPISTEME_API_LIMIT_BM25_CANDIDATES`, `..._PASSAGE_SCAN`, `..._PASSAGES_PER_ARTICLE`, `..._MAX_ARTICLES`, `..._NARROWER_MAX` | `200,1000`, `2000,10000`, `3,10`, `20,100`, `50,200` | Result limits as `<default>,<max>` (`api_settings sync`) |
+
+The re-rank budget is checked before each batch. It never cuts a running batch. 20 pairs are less than `medcpt_batch` (32), so they are one batch: the check runs once, before it, and a batch that starts in time runs to its end (a re-rank of 8.9 s against the 8 s budget was measured).
+
+`EPISTEME_RERANK_QUESTION_MAX_TOKENS` (default 64) cuts the question side of each pair, so a long question cannot fill the pair. The passage side keeps the rest. The question limit must be at most `EPISTEME_RERANK_MAX_TOKENS` minus 16: a pair also holds special tokens, and the cut question can re-tokenize to a longer text. The server refuses to start otherwise. With the default 64, `EPISTEME_RERANK_MAX_TOKENS` must be 80 or more. To set `EPISTEME_RERANK_MAX_TOKENS` below 80, lower `EPISTEME_RERANK_QUESTION_MAX_TOKENS` too. The provenance of the result says `question_truncated: true` when the cut applied.
+
+Why 10 and 256: the cross-encoder runs at 2.0 pairs/s at 512 tokens, 2.9 at 256 and 6.0 at 128 on the laptop CPU (i7-10510U, 4 threads). Int8 dynamic quantization gave 4.4 pairs/s at 256 tokens, but only 8 of the top 10 stayed the same. It is not used. Raise `EPISTEME_RERANK_MAX` and `EPISTEME_RERANK_MAX_TOKENS` on faster hardware.
+
+#### 5.21.9 Use
+
+- Call `translate_question`, then `search_confirmed` (the person ticks the terms), then `search_passages` with the same `confirmation_id`. A `confirmation_id` that was never confirmed, or that the server forgot after a restart, gives the status `not_confirmed` and no database call. A new MeSH release gives `stale_confirmation`.
+- `include_narrower` (default false) adds the narrower descriptors of `mesh_tree` to each confirmed descriptor. At most `narrower_max` are added in all.
+- Each result states the descriptors, the query text, the data release, the index names, the cross-encoder model and revision, the settings and the notes. The same terms on the same data give the same result.
+- The reader MCPg instance can call `episteme_api.search_passages` and `article_passages` directly. It has no re-rank and no confirmation: the result is in BM25 order.
+- Full context: `article_passages(article_id)` returns the whole article in reading order with the section path of each passage.
+
+### 5.22 Label change history (migration 0020, `dailymed snapshot`, `label_changes`)
+
+PBRER section 4 must name the label sections that changed in the reporting interval. The DailyMed tables keep only the newest label per `setId`. The snapshot step keeps a light history from now on: one fingerprint (a sha256) per label section, per DailyMed release. No section text is kept. Design: `docs/superpowers/specs/2026-11-30-label-history-design.md`. As built: `docs/13-graphrag-design.md` sections 3.2 and 7.
+
+Parts:
+
+- **Tables** (migration 0020): `episteme.label_section_release` (one row per section per release) and `episteme.label_release` (one row per label per release: SPL version, effective date, UNIIs). Both are list-partitioned by release. The partitions are `label_section_release_<yyyymmdd>` and `label_release_<yyyymmdd>`.
+- **Step:** `dailymed snapshot` (`python -m episteme.data.dailymed.snapshot`). It is a heavy stage: it takes the heavy lock.
+- **Functions** (migration 0020): `episteme_api_internal.label_changes` (complete; the Python lookup calls it) and `episteme_api.label_changes(p_substance_key, p_from, p_to)` (public, capped). Helper: `episteme_api_internal.dmy_date`.
+- **Result limit:** family `label_changes`, default 200, maximum 2000 (`EPISTEME_API_LIMIT_LABEL_CHANGES`).
+
+#### 5.22.1 Migration 0020
+
+1. Confirm `server_version` is `19.x` (section 2.2).
+2. Apply `0020_label_history` alone, as `episteme_sys_admin`, the way section 5.21.3 does for 0019. It is not part of the section 2.3 loop. It is idempotent and light.
+3. Run the roles file `grants/0015_api_roles.sql` as superuser. The reader can execute the new public function only after it.
+4. Run `python -m episteme.reference.api_settings sync` on `episteme_test`. Expect `26 limits`: 0020 adds `label_changes`.
+5. Run the same sync on `episteme`. The API owner reads `label_section_release` and `label_release` only after the sync.
+
+#### 5.22.2 The first snapshot
+
+History starts with the first snapshot. Changes before it are not determinable.
+
+Labels that were loaded before this change have no `effective_date` in `book_meta` until a new extract and load rewrites them. Their rows keep `effective_date` NULL. A changed row of such a label has no `effective before the period` flag.
+
+1. Run the DailyMed load first (section 5.8). The snapshot refuses an incomplete load.
+2. Set `EPISTEME_RAW_ROOT` (for example `D:/episteme/01_raw`) and, if needed, `EPISTEME_PROCESSED_ROOT` (default `./02_processed`). The step reads the raw zips and the extract and load records of the processed root.
+3. Run the snapshot through the pipeline wrapper. The wrapper loads `.env`, needs `EPISTEME_ACTOR` and takes the heavy lock. The step finds the release id itself (the rule is in section 5.22.3):
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh dailymed snapshot
+```
+
+4. Give `--release-id YYYY-MM-DD` only when the step stops with `the release date cannot be read from the name; use --release-id` (a zip with no date in its name). Then use the date of the newest raw input that the load used.
+5. The open item "dailymed bad zip" (a DailyMed zip that the extract could not read) can make the first completeness check refuse: the cause names the failed input. Fix it and load again. If the cause is known and accepted, run `PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh dailymed snapshot --force --reason "<why>"`. This writes a `force_override` audit row with the causes in the same transaction. The labels that the failed input holds are missing from this release, and the next release shows them as added.
+6. Expect the last line `done release_id=<date> partition=label_section_release_<yyyymmdd> rows=<n> labels=<n> replaced=False`. `rows` equals the number of DailyMed rows in `label_section`. `labels` equals the number of DailyMed labels.
+7. Check `SELECT release_id, rows, status, is_latest FROM episteme.reg_release WHERE dataset = 'dailymed_sections'`. Expect one row with `loaded` and `is_latest` true.
+8. The step runs `ANALYZE` on the two new partitions after the commit. Run `ANALYZE` by hand only if it prints `WARNING: ANALYZE ... failed`.
+9. Do the same on `episteme` (without `PGDATABASE=episteme_test`).
+
+Size per release: about 0.35 GB for the sections, plus a small label table (about 140,000 rows). These are estimates from the design. Record the real size after the first run.
+
+#### 5.22.3 After every DailyMed load
+
+Run this after every DailyMed load, monthly or daily:
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh dailymed snapshot
+```
+
+The step needs no argument. It does this:
+
+- It connects as the table owner (`episteme_sys_admin`, password key `EPISTEME_SYS_ADMIN_PASSWORD`). `ATTACH PARTITION` and `TRUNCATE` need that role.
+- It takes the release id from the raw zips that the extract reads. A monthly zip `dm_spl_monthly_update_<mon><yyyy>.zip` dates to the last day of that month. A daily zip `dm_spl_daily_update_<mmddyyyy>.zip` dates to its own date. A full release zip `dm_spl_release_*` has no date in its name, so it dates to its file modification time (UTC date), which is the download date. The release id is the newest of these dates. A zip with no date in its name (a weekly update) stops the run: give `--release-id`.
+- It writes the two partitions, the `reg_release` row (`dataset = 'dailymed_sections'`, `status = 'loaded'`, `is_latest` true for the newest only) and a `load_commit` audit row in one transaction.
+- A re-run for the same release id replaces that partition only. When a newer release is kept, a re-run is refused: reports may cite the snapshot that it would replace. `--force --reason` overrides it (audited); the newer release stays `is_latest`.
+- It reads in one `REPEATABLE READ` transaction, in pages of `EPISTEME_DAILYMED_SNAPSHOT_BATCH_LABELS` labels (default 1000).
+- **Locks.** A new release partition is first a standalone table. The step fills it and then attaches it (`ATTACH PARTITION`) at the end of the same transaction. The attach takes `SHARE UPDATE EXCLUSIVE` on the parent table, so `label_changes` calls go on during the whole run. A re-run of an existing release empties its partition (`TRUNCATE`) and fills it again: calls that read that release wait until the commit.
+
+**Refusals.** Each refusal exits 1 and prints the cause. Nothing is written.
+
+| Refusal | What to do |
+|---|---|
+| The release id is older than the newest kept release, and it is not kept | No override. Snapshots are taken in load order. Check the release id |
+| A re-run of a kept release while a newer release is kept | Reports may cite the old snapshot. Re-run it only with a reason: `run_pipeline.sh dailymed snapshot --release-id <date> --force --reason "<why>"` (a `force_override` row) |
+| The last extract or load is incomplete: a failed or held bucket or part, a failed label that is not an accepted discarded setId, a staging shard with no load marker, parts that wait to be retired, or a raw zip newer than the last extract | Fix the cause and load again. Or run `run_pipeline.sh dailymed snapshot --force --reason "<why>"` (audited: a `force_override` row in the same transaction). A partial load shows its missing labels as removed, so use `--force` only with a reason you can defend |
+| A label has no usable `version`, or its `effective_date` is not `YYYY-MM-DD` | Check the label named in the message |
+| A count check fails (rows or UNIIs written differ from the rows read) | The transaction rolls back. Run the step again. Report a repeat |
+
+The 6 setIds that the owner discarded (section 5.8) never count as an incomplete load.
+
+#### 5.22.4 Safety sections
+
+`label_changes` marks a change in a safety section (`safety_section`). A subsection is a safety section when the nearest section that holds it (itself included) has a safety code: a warnings and precautions subsection such as `5.3 Hepatotoxicity` is coded `42229-5`, and it is a safety section because of its parent `43685-7`. The snapshot stores that code in `label_section_release.safety_loinc`. The list is `LABEL_SAFETY_LOINC` in `src/episteme/config.py` (a policy, no environment key):
+
+| Code | Section |
+|---|---|
+| `34066-1` | Boxed warning |
+| `34070-3` | Contraindications |
+| `43685-7` | Warnings and precautions |
+| `34071-1` | Warnings |
+| `42232-9` | Precautions |
+| `34084-4` | Adverse reactions |
+| `34073-7` | Drug interactions |
+| `43684-0` | Use in specific populations |
+
+Confirm each code against the loaded data once. Run this query:
+
+```sql
+SELECT loinc_code, count(*), min(title)
+FROM episteme.label_section
+WHERE article_id LIKE 'dailymed:%'
+  AND loinc_code IN ('34066-1','34070-3','43685-7','34071-1','42232-9','34084-4','34073-7','43684-0')
+GROUP BY 1;
+```
+
+Expect eight rows. A code with no rows means that the list does not match the data. Report it before the first report.
+
+#### 5.22.5 The next DailyMed extract
+
+The sample gate hash of `dailymed` covers the import closure of the extract. `spl.py` and `extract_dailymed.py` changed (the SPL `effective_date`), so the old pass is not valid. The next DailyMed `extract` needs a new `--sample` pass (section 4.9):
+
+```bash
+PGDATABASE_SECONDARY=episteme_test bash scripts/data/run_pipeline.sh dailymed extract --sample
+```
+
+Then run the full extract and load (section 5.8), then the snapshot (section 5.22.3). Labels that this load rewrites get their `effective_date`.
+
+#### 5.22.6 How `label_changes` works
+
+- **Releases.** The base release is the newest kept release on or before `p_from`. The end release is the newest kept release on or before `p_to`. If no kept release is on or before `p_from`, the base is the first kept release and the note is `history starts <date>; changes before it are not determinable`. If no kept release is on or before `p_to`, there is no US comparison and the note is `US: no release on or before <p_to>`. If base and end are the same release, the note is `one release only in the period` and no US rows come back. If the end release is older than `p_to`, the note is `changes after <end> up to <p_to> are not covered` (also with one release). If the newest kept release is older than `p_to`, the note is `history ends <date>`.
+- **Change rule** (stated in every result): `changed = different sha256 of the whitespace-normalised section text, its own heading number left out`. Whitespace runs become one space, the text is trimmed, case and punctuation stay. When the text starts with the section's own heading, the heading's leading number (`5.3`) is not hashed. The hash covers the section's own text: its span without the spans of its child sections. A change in a subsection is reported once, at that subsection.
+- **Section identity:** `(set_id, loinc_code, title_norm, occurrence)`. `title_norm` is the whitespace-normalised title without its leading number (`5.3`), in lower case. The hash leaves out the number of the section's own heading too. A new subsection that renumbers the later ones therefore gives one added row only, not removed and added pairs or changed rows. `occurrence` counts 1, 2, ... among the sections of the label with the same code and `title_norm`, in document order. One inserted section does not move the later ones.
+- **Rows.** One row per changed, added or removed section, and per added or removed label. A label whose SPL version changed with no section text change is reported as `version_only`. A section hash that differs while the SPL version is the same is `processing_change`, with the note `SPL version unchanged: processing change`: the label was not revised, the fingerprint changed (for example after a change of the parser). A row whose new version took effect before `p_from` has the flag `effective before the period`. A label with no `effective_date` has no flag. The row text names the product (the stored label title) and the set id.
+- **Labels per release.** `label_release` keeps which labels and substances each release held, so a label that a later load dropped is reported as removed.
+- **Net changes.** The result states: `net changes between two releases; a change made and undone between them is not visible`.
+- **EU rows.** The lookup reads the EMA medicines releases (`ema_medicines`) that bracket the period. If no EMA release is on or before `p_from`, the base is the first one and the note is `EU history starts <release>`. If no EMA release is on or before `p_to`, there is no EU comparison and the note is `EU: no release on or before <p_to>`. The row text ends with the match: `matched by EPAR` or `matched by name`. Their dates are text in the form `DD/MM/YYYY`. One row per product whose `revision_number` or `last_updated_date` differs between the two releases, or whose `last_updated_date` falls in the period. A product that is new in the end release counts as revised. Each EU row has the note `EU: revision date only; no section-level history`. EU rows are shown also when only one US release lies in the period.
+- **Budget.** The time budget of section 5.19 applies. There is no partial result: a call that runs out of budget gives no rows and a note.
+
+Rollback of one release: as `episteme_sys_admin`, run `DROP TABLE episteme.label_section_release_<yyyymmdd>, episteme.label_release_<yyyymmdd>` and delete the matching `reg_release` row. Do this only for the newest release.
+
+PBRER section 4 lists, in this order: the safety-section changes in the interval, the other US changes in the interval, the US changes effective before the interval (under their own heading), the EU revisions, the current label sections, the basis line and the notes.
+
 ---
 
 ## 8. Ops cadence
@@ -1633,6 +2523,7 @@ Upstream cadence per source is in `docs/12-source-inventory.md`. Suggested rhyth
 | Daily | `pubmed download updates`, then `extract` and `load`; PMC delta if running continuous sync; author-manuscript incrementals (`europepmc_manuscript download incr`) when Europe PMC is up |
 | Weekly | `europepmc_lite download` then `enrich`; review failed markers under `<processed>/_ops/<source>/` |
 | Monthly | `europepmc_id_mappings download` (after the `head` integrity check) then `load`; `europepmc_abstracts download` |
+| On demand | `ich`, `meddra_ptc` and `ema_guidance` download (section 5.17); `ema_guidance` in chunks with `--budget-s` until all 55 files are stored; `refmeta download` then `refmeta load` when UCUM, ISO 639-2 or a placed list changes (section 5.18) |
 | On upstream release | Rerun `download` for the structured sources; `serialize` and `load`; `cdisc_bc` with `--force --reason`; `cdisc_usdm` on a new USDM release (no `--force` needed: a new tag gets a new folder) |
 | After each major pull | `--report` field-shape smoke check (section 6.3); `source_inventory.sh` |
 | Before and after any production or go-live change | `verify_audit_trail.sh`; the docs/11 section 8 checklist |
@@ -1655,3 +2546,13 @@ Upstream cadence per source is in `docs/12-source-inventory.md`. Suggested rhyth
 |---|---|---|
 | v1 | 2026-08-31 | Initial runbook from the acquisition phase and sample audit |
 | v2 | 2026-09-21 | SP5 rewrite: single operator runbook. Covers every wired source through `run_pipeline.sh`, the DB-mode guard, migrations 0002/0003 by hand, `episteme_test` targeting, `openalex` bounded fetch, `cdisc_bc`, verification. Dated status board replaced by `docs/12-source-inventory.md`; per-source facts checked against the wrappers |
+| v3 | 2026-11-09 | Section 5.17: reference documents (`ich`, `meddra_ptc`, `ema_guidance`), download-only |
+| v4 | 2026-11-10 | Section 6.4: SFT data and training handoff (Stage A slice, Stage B batches, copy to the GPU host, GGUF export, benchmark runner); ICH licence confirmed by the owner in section 5.17 |
+| v5 | 2026-11-15 | Section 5.18: reference code lists (`refmeta`); migration 0013 |
+| v6 | 2026-11-16 | Section 2.3.1: article text as a virtual column; migration 0014, precheck, null-out and REPACK |
+| v7 | 2026-11-19 | Section 5.19: SQL lookup API (migration 0015, grants files, `api_settings sync`, rollout order, full-text index builds, reader MCPg instance, upkeep); EPAR offline subset, EU label links and medicine records (5.10); FAERS outcome table (5.12); AACT `study_references (pmid)` index and API grants (5.16); DailyMed failure names and the 6 accepted failures (5.8); new keys in 1.2 |
+| v8 | 2026-11-24 | Section 5.19: migration 0016 (API performance follow-up), rollout step 12, covering indexes on `article_mesh` (5.19.5), upkeep (`VACUUM (ANALYZE)`, `ANALYZE`); corrections from the 0015 rollout: EU label links 20, `not_downloaded` about 4,600, shared load markers need `--force --reason`, `ema` feeds first (5.10); sections 2.3 and 4.6 updated |
+| v9 | 2026-11-24 | Migration 0017 (API no timeouts): migration table row, rollout step 13, `ANALYZE` after each index swap (5.19.5), 17 limit families; sections 2.3 (table row and apply loop), 5.19.1 and 5.19.5 updated |
+| v10 | 2026-11-25 | Section 5.20: question to standard terms (migration 0018, model download, `mesh graph` and `mesh embed`, MCP client configuration, acceptance); section 2.3 table row and apply loop to 0018; new keys in 1.2 |
+| v11 | 2026-11-27 | Section 5.21: passage search (migration 0019, pg_textsearch build and install on Windows, BM25 index builds, cross-encoder download, acceptance, settings); section 2.3 table row for 0019; new keys in 1.2 |
+| v12 | 2026-11-30 | Section 5.22: label change history (migration 0020, `dailymed snapshot`, first snapshot, refusals, safety LOINC codes, new `--sample` pass); section 2.3 table row for 0020; section 5.8 pointer |

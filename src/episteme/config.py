@@ -12,6 +12,8 @@ from __future__ import annotations
 import logging
 import math
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -81,6 +83,30 @@ def _get_int(name: str, default: int) -> int:
         raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
 
 
+def _get_positive_int(name: str, default: int) -> int:
+    """A positive integer setting: a non-integer or a value below 1 raises ``ConfigError``."""
+    value = _get_int(name, default)
+    if value < 1:
+        raise ConfigError(f"{name} must be an integer >= 1, got {value}")
+    return value
+
+
+def _get_non_negative_int_or_default(name: str, default: int) -> int:
+    """Like ``_get_positive_int_or_default`` but 0 is allowed (for example "no
+    timeout"): a non-integer or a negative value logs a warning and returns ``default``."""
+    raw = _get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        _LOG.warning("%s must be an integer >= 0, got %r; using %d", name, raw, default)
+        return default
+    return value
+
+
 def _get_positive_int_or_default(name: str, default: int) -> int:
     """Like ``_get_int`` but never raises: a non-integer or a value below 1
     logs a warning and returns ``default`` (a bad worker count must not stop
@@ -118,6 +144,74 @@ DEFAULT_EMA_READ_TIMEOUT_SECONDS = 60.0
 # Seconds the reg_record loader waits for the lock of its partition DDL (a reader that
 # holds a long transaction on reg_record blocks it); then the feed fails.
 DEFAULT_REG_LOCK_TIMEOUT_S = 300
+# Reference documents (ICH, MedDRA PtC, EMA guidance; episteme.data.reference_docs). EMA
+# answers a client that is not a browser with HTTP 429 at low rates, so the pause between two
+# document requests is long (EPISTEME_EMA_DOC_MIN_INTERVAL_S). ICH and MedDRA files are static
+# and take a short pause (EPISTEME_REFERENCE_DOCS_MIN_INTERVAL_S). The ICH pages listed here
+# (EPISTEME_REFERENCE_DOCS_ICH_PAGES, comma separated) are read through the ICH node API.
+DEFAULT_EMA_DOC_MIN_INTERVAL_S = 60
+DEFAULT_REFERENCE_DOCS_MIN_INTERVAL_S = 2.0
+# Seconds between two node API calls of the ICH plan (EPISTEME_REFERENCE_DOCS_API_PAUSE_S).
+DEFAULT_REFERENCE_DOCS_API_PAUSE_S = 1.0
+DEFAULT_REFERENCE_DOCS_ICH_PAGES = (
+    "e2br3-individual-case-safety-report-icsr-specification-and-related-files",
+    "efficacy-guidelines",
+    "quality-guidelines",
+)
+# A fixed project string, with no e-mail address (EPISTEME_REFERENCE_DOCS_USER_AGENT).
+DEFAULT_REFERENCE_DOCS_USER_AGENT = "Episteme-reference-docs/1.0 (open biomedical data pipeline)"
+DEFAULT_TEACHER_MODEL = "deepseek-chat"
+DEFAULT_TEACHER_BUDGET_TOKENS = 2_000_000
+# Seconds one teacher request may take (EPISTEME_TEACHER_REQUEST_TIMEOUT_S); no retry in v1.
+DEFAULT_TEACHER_REQUEST_TIMEOUT_S = 120
+# Completion tokens asked of the teacher per example (EPISTEME_TEACHER_MAX_TOKENS).
+DEFAULT_TEACHER_MAX_TOKENS = 2048
+DEFAULT_HARNESS_BASE_URL = "http://127.0.0.1:8080/v1"
+DEFAULT_HARNESS_MAX_TOOL_CALLS = 24
+# MedCPT encoders (question-to-MeSH-terms). Pinned model revisions: a change here
+# needs a re-embed of the MeSH vocabulary vectors.
+MEDCPT_QUERY_MODEL = "ncbi/MedCPT-Query-Encoder"
+MEDCPT_QUERY_REVISION = "d83a36cc6b8e3a5c5e9d9d6ba156808c1643dcbc"
+MEDCPT_ARTICLE_MODEL = "ncbi/MedCPT-Article-Encoder"
+MEDCPT_ARTICLE_REVISION = "d05a736da4bb84ee4057b7f7999485be6ed85465"
+# MedCPT cross-encoder (passage re-rank). Pinned revision; loaded from the local cache only.
+MEDCPT_CROSS_MODEL = "ncbi/MedCPT-Cross-Encoder"
+MEDCPT_CROSS_REVISION = "71caf65d4927987813984f54c284405a13fcca49"
+# Passage search: words per passage (EPISTEME_PASSAGE_MIN_WORDS / _MAX_WORDS), the top
+# BM25 candidates per tier that the cross-encoder re-ranks (EPISTEME_RERANK_MAX), the token
+# length of one (question, passage) pair (EPISTEME_RERANK_MAX_TOKENS) and the re-rank time
+# budget (EPISTEME_RERANK_BUDGET_MS). Owner decision 2026-11-27: top 10 at 256 tokens fits
+# the budget on the laptop CPU (about 3 pairs/s); raise them on faster hardware.
+DEFAULT_PASSAGE_MIN_WORDS = 20
+DEFAULT_PASSAGE_MAX_WORDS = 300
+DEFAULT_RERANK_MAX = 10
+DEFAULT_RERANK_MAX_TOKENS = 256
+# The question side of a pair is cut to this many tokens (EPISTEME_RERANK_QUESTION_MAX_TOKENS;
+# at most the pair length minus 16), so a long question cannot fill the whole pair.
+DEFAULT_RERANK_QUESTION_MAX_TOKENS = 64
+# Tokens kept free in a pair for special tokens and re-tokenizing the cut question.
+RERANK_PAIR_RESERVE_TOKENS = 16
+DEFAULT_RERANK_BUDGET_MS = 8000
+# Raw table passages (kind 'table') rank below paragraphs: their BM25 score, and the
+# sigmoid of their cross-encoder score, are multiplied by this weight in the Python
+# ordering (EPISTEME_TABLE_PASSAGE_WEIGHT, 0 < w <= 1; owner decision 2026-11-30).
+DEFAULT_TABLE_PASSAGE_WEIGHT = 0.5
+# Environment of a Hugging Face model load from the local cache: no safetensors
+# auto-conversion (transformers otherwise starts a thread that contacts the Hub for a
+# .bin-only snapshot, even with local_files_only). HF_HUB_OFFLINE is not set here:
+# huggingface_hub reads it once at import, so setting it at call time has no effect;
+# the loads pass local_files_only=True instead.
+HF_OFFLINE_LOAD_ENV = {"DISABLE_SAFETENSORS_CONVERSION": "1"}
+# Bake-off candidate (MIT licence). Symmetric model: one id and revision for both sides.
+BGE_BASE_MODEL = "BAAI/bge-base-en-v1.5"
+BGE_BASE_REVISION = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+# Torch threads (EPISTEME_MEDCPT_THREADS) and texts per batch (EPISTEME_MEDCPT_BATCH).
+DEFAULT_MEDCPT_THREADS = 4
+DEFAULT_MEDCPT_BATCH = 32
+DEFAULT_HARNESS_MAX_CANDIDATES = 8
+DEFAULT_HARNESS_REQUEST_TIMEOUT_S = 300
+DEFAULT_BENCH_TENANT = "bench"
+DEFAULT_BENCH_CALLER = "bench-runner"
 # Seconds the FAERS loader waits for the lock of its generation swap, and of the drops
 # after it. New readers queue behind the waiting lock, so the wait is short; a failed run
 # keeps the built generation, and a re-run goes straight to the swap.
@@ -129,6 +223,38 @@ DEFAULT_FAERS_MIN_LIVE_SHARE = 0.9
 DEFAULT_FAERS_PAIR_DRUG_CAP = 30
 # Dictionary entries that the FAERS bridge resolves in one transaction.
 DEFAULT_FAERS_BRIDGE_BATCH_ROWS = 50_000
+# Rows per read batch when the DailyMed loader copies a sidecar.
+DEFAULT_DAILYMED_COPY_BATCH_ROWS = 20_000
+# Rows per transaction of the article_body text_override null-out and precheck.
+DEFAULT_TEXT_NULLOUT_BATCH_ROWS = 50_000
+# Heap blocks per transaction of the physical-order null-out (8 KiB each; 4096 = 32 MB).
+DEFAULT_TEXT_NULLOUT_BATCH_BLOCKS = 4096
+# Seconds REPACK waits for its table lock before it gives up.
+DEFAULT_REPACK_LOCK_TIMEOUT_S = 60
+# Seconds a full-text index build (fts_index) waits for a lock before it gives up; 0 = no
+# timeout. CREATE INDEX CONCURRENTLY waits for older transactions in its last phase; a
+# timeout there throws away the whole build (and leaves an INVALID index).
+DEFAULT_FTS_LOCK_TIMEOUT_S = 0
+DEFAULT_BM25_MAINTENANCE_WORK_MEM = "1GB"
+# statement_timeout of the SQL lookup API reader role (episteme_api_reader), in seconds;
+# `api_settings sync` sets it on the role. 0 = no timeout. A second guard after the row caps.
+DEFAULT_API_READER_STATEMENT_TIMEOUT_S = 30
+# Ids in flight per submit batch of the PMC download.
+DEFAULT_PMC_SUBMIT_BATCH = 2_000
+# SFT slice: rows per read batch, and rows per output part.
+DEFAULT_SFT_SLICE_BATCH_ROWS = 2_048
+DEFAULT_SFT_SLICE_ROWS_PER_PART = 50_000
+# Reference-docs acquire: request timeouts, unpack cap, wait caps (seconds, bytes).
+DEFAULT_REFERENCE_DOCS_CONNECT_TIMEOUT_S = 30.0
+DEFAULT_REFERENCE_DOCS_READ_TIMEOUT_S = 120.0
+DEFAULT_REFERENCE_DOCS_MAX_UNPACKED_BYTES = 2 * 1024**3
+DEFAULT_REFERENCE_DOCS_MAX_WAIT_S = 900.0
+DEFAULT_REFERENCE_DOCS_FALLBACK_THROTTLE_WAIT_S = 30.0
+# Connect timeout of an EMA request.
+DEFAULT_EMA_CONNECT_TIMEOUT_S = 30.0
+# Gate slice: largest Bookshelf package, and smallest Apollo file, that the slice takes.
+DEFAULT_BOOKSHELF_MAX_PACKAGE_BYTES = 1024**3
+DEFAULT_APOLLO_MIN_BYTES = 10 * 1024**2
 # A wider "X through Y" in recall text is more likely a typing error than a real list, so
 # only its two ends are kept.
 DEFAULT_RECALL_MAX_RANGE_LOTS = 1000
@@ -140,6 +266,36 @@ DEFAULT_DAILYMED_KINDS = DAILYMED_KINDS
 # The DailyMed extract refuses a run that would withdraw more than this share of the labels
 # it knew (a missing release part would otherwise retire them); --force --reason overrides.
 DEFAULT_DAILYMED_MAX_WITHDRAWN_SHARE = 0.1
+# Labels per read page of the `dailymed snapshot` stage (label_section_release): the
+# bodies and sections of one page are in memory at a time.
+DEFAULT_DAILYMED_SNAPSHOT_BATCH_LABELS = 1_000
+# DailyMed labels whose setId is not a UUID, rejected by the extract of 2026-11-10 and
+# discarded by owner decision (2026-11-17; runbook section 5.8). They are never loaded, so
+# they are in no release: the `dailymed snapshot` completeness check accepts their failed
+# markers (message "setId is missing or not a UUID: '<value>'"), and no other failure.
+# A policy, not a tunable: no environment key.
+DAILYMED_DISCARDED_SET_IDS: tuple[str, ...] = (
+    "adb54fe50fcc4a01afc64aa3d3db45bb",
+    "le72300d9-89b4-48c7-98a5-ea5d7772305e",
+    "l51b031a0-bc40-4159-a434-d48c3eadd2ca",
+    "l32a4888a-b07d-4dcc-9c41-1fde50c50419",
+    "lf69f100f-c766-490f-9143-5e8e0c8cb7c9",
+    "bed3c03f4-2829-423f-a595-dc09c9cc0e40",
+)
+# Safety sections of a US label (LOINC section codes): label_changes flags a change in one
+# of them (safety_section). Boxed warning, contraindications, warnings and precautions,
+# warnings, precautions, adverse reactions, drug interactions, use in specific populations.
+# A policy, not a tunable: no environment key.
+LABEL_SAFETY_LOINC: tuple[str, ...] = (
+    "34066-1",
+    "34070-3",
+    "43685-7",
+    "34071-1",
+    "42232-9",
+    "34084-4",
+    "34073-7",
+    "43684-0",
+)
 # EPAR PDFs. A document with more pages, or more bytes, than these is failed and counted,
 # not read: pypdf holds a large file's objects in memory (target: under 2 GB with one worker).
 DEFAULT_EPAR_MAX_PAGES = 2000
@@ -153,15 +309,146 @@ DEFAULT_EPAR_MAX_WITHDRAWN_SHARE = 0.1
 # Changing it moves documents between buckets: the extract records the width under
 # _ops/ema_epar/ and refuses a run at another width.
 DEFAULT_EPAR_BUCKET_IDS = 8000
+# A sample load of ema, openfda or openfda_faers needs real substance data in the target
+# database: the coverage figures mean nothing against a few fixture rows.
+DEFAULT_SAMPLE_MIN_SUBSTANCES = 1000
 # The AACT loader refuses a release in which more than this share of a table's rows have an
 # nct_id that is not in studies (AACT has known orphans). Provisional: the first sample sets it.
 DEFAULT_AACT_MAX_ORPHAN_SHARE = 0.05
+# AACT tables that may be header-only in the export (the 2026-11-03 file ships
+# `search_results.txt` so). Any other header-only table counts against the AACT gate
+# (EPISTEME_AACT_MAY_BE_EMPTY_TABLES, comma separated; unset or empty: this default).
+DEFAULT_AACT_MAY_BE_EMPTY_TABLES: tuple[str, ...] = ("search_results",)
+# Europe PMC lite enrichment: rows per UPDATE batch (EPISTEME_LITE_BATCH_SIZE) and batches
+# per commit inside a tar member (EPISTEME_LITE_COMMIT_BATCHES).
+DEFAULT_LITE_BATCH_SIZE = 2000
+DEFAULT_LITE_COMMIT_BATCHES = 50
+# OpenAlex serialize: a progress line every N files (EPISTEME_OPENALEX_PROGRESS_EVERY).
+DEFAULT_OPENALEX_PROGRESS_EVERY = 25
 # Sources that never enter the training corpus, whatever their licence subset. The owner's
 # design splits the data: publications train the model; regulatory reference data (labels,
 # EPARs) is looked up, not trained on (docs/superpowers/specs/2026-10-28-end-consumer-
 # programme-design.md). A policy, not a tunable: no environment key.
 CORPUS_EXCLUDED_SOURCES: tuple[str, ...] = ("dailymed", "ema_epar")
+# Licence class (subset) of each lookup source whose facts may ground a Stage B tool
+# or rule-check example, keyed by ``Provenance.source``. ``commercial`` = "use freely";
+# ``pending`` = an open owner question (FAERS: rights to the MedDRA reaction terms;
+# DailyMed and EPAR: whether their looked-up facts may appear in examples). A source not
+# listed is refused. TODO: keep in step with docs/02-data-sources.md sections 2.2.1 and 2.7; there
+# is no licence registry for lookup sources in code yet.
+LOOKUP_SOURCE_SUBSETS: dict[str, str] = {
+    "substance": "commercial",
+    "dailymed": "pending",
+    "ema_epar": "pending",
+    "aact": "commercial",
+    "fda_drugsfda": "commercial",
+    "fda_enforcement": "commercial",
+    "ema_medicines": "commercial",
+    "ema_article57": "commercial",
+    "ema_outside_eu": "commercial",
+    "ema_referrals": "commercial",
+    "ema_dhpc": "commercial",
+    "ema_psusa": "commercial",
+    "pubmed": "open_metadata",
+    "openfda_faers": "pending",
+}
 _SLICE_CAP_PREFIX = "EPISTEME_SLICE_MAX_BYTES_"
+# SQL lookup API (schema episteme_api): rows a public function returns, per family, as
+# (default, max). Env override per family: EPISTEME_API_LIMIT_<FAMILY>=<default>,<max>.
+# `python -m episteme.reference.api_settings sync` copies the effective values to the
+# table episteme_api_internal.result_limit.
+API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
+    "regulatory": (200, 1000),
+    "label": (200, 2000),
+    "trials": (200, 1000),
+    "faers": (500, 5000),
+    "literature": (50, 500),
+    "graph": (50, 500),
+    "search": (20, 200),
+    "code": (1, 1),
+    "resolve": (10, 50),
+    # Not a row cap: graph_neighbours 'shared_mesh' uses a major-topic descriptor only when
+    # at most this many article_mesh rows carry it (bounds the rows one call reads).
+    "graph_scan": (20000, 20000),
+    # Not a row cap: search_text ranks only the first this-many index matches per
+    # partition (a common word must not rank millions of rows).
+    "search_scan": (5000, 5000),
+    # Not a row cap: literature_by_mesh reads the years of its hits in descending year
+    # windows; the first window is this many years wide, each next window twice as wide.
+    "literature_window": (5, 5),
+    # Not a row cap: search_text ranks a label (dailymed, ema_epar) on the title, the
+    # abstract and the first this-many characters of the label text (the match is the
+    # whole text).
+    "search_rank_chars": (2000, 2000),
+    # Not a row cap: literature_by_mesh reads the article_mesh rows of a topic's
+    # descriptor set exactly only when at most this many rows carry them; a larger set
+    # is probed per year window instead.
+    "literature_topic_scan": (3000000, 3000000),
+    # Not a row cap: the qualifier check of literature_by_mesh handles this many
+    # candidate PMIDs per chunk and tests the deadline between chunks.
+    "literature_topic_chunk": (500, 500),
+    # Not a row cap: the time (milliseconds) a lookup function may spend before it
+    # returns the rows found so far with a "partial:" note.
+    "time_budget_ms": (20000, 20000),
+    # Not a row cap: work_mem (megabytes) that search_text sets for its own call.
+    "search_work_mem_mb": (256, 256),
+    # Not a row cap: the longest word run (n-gram) of a question that is matched to MeSH terms.
+    "match_ngram_max": (8, 8),
+    # Matches returned by suggest (default, cap).
+    "suggest": (10, 50),
+    # Not a row cap: hnsw.ef_search that the vector arm of suggest sets for its own call.
+    "suggest_ef_search": (200, 200),
+    # Not a row cap: search_passages keeps this many BM25 candidates per tier (passages
+    # of full-text articles; PubMed abstracts) for the re-rank.
+    "bm25_candidates": (200, 1000),
+    # Not a row cap: search_passages reads at most this many passages (or abstracts) per
+    # tier by BM25 score before the every-descriptor check.
+    "passage_scan": (2000, 10000),
+    # Passages shown per article by the search_passages tool (question_mcp).
+    "passages_per_article": (3, 10),
+    # Articles returned by the search_passages tool (question_mcp).
+    "max_articles": (20, 100),
+    # Not a row cap: narrower MeSH descriptors that search_passages adds in all when
+    # include_narrower is set.
+    "narrower_max": (50, 200),
+    # Rows returned by label_changes (default, cap): the label change history (migration 0020).
+    "label_changes": (200, 2000),
+}
+_API_LIMIT_PREFIX = "EPISTEME_API_LIMIT_"
+
+
+def api_result_limits() -> dict[str, tuple[int, int]]:
+    """``API_RESULT_LIMITS`` with the ``EPISTEME_API_LIMIT_<FAMILY>`` overrides applied.
+    The value is ``<default>,<max>``, integers with 0 < default <= max. A bad value
+    raises ``ValueError`` (a typo must not widen or close a cap)."""
+    out = dict(API_RESULT_LIMITS)
+    for family in out:
+        key = _API_LIMIT_PREFIX + family.upper()
+        raw = _get(key)
+        if raw is None:
+            continue
+        parts = [x.strip() for x in raw.split(",")]
+        try:
+            if len(parts) != 2:
+                raise ValueError
+            default, maximum = int(parts[0]), int(parts[1])
+        except ValueError:
+            raise ValueError(
+                f"{key} must be '<default>,<max>' (two integers), got {raw!r}"
+            ) from None
+        if not 0 < default <= maximum:
+            raise ValueError(f"{key} needs 0 < default <= max, got {raw!r}")
+        out[family] = (default, maximum)
+    return out
+
+
+def _aact_may_be_empty_tables() -> tuple[str, ...]:
+    """``EPISTEME_AACT_MAY_BE_EMPTY_TABLES``: comma separated table names, lower case,
+    without repeats. Unset or empty: ``DEFAULT_AACT_MAY_BE_EMPTY_TABLES``."""
+    raw = _get("EPISTEME_AACT_MAY_BE_EMPTY_TABLES")
+    if raw is None or not raw.strip():
+        return DEFAULT_AACT_MAY_BE_EMPTY_TABLES
+    return tuple(dict.fromkeys(n.strip().lower() for n in raw.split(",") if n.strip()))
 
 
 def _dailymed_kinds() -> tuple[str, ...]:
@@ -194,6 +481,16 @@ def _slice_max_bytes() -> dict[str, int]:
     return out
 
 
+def _reference_docs_ich_pages() -> tuple[str, ...]:
+    """``EPISTEME_REFERENCE_DOCS_ICH_PAGES``: comma separated ICH page slugs. Unset or empty:
+    the default pages."""
+    raw = _get("EPISTEME_REFERENCE_DOCS_ICH_PAGES")
+    if not raw:
+        return DEFAULT_REFERENCE_DOCS_ICH_PAGES
+    pages = tuple(dict.fromkeys(p.strip().strip("/") for p in raw.split(",") if p.strip()))
+    return pages or DEFAULT_REFERENCE_DOCS_ICH_PAGES
+
+
 def _get_non_negative_float_or_default(name: str, default: float) -> float:
     """A float >= 0; unset, invalid or negative logs a warning (when set) and gives ``default``."""
     raw = _get(name)
@@ -206,6 +503,21 @@ def _get_non_negative_float_or_default(name: str, default: float) -> float:
     if not (value >= 0 and math.isfinite(value)):  # also rejects nan and inf
         _LOG.warning("%s must be a finite number >= 0, got %r; using %s", name, raw, default)
         return default
+    return value
+
+
+def _get_unit_weight(name: str, default: float) -> float:
+    """A weight 0 < w <= 1; unset gives ``default``. Anything else raises ``ConfigError``
+    (a typo must not change a ranking silently)."""
+    raw = _get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and 0 < value <= 1):
+        raise ConfigError(f"{name} must be a number with 0 < w <= 1, got {raw!r}")
     return value
 
 
@@ -253,6 +565,27 @@ def _get_pid_or_none(name: str) -> int | None:
 
 def _get_size_or_none(name: str) -> str | None:
     return (_get(name) or "").strip() or None
+
+
+def _parse_mix_weights(raw: str | None) -> dict[str, float]:
+    """Parse ``source=weight,...``. A malformed or negative weight raises ``ConfigError``."""
+    weights: dict[str, float] = {}
+    for item in (raw or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        name, sep, text = item.partition("=")
+        name = name.strip()
+        if not sep or not name:
+            raise ConfigError(f"EPISTEME_SFT_MIX_WEIGHTS entry {item!r} must be source=weight")
+        try:
+            weight = float(text)
+        except ValueError as exc:
+            raise ConfigError(f"EPISTEME_SFT_MIX_WEIGHTS weight {text!r} is not a number") from exc
+        if not math.isfinite(weight) or weight < 0:
+            raise ConfigError(f"EPISTEME_SFT_MIX_WEIGHTS weight for {name!r} must be >= 0")
+        weights[name] = weight
+    return weights
 
 
 def _find_project_dotenv() -> str | None:
@@ -365,6 +698,36 @@ class Settings:
     faers_pair_drug_cap: int = DEFAULT_FAERS_PAIR_DRUG_CAP
     # Entries per transaction of the FAERS bridge (EPISTEME_FAERS_BRIDGE_BATCH_ROWS).
     faers_bridge_batch_rows: int = DEFAULT_FAERS_BRIDGE_BATCH_ROWS
+    # Tuning values below: each has an env key of the same name in capitals, EPISTEME_ first.
+    dailymed_copy_batch_rows: int = DEFAULT_DAILYMED_COPY_BATCH_ROWS
+    # Rows per batch of the text_override tool (EPISTEME_TEXT_NULLOUT_BATCH_ROWS).
+    text_nullout_batch_rows: int = DEFAULT_TEXT_NULLOUT_BATCH_ROWS
+    # Blocks per step of nullout --order physical (EPISTEME_TEXT_NULLOUT_BATCH_BLOCKS).
+    text_nullout_batch_blocks: int = DEFAULT_TEXT_NULLOUT_BATCH_BLOCKS
+    repack_lock_timeout_s: int = DEFAULT_REPACK_LOCK_TIMEOUT_S
+    # Lock wait of CREATE INDEX CONCURRENTLY in fts_index (EPISTEME_FTS_LOCK_TIMEOUT_S).
+    fts_lock_timeout_s: int = DEFAULT_FTS_LOCK_TIMEOUT_S
+    # maintenance_work_mem of a BM25 index build in bm25_index (EPISTEME_BM25_MAINTENANCE_WORK_MEM).
+    bm25_maintenance_work_mem: str = DEFAULT_BM25_MAINTENANCE_WORK_MEM
+    # statement_timeout of episteme_api_reader (EPISTEME_API_READER_STATEMENT_TIMEOUT_S).
+    api_reader_statement_timeout_s: int = DEFAULT_API_READER_STATEMENT_TIMEOUT_S
+    # episteme_api_reader's password (EPISTEME_API_READER_PASSWORD); the operator sets the
+    # role's password to it, and the --reader MCPg profile connects with it.
+    api_reader_password: str = field(default="", repr=False)
+    # Directory of the question_mcp search log (EPISTEME_QUESTION_LOG_DIR); default
+    # <data root>/_question_log. None only when Settings is built by hand.
+    question_log_dir: Path | None = None
+    pmc_submit_batch: int = DEFAULT_PMC_SUBMIT_BATCH
+    sft_slice_batch_rows: int = DEFAULT_SFT_SLICE_BATCH_ROWS
+    sft_slice_rows_per_part: int = DEFAULT_SFT_SLICE_ROWS_PER_PART
+    reference_docs_connect_timeout_s: float = DEFAULT_REFERENCE_DOCS_CONNECT_TIMEOUT_S
+    reference_docs_read_timeout_s: float = DEFAULT_REFERENCE_DOCS_READ_TIMEOUT_S
+    reference_docs_max_unpacked_bytes: int = DEFAULT_REFERENCE_DOCS_MAX_UNPACKED_BYTES
+    reference_docs_max_wait_s: float = DEFAULT_REFERENCE_DOCS_MAX_WAIT_S
+    reference_docs_fallback_throttle_wait_s: float = DEFAULT_REFERENCE_DOCS_FALLBACK_THROTTLE_WAIT_S
+    ema_connect_timeout_s: float = DEFAULT_EMA_CONNECT_TIMEOUT_S
+    bookshelf_max_package_bytes: int = DEFAULT_BOOKSHELF_MAX_PACKAGE_BYTES
+    apollo_min_bytes: int = DEFAULT_APOLLO_MIN_BYTES
     # Most lots that one written range in recall text may expand to
     # (EPISTEME_RECALL_MAX_RANGE_LOTS).
     recall_max_range_lots: int = DEFAULT_RECALL_MAX_RANGE_LOTS
@@ -373,25 +736,97 @@ class Settings:
     # Largest share of known labels one DailyMed extract may withdraw
     # (EPISTEME_DAILYMED_MAX_WITHDRAWN_SHARE).
     dailymed_max_withdrawn_share: float = DEFAULT_DAILYMED_MAX_WITHDRAWN_SHARE
+    # Labels per read page of the dailymed snapshot (EPISTEME_DAILYMED_SNAPSHOT_BATCH_LABELS).
+    dailymed_snapshot_batch_labels: int = DEFAULT_DAILYMED_SNAPSHOT_BATCH_LABELS
     # EPAR PDF caps and extract limits (EPISTEME_EPAR_MAX_PAGES, EPISTEME_EPAR_MAX_BYTES,
     # EPISTEME_EPAR_MAX_WITHDRAWN_SHARE, EPISTEME_EPAR_BUCKET_IDS).
     epar_max_pages: int = DEFAULT_EPAR_MAX_PAGES
     epar_max_bytes: int = DEFAULT_EPAR_MAX_BYTES
     epar_max_withdrawn_share: float = DEFAULT_EPAR_MAX_WITHDRAWN_SHARE
     epar_bucket_ids: int = DEFAULT_EPAR_BUCKET_IDS
+    # Reference document downloads (EPISTEME_EMA_DOC_MIN_INTERVAL_S,
+    # EPISTEME_REFERENCE_DOCS_MIN_INTERVAL_S, EPISTEME_REFERENCE_DOCS_ICH_PAGES,
+    # EPISTEME_REFERENCE_DOCS_USER_AGENT).
+    ema_doc_min_interval_s: int = DEFAULT_EMA_DOC_MIN_INTERVAL_S
+    reference_docs_min_interval_s: float = DEFAULT_REFERENCE_DOCS_MIN_INTERVAL_S
+    reference_docs_ich_pages: tuple[str, ...] = DEFAULT_REFERENCE_DOCS_ICH_PAGES
+    reference_docs_api_pause_s: float = DEFAULT_REFERENCE_DOCS_API_PAUSE_S
+    reference_docs_user_agent: str = DEFAULT_REFERENCE_DOCS_USER_AGENT
     # Largest share of orphan rows (nct_id not in studies) per AACT table
     # (EPISTEME_AACT_MAX_ORPHAN_SHARE).
     aact_max_orphan_share: float = DEFAULT_AACT_MAX_ORPHAN_SHARE
+    # AACT tables that may be empty upstream (EPISTEME_AACT_MAY_BE_EMPTY_TABLES).
+    aact_may_be_empty_tables: tuple[str, ...] = DEFAULT_AACT_MAY_BE_EMPTY_TABLES
+    lite_batch_size: int = DEFAULT_LITE_BATCH_SIZE
+    lite_commit_batches: int = DEFAULT_LITE_COMMIT_BATCHES
+    openalex_progress_every: int = DEFAULT_OPENALEX_PROGRESS_EVERY
+    sample_min_substances: int = DEFAULT_SAMPLE_MIN_SUBSTANCES
     # Sources left out of corpus materialisation (CORPUS_EXCLUDED_SOURCES).
     corpus_excluded_sources: tuple[str, ...] = CORPUS_EXCLUDED_SOURCES
     # Per-source sample slice caps, lower-case source name -> bytes.
     slice_max_bytes: dict[str, int] = field(default_factory=dict)
+    # SFT teacher and tool harness (spec sections 9.3 and 10). The API key is a secret:
+    # it stays out of repr and logs.
+    teacher_base_url: str | None = None
+    teacher_api_key: str | None = field(default=None, repr=False)
+    teacher_model: str = DEFAULT_TEACHER_MODEL
+    teacher_budget_tokens: int = DEFAULT_TEACHER_BUDGET_TOKENS
+    teacher_request_timeout_s: int = DEFAULT_TEACHER_REQUEST_TIMEOUT_S
+    teacher_max_tokens: int = DEFAULT_TEACHER_MAX_TOKENS
+    # Source name -> mix weight (EPISTEME_SFT_MIX_WEIGHTS=source=weight,...); empty = proportional.
+    sft_mix_weights: dict[str, float] = field(default_factory=dict)
+    harness_base_url: str = DEFAULT_HARNESS_BASE_URL
+    harness_max_tool_calls: int = DEFAULT_HARNESS_MAX_TOOL_CALLS
+    medcpt_threads: int = DEFAULT_MEDCPT_THREADS
+    medcpt_batch: int = DEFAULT_MEDCPT_BATCH
+    passage_min_words: int = DEFAULT_PASSAGE_MIN_WORDS
+    passage_max_words: int = DEFAULT_PASSAGE_MAX_WORDS
+    rerank_max: int = DEFAULT_RERANK_MAX
+    rerank_max_tokens: int = DEFAULT_RERANK_MAX_TOKENS
+    rerank_question_max_tokens: int = DEFAULT_RERANK_QUESTION_MAX_TOKENS
+    rerank_budget_ms: int = DEFAULT_RERANK_BUDGET_MS
+    table_passage_weight: float = DEFAULT_TABLE_PASSAGE_WEIGHT
+    harness_max_candidates: int = DEFAULT_HARNESS_MAX_CANDIDATES
+    harness_request_timeout_s: int = DEFAULT_HARNESS_REQUEST_TIMEOUT_S
+    bench_tenant: str = DEFAULT_BENCH_TENANT
+    bench_caller: str = DEFAULT_BENCH_CALLER
+    # Reference code lists. URLs default in scripts/data/_lib/sources.env.
+    # The EDQM key and secret are never logged.
+    ucum_essence_url: str = ""
+    ucum_license_url: str = ""
+    iso639_2_url: str = ""
+    edqm_stapi_base: str = ""
+    edqm_stapi_login: str | None = field(default=None, repr=False)
+    edqm_stapi_secret_key: str | None = field(default=None, repr=False)
+    # LOINC Download API (HTTP Basic: LOINC username and password). Never logged.
+    loinc_api_base: str = ""
+    loinc_username: str | None = field(default=None, repr=False)
+    loinc_secret_key: str | None = field(default=None, repr=False)
 
     def pg_dsn(self) -> str:
         return (
             f"host={self.pg_host} port={self.pg_port} dbname={self.pg_database} "
             f"user={self.pg_user} password={self.pg_password}"
         )
+
+
+@contextmanager
+def hf_offline_load() -> Iterator[None]:
+    """Set ``HF_OFFLINE_LOAD_ENV`` for the duration of a model load from the local
+    cache, then restore the previous values. ``DISABLE_SAFETENSORS_CONVERSION`` stops the
+    transformers auto-conversion thread (transformers reads it at call time). The change
+    is process-wide, not per thread: the cross-encoder load runs under the scorer lock,
+    so no other scorer load overlaps it."""
+    saved = {k: os.environ.get(k) for k in HF_OFFLINE_LOAD_ENV}
+    os.environ.update(HF_OFFLINE_LOAD_ENV)
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 @lru_cache(maxsize=1)
@@ -415,6 +850,17 @@ def get_settings() -> Settings:
     if db_target == "secondary" and not secondary:
         raise ConfigError("EPISTEME_DB_TARGET=secondary but PGDATABASE_SECONDARY is not set")
     pg_database = secondary if db_target == "secondary" else _get("PGDATABASE", "episteme")
+    rerank_max_tokens = _get_positive_int("EPISTEME_RERANK_MAX_TOKENS", DEFAULT_RERANK_MAX_TOKENS)
+    rerank_question_max_tokens = _get_positive_int(
+        "EPISTEME_RERANK_QUESTION_MAX_TOKENS", DEFAULT_RERANK_QUESTION_MAX_TOKENS
+    )
+    if rerank_question_max_tokens > rerank_max_tokens - RERANK_PAIR_RESERVE_TOKENS:
+        raise ConfigError(
+            f"EPISTEME_RERANK_QUESTION_MAX_TOKENS ({rerank_question_max_tokens}) must be at "
+            f"most EPISTEME_RERANK_MAX_TOKENS ({rerank_max_tokens}) minus "
+            f"{RERANK_PAIR_RESERVE_TOKENS}: the pair also holds special tokens, and the cut "
+            "question can re-tokenize to a longer text, so the passage needs room"
+        )
     return Settings(
         data_root=data_root,
         raw_root=raw_root,
@@ -535,12 +981,73 @@ def get_settings() -> Settings:
         faers_bridge_batch_rows=_get_positive_int_or_default(
             "EPISTEME_FAERS_BRIDGE_BATCH_ROWS", DEFAULT_FAERS_BRIDGE_BATCH_ROWS
         ),
+        dailymed_copy_batch_rows=_get_positive_int_or_default(
+            "EPISTEME_DAILYMED_COPY_BATCH_ROWS", DEFAULT_DAILYMED_COPY_BATCH_ROWS
+        ),
+        repack_lock_timeout_s=_get_positive_int_or_default(
+            "EPISTEME_REPACK_LOCK_TIMEOUT_S", DEFAULT_REPACK_LOCK_TIMEOUT_S
+        ),
+        fts_lock_timeout_s=_get_non_negative_int_or_default(
+            "EPISTEME_FTS_LOCK_TIMEOUT_S", DEFAULT_FTS_LOCK_TIMEOUT_S
+        ),
+        bm25_maintenance_work_mem=_get_size_or_none("EPISTEME_BM25_MAINTENANCE_WORK_MEM")
+        or DEFAULT_BM25_MAINTENANCE_WORK_MEM,
+        api_reader_statement_timeout_s=_get_non_negative_int_or_default(
+            "EPISTEME_API_READER_STATEMENT_TIMEOUT_S", DEFAULT_API_READER_STATEMENT_TIMEOUT_S
+        ),
+        api_reader_password=_get("EPISTEME_API_READER_PASSWORD", "") or "",
+        question_log_dir=Path(
+            _get("EPISTEME_QUESTION_LOG_DIR") or (data_root / "_question_log")
+        ).expanduser(),
+        text_nullout_batch_rows=_get_positive_int_or_default(
+            "EPISTEME_TEXT_NULLOUT_BATCH_ROWS", DEFAULT_TEXT_NULLOUT_BATCH_ROWS
+        ),
+        text_nullout_batch_blocks=_get_positive_int_or_default(
+            "EPISTEME_TEXT_NULLOUT_BATCH_BLOCKS", DEFAULT_TEXT_NULLOUT_BATCH_BLOCKS
+        ),
+        pmc_submit_batch=_get_positive_int_or_default(
+            "EPISTEME_PMC_SUBMIT_BATCH", DEFAULT_PMC_SUBMIT_BATCH
+        ),
+        sft_slice_batch_rows=_get_positive_int_or_default(
+            "EPISTEME_SFT_SLICE_BATCH_ROWS", DEFAULT_SFT_SLICE_BATCH_ROWS
+        ),
+        sft_slice_rows_per_part=_get_positive_int_or_default(
+            "EPISTEME_SFT_SLICE_ROWS_PER_PART", DEFAULT_SFT_SLICE_ROWS_PER_PART
+        ),
+        reference_docs_connect_timeout_s=_get_positive_float_or_default(
+            "EPISTEME_REFERENCE_DOCS_CONNECT_TIMEOUT_S", DEFAULT_REFERENCE_DOCS_CONNECT_TIMEOUT_S
+        ),
+        reference_docs_read_timeout_s=_get_positive_float_or_default(
+            "EPISTEME_REFERENCE_DOCS_READ_TIMEOUT_S", DEFAULT_REFERENCE_DOCS_READ_TIMEOUT_S
+        ),
+        reference_docs_max_unpacked_bytes=_get_positive_int_or_default(
+            "EPISTEME_REFERENCE_DOCS_MAX_UNPACKED_BYTES", DEFAULT_REFERENCE_DOCS_MAX_UNPACKED_BYTES
+        ),
+        reference_docs_max_wait_s=_get_positive_float_or_default(
+            "EPISTEME_REFERENCE_DOCS_MAX_WAIT_S", DEFAULT_REFERENCE_DOCS_MAX_WAIT_S
+        ),
+        reference_docs_fallback_throttle_wait_s=_get_positive_float_or_default(
+            "EPISTEME_REFERENCE_DOCS_FALLBACK_THROTTLE_WAIT_S",
+            DEFAULT_REFERENCE_DOCS_FALLBACK_THROTTLE_WAIT_S,
+        ),
+        ema_connect_timeout_s=_get_positive_float_or_default(
+            "EPISTEME_EMA_CONNECT_TIMEOUT_S", DEFAULT_EMA_CONNECT_TIMEOUT_S
+        ),
+        bookshelf_max_package_bytes=_get_positive_int_or_default(
+            "EPISTEME_BOOKSHELF_MAX_PACKAGE_BYTES", DEFAULT_BOOKSHELF_MAX_PACKAGE_BYTES
+        ),
+        apollo_min_bytes=_get_positive_int_or_default(
+            "EPISTEME_APOLLO_MIN_BYTES", DEFAULT_APOLLO_MIN_BYTES
+        ),
         recall_max_range_lots=_get_positive_int_or_default(
             "EPISTEME_RECALL_MAX_RANGE_LOTS", DEFAULT_RECALL_MAX_RANGE_LOTS
         ),
         dailymed_kinds=_dailymed_kinds(),
         dailymed_max_withdrawn_share=_get_non_negative_float_or_default(
             "EPISTEME_DAILYMED_MAX_WITHDRAWN_SHARE", DEFAULT_DAILYMED_MAX_WITHDRAWN_SHARE
+        ),
+        dailymed_snapshot_batch_labels=_get_positive_int_or_default(
+            "EPISTEME_DAILYMED_SNAPSHOT_BATCH_LABELS", DEFAULT_DAILYMED_SNAPSHOT_BATCH_LABELS
         ),
         epar_max_pages=_get_positive_int_or_default(
             "EPISTEME_EPAR_MAX_PAGES", DEFAULT_EPAR_MAX_PAGES
@@ -554,10 +1061,86 @@ def get_settings() -> Settings:
         epar_bucket_ids=_get_positive_int_or_default(
             "EPISTEME_EPAR_BUCKET_IDS", DEFAULT_EPAR_BUCKET_IDS
         ),
+        sample_min_substances=_get_positive_int_or_default(
+            "EPISTEME_SAMPLE_MIN_SUBSTANCES", DEFAULT_SAMPLE_MIN_SUBSTANCES
+        ),
         aact_max_orphan_share=_get_non_negative_float_or_default(
             "EPISTEME_AACT_MAX_ORPHAN_SHARE", DEFAULT_AACT_MAX_ORPHAN_SHARE
         ),
+        aact_may_be_empty_tables=_aact_may_be_empty_tables(),
+        lite_batch_size=_get_positive_int_or_default(
+            "EPISTEME_LITE_BATCH_SIZE", DEFAULT_LITE_BATCH_SIZE
+        ),
+        openalex_progress_every=_get_positive_int_or_default(
+            "EPISTEME_OPENALEX_PROGRESS_EVERY", DEFAULT_OPENALEX_PROGRESS_EVERY
+        ),
+        lite_commit_batches=_get_positive_int_or_default(
+            "EPISTEME_LITE_COMMIT_BATCHES", DEFAULT_LITE_COMMIT_BATCHES
+        ),
+        ema_doc_min_interval_s=_get_positive_int_or_default(
+            "EPISTEME_EMA_DOC_MIN_INTERVAL_S", DEFAULT_EMA_DOC_MIN_INTERVAL_S
+        ),
+        reference_docs_min_interval_s=_get_non_negative_float_or_default(
+            "EPISTEME_REFERENCE_DOCS_MIN_INTERVAL_S", DEFAULT_REFERENCE_DOCS_MIN_INTERVAL_S
+        ),
+        reference_docs_ich_pages=_reference_docs_ich_pages(),
+        reference_docs_api_pause_s=_get_non_negative_float_or_default(
+            "EPISTEME_REFERENCE_DOCS_API_PAUSE_S", DEFAULT_REFERENCE_DOCS_API_PAUSE_S
+        ),
+        reference_docs_user_agent=_get("EPISTEME_REFERENCE_DOCS_USER_AGENT")
+        or DEFAULT_REFERENCE_DOCS_USER_AGENT,
         slice_max_bytes=_slice_max_bytes(),
+        teacher_base_url=_get("TEACHER_BASE_URL"),
+        teacher_api_key=_get("EPISTEME_TEACHER_API_KEY"),
+        teacher_model=_get("EPISTEME_TEACHER_MODEL") or DEFAULT_TEACHER_MODEL,
+        teacher_budget_tokens=_get_positive_int_or_default(
+            "EPISTEME_TEACHER_BUDGET_TOKENS", DEFAULT_TEACHER_BUDGET_TOKENS
+        ),
+        teacher_request_timeout_s=_get_positive_int_or_default(
+            "EPISTEME_TEACHER_REQUEST_TIMEOUT_S", DEFAULT_TEACHER_REQUEST_TIMEOUT_S
+        ),
+        teacher_max_tokens=_get_positive_int_or_default(
+            "EPISTEME_TEACHER_MAX_TOKENS", DEFAULT_TEACHER_MAX_TOKENS
+        ),
+        sft_mix_weights=_parse_mix_weights(_get("EPISTEME_SFT_MIX_WEIGHTS")),
+        harness_base_url=_get("EPISTEME_HARNESS_BASE_URL") or DEFAULT_HARNESS_BASE_URL,
+        medcpt_threads=_get_positive_int_or_default(
+            "EPISTEME_MEDCPT_THREADS", DEFAULT_MEDCPT_THREADS
+        ),
+        medcpt_batch=_get_positive_int_or_default("EPISTEME_MEDCPT_BATCH", DEFAULT_MEDCPT_BATCH),
+        passage_min_words=_get_positive_int(
+            "EPISTEME_PASSAGE_MIN_WORDS", DEFAULT_PASSAGE_MIN_WORDS
+        ),
+        passage_max_words=_get_positive_int(
+            "EPISTEME_PASSAGE_MAX_WORDS", DEFAULT_PASSAGE_MAX_WORDS
+        ),
+        rerank_max=_get_positive_int("EPISTEME_RERANK_MAX", DEFAULT_RERANK_MAX),
+        rerank_max_tokens=rerank_max_tokens,
+        rerank_question_max_tokens=rerank_question_max_tokens,
+        rerank_budget_ms=_get_positive_int("EPISTEME_RERANK_BUDGET_MS", DEFAULT_RERANK_BUDGET_MS),
+        table_passage_weight=_get_unit_weight(
+            "EPISTEME_TABLE_PASSAGE_WEIGHT", DEFAULT_TABLE_PASSAGE_WEIGHT
+        ),
+        harness_max_tool_calls=_get_positive_int_or_default(
+            "EPISTEME_HARNESS_MAX_TOOL_CALLS", DEFAULT_HARNESS_MAX_TOOL_CALLS
+        ),
+        harness_max_candidates=_get_positive_int_or_default(
+            "EPISTEME_HARNESS_MAX_CANDIDATES", DEFAULT_HARNESS_MAX_CANDIDATES
+        ),
+        harness_request_timeout_s=_get_positive_int_or_default(
+            "EPISTEME_HARNESS_REQUEST_TIMEOUT_S", DEFAULT_HARNESS_REQUEST_TIMEOUT_S
+        ),
+        bench_tenant=_get("EPISTEME_BENCH_TENANT") or DEFAULT_BENCH_TENANT,
+        bench_caller=_get("EPISTEME_BENCH_CALLER") or DEFAULT_BENCH_CALLER,
+        ucum_essence_url=_get("UCUM_ESSENCE_URL") or "",
+        ucum_license_url=_get("UCUM_LICENSE_URL") or "",
+        iso639_2_url=_get("ISO639_2_URL") or "",
+        edqm_stapi_base=_get("EDQM_STAPI_BASE") or "",
+        edqm_stapi_login=_get("EDQM_STAPI_LOGIN"),
+        edqm_stapi_secret_key=_get("EDQM_STAPI_SECRET_KEY"),
+        loinc_api_base=_get("LOINC_API_BASE") or "",
+        loinc_username=_get("LOINC_USERNAME"),
+        loinc_secret_key=_get("LOINC_SECRET_KEY"),
     )
 
 

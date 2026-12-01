@@ -15,6 +15,8 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -33,7 +35,8 @@ resume=0; case " $* " in *" -C - "*) resume=1 ;; esac
 if [ "$code" = 0 ]; then
     while [ "$#" -gt 0 ]; do
         if [ "$1" = -o ]; then
-            if [ "$resume" = 1 ]; then echo data >> "$2"; else echo data > "$2"; fi
+            if [ -n "$FAKE_CURL_BODY" ]; then cp "$FAKE_CURL_BODY" "$2"
+            elif [ "$resume" = 1 ]; then echo data >> "$2"; else echo data > "$2"; fi
         fi
         shift
     done
@@ -66,6 +69,10 @@ TOOLS = (
     "wc",
     "cut",
     "cat",
+    "tail",
+    "grep",
+    "cp",
+    "mv",
 )
 
 
@@ -83,6 +90,8 @@ def _run(
     aria2c_code: int | None = None,
     urls: tuple[str, ...] = ("https://example.invalid/d/file.txt",),
     session: tuple[str, ...] = (),
+    extra_env: dict[str, str] | None = None,
+    precreate: dict[str, bytes] | None = None,
 ) -> tuple[subprocess.CompletedProcess, list[str]]:
     lib = tmp_path / "scripts" / "data" / "_lib"
     shutil.copytree(LIB, lib)
@@ -130,8 +139,14 @@ def _run(
             "FAKE_ARIA2C_CODE": str(aria2c_code or 0),
             "FAKE_ARIA2C_SESSION": " ".join(session),
             "URLS": " ".join(urls),
+            "FAKE_CURL_BODY": "",
+            "PYTHON": Path(sys.executable).as_posix(),
         }
     )
+    env.update(extra_env or {})
+    for rel, data in (precreate or {}).items():
+        (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+        (dest / rel).write_bytes(data)
     proc = subprocess.run(
         [_bash(), "-c", script], env=env, capture_output=True, text=True, timeout=60
     )
@@ -244,3 +259,298 @@ def test_aria2c_session_limits_curl_to_unfinished_files(tmp_path):
     assert "retrying 1 unfinished file(s)" in proc.stderr
     assert (out / "a.txt").read_text() == "complete-a"
     assert (out / "b.txt").read_text() == "data\n"
+
+
+def _skip_script_env(
+    tmp_path: Path,
+    name: str,
+    content: bytes,
+    dry_run: bool = False,
+    marker: str | None = None,
+    python: str | None = None,
+    pre: str = "",
+):
+    lib = tmp_path / "scripts" / "data" / "_lib"
+    shutil.copytree(LIB, lib)
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    n = len(content)
+    head = f"#!/usr/bin/env bash\nprintf 'Content-Length: {n}\r\n'\n"
+    (fake / "curl").write_bytes(head.encode())
+    (fake / "curl").chmod(0o755)
+    data = tmp_path / "d" / name
+    data.parent.mkdir()
+    data.write_bytes(content)
+    if marker is not None:
+        st = data.stat()
+        mtime = st.st_mtime_ns + (0 if marker == "match" else 1)
+        size = st.st_size
+        Path(str(data) + ".verified").write_bytes(f"{size} {mtime} full\n".encode())
+    script = (
+        'fb=$(cygpath -u "$FAKEBIN" 2>/dev/null || echo "$FAKEBIN"); '
+        'export PATH="$fb:$PATH"; . "$LIB/common.sh"; ' + pre + " "
+        'size_match_skip "$F" https://example.invalid/f && echo SKIP || echo FETCH'
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EPISTEME_")}
+    env.update(
+        {
+            "LIB": lib.as_posix(),
+            "FAKEBIN": fake.as_posix(),
+            "F": data.as_posix(),
+            "PYTHON": python or Path(sys.executable).as_posix(),
+        }
+    )
+    if dry_run:
+        env["EPISTEME_DRY_RUN"] = "1"
+    proc = subprocess.run(
+        [_bash(), "-c", script], env=env, capture_output=True, text=True, timeout=60
+    )
+    return proc.stdout.strip().splitlines()[-1], data
+
+
+def _good_zip(tmp_path: Path) -> bytes:
+    z = tmp_path / "good.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("a.xml", "<a/>" * 50)
+    return z.read_bytes()
+
+
+def _damaged(tmp_path: Path) -> bytes:
+    """Full size, tail zeroed: the central directory is gone, as after a stopped aria2c."""
+    good = _good_zip(tmp_path)
+    return good[:-30] + bytes(30)
+
+
+def test_size_match_skip_keeps_an_intact_zip(tmp_path):
+    out, data = _skip_script_env(tmp_path, "x.zip", _good_zip(tmp_path))
+    assert out == "SKIP" and data.is_file()
+
+
+def test_size_match_skip_moves_a_damaged_full_size_zip_aside(tmp_path):
+    # 2026-11-05: full-size DailyMed zips left by a stopped download passed the size check.
+    damaged = _damaged(tmp_path)
+    out, data = _skip_script_env(tmp_path, "x.zip", damaged)
+    assert out == "FETCH"
+    assert not data.exists()
+    bad = list(data.parent.glob("_bad_*/x.zip.bad"))
+    assert len(bad) == 1 and bad[0].read_bytes() == damaged
+
+
+def test_dry_run_never_tests_moves_or_marks_a_zip(tmp_path):
+    # a dry run does not read the file: it reports "would verify" and leaves everything alone
+    damaged = _damaged(tmp_path)
+    out, data = _skip_script_env(tmp_path, "x.zip", damaged, dry_run=True)
+    assert out == "SKIP" and data.read_bytes() == damaged
+    assert not Path(str(data) + ".verified").exists()
+    assert not list(data.parent.glob("_bad_*"))
+
+
+def test_a_non_zip_file_is_not_tested(tmp_path):
+    out, data = _skip_script_env(tmp_path, "x.gz", b"not a zip at all")
+    assert out == "SKIP" and data.is_file()
+
+
+def test_a_zip_that_downloads_damaged_is_recorded_failed_and_moved(tmp_path):
+    # the fake curl writes "data" (not a zip): the fetch "succeeds" but the file is damaged
+    proc, _ = _run(tmp_path, "0", urls=("https://example.invalid/d/x.zip",))
+    assert proc.returncode != 0
+    dest = tmp_path / "out"
+    assert not (dest / "x.zip").exists()
+    assert len(list(dest.glob("_bad_*/x.zip.bad"))) == 1
+
+
+def _zero_middle_zip(tmp_path: Path) -> bytes:
+    """A stored zip whose middle is zero-filled: tail and central directory intact."""
+    z = tmp_path / "mid.zip"
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_STORED) as zf:
+        zf.writestr("a.xml", bytes(range(256)) * 40)
+    raw = bytearray(z.read_bytes())
+    raw[3000:6000] = bytes(3000)
+    return bytes(raw)
+
+
+def test_size_skip_runs_the_full_test_so_a_zero_filled_middle_is_quarantined(tmp_path):
+    # 2026-11-10: six DailyMed zips with an intact tail and an unfetched middle passed the
+    # directory-only check. No marker means the full CRC test runs.
+    damaged = _zero_middle_zip(tmp_path)
+    out, data = _skip_script_env(tmp_path, "x.zip", damaged)
+    assert out == "FETCH" and not data.exists()
+    bad = list(data.parent.glob("_bad_*/x.zip.bad"))
+    assert len(bad) == 1 and bad[0].read_bytes() == damaged
+    assert not Path(str(data) + ".verified").exists()
+
+
+def test_size_skip_writes_a_marker_after_the_full_test_passes(tmp_path):
+    out, data = _skip_script_env(tmp_path, "x.zip", _good_zip(tmp_path))
+    marker = Path(str(data) + ".verified")
+    st = data.stat()
+    assert out == "SKIP" and marker.is_file()
+    assert marker.read_text().split() == [str(st.st_size), str(st.st_mtime_ns), "full"]
+
+
+def test_size_skip_trusts_a_matching_marker_without_the_full_test(tmp_path):
+    # the content would fail the full test; only the marker lets it through
+    out, data = _skip_script_env(tmp_path, "x.zip", _zero_middle_zip(tmp_path), marker="match")
+    assert out == "SKIP" and data.is_file()
+
+
+def test_size_skip_ignores_a_stale_marker(tmp_path):
+    out, data = _skip_script_env(tmp_path, "x.zip", _zero_middle_zip(tmp_path), marker="stale")
+    assert out == "FETCH" and not data.exists()
+    assert not Path(str(data) + ".verified").exists()
+
+
+def test_dry_run_writes_no_marker(tmp_path):
+    out, data = _skip_script_env(tmp_path, "x.zip", _good_zip(tmp_path), dry_run=True)
+    assert out == "SKIP" and not Path(str(data) + ".verified").exists()
+
+
+def test_a_fresh_download_with_a_zero_filled_middle_fails_the_full_crc_test(tmp_path):
+    body = tmp_path / "body.zip"
+    body.write_bytes(_zero_middle_zip(tmp_path))
+    proc, _ = _run(
+        tmp_path,
+        "0",
+        urls=("https://example.invalid/d/x.zip",),
+        extra_env={"FAKE_CURL_BODY": body.as_posix()},
+    )
+    dest = tmp_path / "out"
+    assert proc.returncode != 0
+    assert not (dest / "x.zip").exists()
+    assert len(list(dest.glob("_bad_*/x.zip.bad"))) == 1
+
+
+def test_an_intact_fresh_zip_is_kept(tmp_path):
+    body = tmp_path / "body.zip"
+    body.write_bytes(_good_zip(tmp_path))
+    proc, _ = _run(
+        tmp_path,
+        "0",
+        urls=("https://example.invalid/d/x.zip",),
+        extra_env={"FAKE_CURL_BODY": body.as_posix()},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "out" / "x.zip").is_file()
+    assert (tmp_path / "out" / "x.zip.verified").is_file()
+
+
+def test_a_python_that_does_not_run_never_quarantines_a_zip(tmp_path):
+    # the Microsoft Store stub: found on PATH, exits non-zero for everything
+    stub = tmp_path / "stub_python"
+    stub.write_bytes(b"#!/usr/bin/env bash" + chr(10).encode() + b"exit 9" + chr(10).encode())
+    stub.chmod(0o755)
+    body = tmp_path / "body.zip"
+    body.write_bytes(_good_zip(tmp_path))
+    proc, _ = _run(
+        tmp_path,
+        "0",
+        urls=("https://example.invalid/d/x.zip",),
+        extra_env={"FAKE_CURL_BODY": body.as_posix(), "PYTHON": stub.as_posix()},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "out" / "x.zip").is_file()
+    assert not list((tmp_path / "out").glob("_bad_*"))
+
+
+def test_a_zip_that_curl_did_not_finish_is_recorded_once_and_not_quarantined(tmp_path):
+    # HEAD then fetch both answer 22 (permanent): the partial file stays for a resume
+    proc, _ = _run(
+        tmp_path,
+        "22 22",
+        urls=("https://example.invalid/d/x.zip",),
+        precreate={"x.zip": b"partial"},
+    )
+    dest = tmp_path / "out"
+    assert proc.returncode != 0
+    assert (dest / "x.zip").read_bytes() == b"partial"
+    assert not list(dest.glob("_bad_*"))
+    failed = (dest / ".failed_files.txt").read_text(encoding="utf-8").splitlines()
+    assert len(failed) == 1
+
+
+def _stub(tmp_path: Path, body: str) -> str:
+    stub = tmp_path / "stub_python"
+    stub.write_bytes(("#!/usr/bin/env bash\n" + body + "\n").encode())
+    stub.chmod(0o755)
+    return stub.as_posix()
+
+
+def _has_unzip() -> bool:
+    proc = subprocess.run([_bash(), "-c", "command -v unzip"], capture_output=True, text=True)
+    return proc.returncode == 0
+
+
+def test_without_python_a_damaged_zip_is_quarantined_by_the_unzip_exit_code(tmp_path):
+    # unzip -t exits 2 (CRC error) or 9 (bad zip), not 1: any non-zero exit means damaged
+    if not _has_unzip():
+        pytest.skip("no unzip")
+    damaged = _zero_middle_zip(tmp_path)
+    out, data = _skip_script_env(tmp_path, "x.zip", damaged, python=_stub(tmp_path, "exit 9"))
+    assert out == "FETCH" and not data.exists()
+    assert len(list(data.parent.glob("_bad_*/x.zip.bad"))) == 1
+
+
+def test_without_python_an_intact_zip_is_kept_and_marked(tmp_path):
+    if not _has_unzip():
+        pytest.skip("no unzip")
+    out, data = _skip_script_env(
+        tmp_path, "x.zip", _good_zip(tmp_path), python=_stub(tmp_path, "exit 9")
+    )
+    assert out == "SKIP" and Path(str(data) + ".verified").is_file()
+
+
+def test_a_file_that_changes_during_the_full_test_is_not_skipped_or_marked(tmp_path):
+    # the stub passes the probe, answers the stamp call with the real python, and changes
+    # the mtime of the zip while the "full test" runs
+    real = Path(sys.executable).as_posix()
+    body = (
+        'if [ "$1" = "-c" ]; then exit 0; fi; '
+        f'if [ "$5" != "full" ]; then exec "{real}" "$@"; fi; '
+        'touch -d 2001-01-01 "$4"; exit 0'
+    )
+    out, data = _skip_script_env(
+        tmp_path, "x.zip", _good_zip(tmp_path), python=_stub(tmp_path, body)
+    )
+    assert out == "FETCH" and data.is_file()
+    assert not Path(str(data) + ".verified").exists()
+
+
+def test_a_zip_that_cannot_be_tested_at_all_is_fetched_not_skipped(tmp_path):
+    # no python and no unzip: zip_intact answers 2 -- the zip is not accepted unverified
+    out, data = _skip_script_env(
+        tmp_path, "x.zip", _good_zip(tmp_path), pre="zip_intact() { return 2; };"
+    )
+    assert out == "FETCH" and data.is_file()
+    assert not Path(str(data) + ".verified").exists()
+
+
+def test_the_stamp_has_nanosecond_mtime(tmp_path):
+    lib = tmp_path / "scripts" / "data" / "_lib"
+    shutil.copytree(LIB, lib)
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    f = tmp_path / "f.zip"
+    f.write_bytes(b"abc")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EPISTEME_")}
+    env.update(
+        {"LIB": lib.as_posix(), "F": f.as_posix(), "PYTHON": Path(sys.executable).as_posix()}
+    )
+    proc = subprocess.run(
+        [_bash(), "-c", '. "$LIB/common.sh"; _zip_stamp "$F"'],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.stdout.split() == ["3", str(f.stat().st_mtime_ns)]
+
+
+def test_a_restart_of_an_unfinished_download_removes_the_old_marker(tmp_path):
+    proc, _ = _run(
+        tmp_path,
+        "0",
+        urls=("https://example.invalid/d/f.bin",),
+        precreate={"f.bin": b"old", "f.bin.aria2": b"x", "f.bin.verified": b"3 1 full\n"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert not (tmp_path / "out" / "f.bin.verified").exists()

@@ -51,22 +51,29 @@ recorded with the release.
    compare ``left(col, 500)`` to use it (``WHERE left(name, 500) = left(%s, 500)``). Then
    ``ANALYZE``.
 3. **Row checks.** ``studies`` must be in the zip; its rows must equal its distinct
-   ``nct_id``; a table with zero rows fails; in each other table with ``nct_id``, the share of
-   rows whose ``nct_id`` is NULL or not in ``studies`` must be at most
-   ``EPISTEME_AACT_MAX_ORPHAN_SHARE``.
+   ``nct_id``; a table with zero rows fails unless its zip member is header-only and the table is in
+   ``Settings.aact_may_be_empty_tables`` (default ``search_results``; listed as
+   ``upstream_empty_tables``); in each other
+   table with ``nct_id``, the share of rows whose ``nct_id`` is NULL or not in ``studies``
+   must be at most ``EPISTEME_AACT_MAX_ORPHAN_SHARE``.
 4. **Names.** The distinct names of ``interventions.name`` and
    ``intervention_other_names.name`` go through ``load_substance.resolve_names`` (source
    ``aact``: exact normalised match, ``aact_name`` xref rows; no fuzzy match). The release table
    ``intervention_substance (nct_id, intervention_id, substance_key, moiety_key, method)``
    holds each intervention's matched substances (``method`` ``normalised_name`` or
-   ``normalised_other_name``). ``substance_key`` is the matched substance; ``moiety_key`` is
-   its active moiety (``substance.moiety_key``, or the substance itself when that is NULL),
+   ``normalised_other_name``), indexed on ``(nct_id, intervention_id)`` and analysed before the
+   coverage count (a new table has no statistics; the count was planned as a nested loop).
+   ``substance_key`` is the matched substance; ``moiety_key`` is its active moiety
+   (``substance.moiety_key``, or the substance itself when that is NULL),
    the key that the FAERS signal tables count on. Coverage is reported, not checked.
 5. **Switch,** one transaction under ``lock_timeout`` (``EPISTEME_REG_LOCK_TIMEOUT_S``): every
    view in ``aact`` is dropped and one view per table of the release is created (``SELECT``
    granted to ``episteme_app``), ``reg_release`` moves ``is_latest`` to the release
-   (``dataset='aact'``, ``release_id='<YYYYMMDD>'``), and the ``_release`` state row marks the
-   schema finished.
+   (``dataset='aact'``, ``release_id='<YYYYMMDD>'``), the ``_release`` state row marks the
+   schema finished, and the SQL lookup API owner role gets its reads on the new release
+   schema (``api_grants.apply_aact_grants``: only the AACT grants file, no ``episteme``
+   relation or function; nothing before the API grants file ran). A failure of that
+   step fails the switch with a message that names it.
 
 A failed check returns ``status`` ``failed``, records a ``failed`` ``reg_release`` row when the
 release has none, and leaves the previous release serving. The partial release schema stays;
@@ -121,7 +128,8 @@ from episteme import audit_trail
 from episteme.config import get_settings
 from episteme.data import checkpoint_markers
 from episteme.data.aact import dictionary as dct
-from episteme.data.checkpoint_markers import input_key
+from episteme.data.checkpoint_markers import in_skipped_dir, input_key
+from episteme.data.db.api_grants import apply_aact_grants
 from episteme.data.regulatory.load_reg import (
     database_name,
     db_marker_name,
@@ -148,6 +156,9 @@ INTERVENTION_SUBSTANCE = "intervention_substance"
 # dictionary table missing from the zip fails the load before a table loads, so the gate's
 # tables_with_rows floor (the dictionary's 52 tables less these three: 49) holds.
 KNOWN_ABSENT_TABLES: tuple[str, ...] = ("mesh_headings", "mesh_terms", "study_searches")
+# A table whose zip member holds the header line only is empty upstream, not a failed load.
+# The 2026-11-03 file has `search_results.txt` as the header line only (62 bytes). The row
+# check fails a table only when its member has data rows and the loaded table has none.
 # A change of the reading or typing rules changes the fingerprint, so a finished release is
 # not taken as current after such a change.
 LOADER_VERSION = 1
@@ -165,12 +176,14 @@ EXTRA_INDEXES: dict[str, tuple[str, ...]] = {
     "browse_conditions": ("mesh_term",),
     "browse_interventions": ("mesh_term",),
     INTERVENTION_SUBSTANCE: ("substance_key", "moiety_key"),
+    # graph_neighbours kind 'trial' (migration 0015) looks references up by PMID.
+    "study_references": ("pmid",),
 }
 # The text columns of EXTRA_INDEXES are indexed on left(col, INDEX_PREFIX_CHARS): at most
 # 4 bytes a character, so 2000 bytes, under the btree key limit (about 2700 bytes).
 INDEX_PREFIX_CHARS = 500
 # Columns that hold no free text: indexed whole.
-_WHOLE_INDEX_COLUMNS = frozenset({"nct_id", "substance_key", "moiety_key"})
+_WHOLE_INDEX_COLUMNS = frozenset({"nct_id", "substance_key", "moiety_key", "pmid"})
 # Estimated bytes of one row beyond its text, and of one field (the Python str object).
 _ROW_OVERHEAD = 64
 _FIELD_OVERHEAD = 50
@@ -262,7 +275,7 @@ def release_zips(raw_dir: Path) -> list[Path]:
         return []
     out: list[tuple[str, Path]] = []
     for p in base.rglob("*.zip"):
-        if not p.is_file() or not is_release_name(p.name):
+        if not p.is_file() or in_skipped_dir(p, base) or not is_release_name(p.name):
             continue
         try:
             out.append((release_id_from_zip(p), p))
@@ -798,15 +811,53 @@ def _build_indexes(conn: psycopg.Connection, schema: str, tables: Sequence[str])
     return built
 
 
+def member_has_data_rows(zip_path: Path, member: str) -> bool:
+    """Whether ``member`` has at least one record after the header line."""
+    rows = _iter_rows(zip_path, member)
+    next(rows, None)
+    return any(row for _line, row in rows)
+
+
+def upstream_empty_tables(zip_path: Path, state: dict[str, dict]) -> list[str]:
+    """The tables with zero loaded rows whose zip member has no data row (header only):
+    empty upstream. A state without a member name is never counted as upstream-empty."""
+    out: list[str] = []
+    for table, s in state.items():
+        member = (s.get("stats") or {}).get("member")
+        if not s["rows"] and member and not member_has_data_rows(zip_path, member):
+            out.append(table)
+    return sorted(out)
+
+
+def empty_tables(state: dict[str, dict], upstream_empty: Sequence[str] = ()) -> list[str]:
+    """The tables with zero rows that the file ships with data rows. A table in
+    ``upstream_empty`` (header-only member) is not a failure."""
+    return sorted(t for t, s in state.items() if not s["rows"] and t not in upstream_empty)
+
+
+def check_empty(
+    state: dict[str, dict], upstream_empty: Sequence[str], allowed: Sequence[str]
+) -> None:
+    """``_Invalid`` when ``studies`` has no rows (an empty release is never loaded, whatever
+    the zip holds), or when a table has no loaded row and is not an allowed upstream-empty
+    table: only a header-only member of a table in ``allowed``
+    (``Settings.aact_may_be_empty_tables``) may load with no row."""
+    if STUDIES in state and not state[STUDIES]["rows"]:
+        raise _Invalid("studies has no rows: the release is refused")
+    tolerated = [t for t in upstream_empty if t in allowed]
+    empty = empty_tables(state, tolerated)
+    if empty:
+        raise _Invalid(f"tables with zero rows: {', '.join(empty)}")
+
+
 def _check_rows(conn: psycopg.Connection, ctx: _Ctx, state: dict[str, dict]) -> dict:
     """The row checks of spec 4.4; ``_Invalid`` on a breach. Returns ``{"studies": n,
     "orphans": {table: n}, "orphan_shares": {table: share}, "missing_nct_id": [tables]}``;
     ``missing_nct_id`` lists the tables with no ``nct_id`` column (no orphan count)."""
     if STUDIES not in state:
         raise _Invalid("the zip has no studies table")
-    empty = sorted(t for t, s in state.items() if not s["rows"])
-    if empty:
-        raise _Invalid(f"tables with zero rows: {', '.join(empty)}")
+    upstream_empty = upstream_empty_tables(ctx.zip_path, state)
+    check_empty(state, upstream_empty, get_settings().aact_may_be_empty_tables)
     cols = _columns(conn, ctx.schema)
     studies = _t(ctx.schema, STUDIES)
     counts: dict[str, tuple[int, int]] = {}
@@ -836,6 +887,7 @@ def _check_rows(conn: psycopg.Connection, ctx: _Ctx, state: dict[str, dict]) -> 
         )
     return {
         "studies": rows,
+        "upstream_empty_tables": upstream_empty,
         "orphans": {t: o for t, (_n, o) in counts.items()},
         "orphan_shares": {t: (o / n if n else 0.0) for t, (n, o) in counts.items()},
         "missing_nct_id": sorted(
@@ -912,6 +964,16 @@ def _resolve_interventions(conn: psycopg.Connection, ctx: _Ctx) -> dict:
                         ),
                         (method, f"{SOURCE}_name", SOURCE),
                     )
+                # A table made a moment ago has no statistics and no index. Without them the
+                # coverage query below was planned as a nested loop over every intervention
+                # (it ran 6.5 hours). Index first, then ANALYZE: the planner then sees the
+                # row count and the lookup key.
+                cur.execute(
+                    sql.SQL("CREATE INDEX {} ON {} (nct_id, intervention_id)").format(
+                        sql.Identifier(f"{INTERVENTION_SUBSTANCE}_nct_idx"), target
+                    )
+                )
+                cur.execute(sql.SQL("ANALYZE {}").format(target))
                 coverage = {"interventions": 0, "interventions_matched": 0}
                 if sources and sources[0][0] == "interventions":
                     cur.execute(
@@ -1006,6 +1068,12 @@ def _switch(conn: psycopg.Connection, ctx: _Ctx, tables: Sequence[str], summary:
                             Jsonb({"dictionary_date": dct.DICTIONARY_DATE}),
                         ),
                     )
+                    # The SQL lookup API owner role reads the latest release schema only
+                    # (trials, graph_neighbours): grant it on the new one, revoke it on the
+                    # old ones, in this transaction. Only the AACT grants
+                    # (grants/0015_api_aact.sql, ruling R21); a no-op before the API grants
+                    # file created the role.
+                    _grant_api_owner(conn, seconds)
                 except psycopg.errors.LockNotAvailable as exc:
                     raise _Invalid(
                         f"could not lock the aact views or reg_release within {seconds} s "
@@ -1025,6 +1093,29 @@ def _switch(conn: psycopg.Connection, ctx: _Ctx, tables: Sequence[str], summary:
     except BaseException:
         audit_trail.rollback(conn)
         raise
+
+
+def _grant_api_owner(conn: psycopg.Connection, seconds: int | float) -> None:
+    """The switch's API grant step (``api_grants.apply_aact_grants``). A lock wait past
+    ``lock_timeout``, a deadlock or a concurrent catalog update of the release schemas
+    fails the switch with a message that names this step; the old release keeps serving."""
+    step = "the SQL lookup API owner grant step (grants/0015_api_aact.sql)"
+    try:
+        apply_aact_grants(conn)
+    except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected) as exc:
+        raise _Invalid(
+            f"{step} failed: no lock on the aact release schemas within {seconds} s "
+            f"(EPISTEME_REG_LOCK_TIMEOUT_S) or a deadlock: {str(exc).strip()}"
+        ) from exc
+    except psycopg.errors.InternalError_ as exc:
+        # "tuple concurrently updated" (SQLSTATE XX000): another session changed the
+        # same catalog row (a GRANT or REVOKE on an aact_r* schema) at the same time.
+        if "tuple concurrently updated" not in str(exc):
+            raise
+        raise _Invalid(
+            f"{step} failed: another session changed the privileges of an aact release "
+            "schema at the same time (tuple concurrently updated); run the load again"
+        ) from exc
 
 
 def _record_failed(conn: psycopg.Connection, release_id: str) -> None:
@@ -1187,6 +1278,8 @@ def load_release(
             "dictionary": {k: v for k, v in result["dictionary"].items() if k != "columns"},
             "tables": {t: s["rows"] for t, s in state.items()},
             "orphans": result["orphans"],
+            # The tables whose zip member is header-only: empty upstream, not a failed load.
+            "upstream_empty_tables": result["upstream_empty_tables"],
             # The tables with no nct_id column (search_terms): no orphan count, and the
             # gate counts them as checked.
             "missing_nct_id": result["missing_nct_id"],

@@ -181,8 +181,9 @@ url_key = "OPENFDA_CATALOG"
 format = "openfda_json"
 jurisdiction = "US"
 record_key = []
-substance_fields = ["products.ingredient"]
-product_fields = ["application_number"]
+# Each record holds a list of products; names and application numbers sit inside it (file checked 2026-11-09).
+substance_fields = ["products.active_ingredients.name"]
+product_fields = ["products.application_number"]
 cadence = "monthly"
 
 [feeds.fda_shortages]
@@ -194,4 +195,6 @@ record_key = []
 substance_fields = ["generic_name"]
 product_fields = ["package_ndc"]
 date_field = "update_date"
+# openFDA shortages write slash dates as MM/DD/YYYY (09/20/2023).
+date_order = "mdy"
 cadence = "monthly"

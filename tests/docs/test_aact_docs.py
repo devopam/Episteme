@@ -96,7 +96,9 @@ def test_runbook_has_an_aact_section_with_the_operator_steps():
         assert phrase in sec, phrase
     # The dispatcher carries --zip, so the gate pass applies: no direct wrapper call.
     assert "load_aact.sh --zip" not in sec
-    rationale = doc(RUNBOOK).split("`tables_with_rows` at least 49")[1][:600]
+    rationale = doc(RUNBOOK).split("`counts.tables_with_rows_or_upstream_empty` at least 49")[1][
+        :600
+    ]
     assert "mesh_headings" in rationale and "never enters the load state" in rationale
     # The steps: a load, the release switch, dropping an old schema, the EPAR counts.
     for title in (
@@ -111,8 +113,9 @@ def test_runbook_has_an_aact_section_with_the_operator_steps():
 def test_runbook_migration_loop_applies_and_checks_0011():
     text = doc(RUNBOOK)
     loop = [ln for ln in text.splitlines() if "for f in 0002_container_and_book_parts" in ln][0]
-    assert loop.split("; do")[0].split()[-1] == "0011_label_section_ordinal"
-    assert "expect `t|t|t|t|t|t`" in text and "column_name=\\$\\$ordinal\\$\\$" in text
+    assert "0011_label_section_ordinal" in loop.split("; do")[0].split()
+    assert loop.split("; do")[0].split()[-1] == "0018_question_terms"
+    assert "expect `t|t|t|t|t|t|t|t`" in text and "column_name=\\$\\$ordinal\\$\\$" in text
     row = [ln for ln in text.splitlines() if ln.startswith("| `0011_label_section_ordinal")][0]
     assert "first `ema_epar` load" in row and "extract" not in row
 

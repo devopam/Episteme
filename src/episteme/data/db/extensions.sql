@@ -32,3 +32,13 @@ DO $$ BEGIN
 EXCEPTION WHEN insufficient_privilege OR undefined_file OR feature_not_supported THEN
     RAISE NOTICE 'pg_search unavailable - BM25 indexes deferred (migrate 0001)';
 END $$;
+
+-- pg_textsearch (BM25 indexes of the passage search, migration 0019) must be in
+-- shared_preload_libraries and needs a superuser for CREATE EXTENSION; without it,
+-- migration 0019 stops and search_passages reports the missing indexes.
+DO $$ BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_textsearch;
+EXCEPTION WHEN insufficient_privilege OR undefined_file OR feature_not_supported
+               OR object_not_in_prerequisite_state THEN
+    RAISE NOTICE 'pg_textsearch unavailable - migration 0019 needs it (superuser, shared_preload_libraries)';
+END $$;

@@ -13,7 +13,8 @@ inside a savepoint, and the savepoint is rolled back.
 Row rules (see the module tests):
 
 * Exact duplicate rows are dropped and counted first. The row count that is checked
-  against EMA's ``meta.total_records`` is the count after that step.
+  against EMA's ``meta.total_records`` is the number of distinct record keys left
+  after that step (a key may repeat with other content, see below).
 * A dataset with an empty ``record_key`` list uses a hash of the row as its key.
 * A non-exact repeat of a ``record_key`` is not dropped silently: it is counted
   (``conflicts``) and the last row seen is kept. It is not a failure.
@@ -52,7 +53,7 @@ from psycopg.types.json import Jsonb
 from episteme import audit_trail
 from episteme.config import get_settings
 from episteme.data import checkpoint_markers
-from episteme.data.checkpoint_markers import input_key
+from episteme.data.checkpoint_markers import in_skipped_dir, input_key
 from episteme.data.regulatory.feeds import Feed, source_feeds
 from episteme.data.regulatory.normalize import (
     fits_index,
@@ -71,7 +72,7 @@ SOURCES = ("ema", "openfda")
 EXPECTED_TOTAL: dict[str, Callable[[Path], int | None]] = {"ema_json": ema_total}
 _NAME_STEM = 16
 _HASH_LEN = 8
-_DATE_FORMATS = ("%Y%m%d", "%d/%m/%Y")
+_SLASH_FORMATS = {"dmy": "%d/%m/%Y", "mdy": "%m/%d/%Y"}
 
 
 # ---------------------------------------------------------------------------
@@ -151,9 +152,13 @@ def field_values(row: dict, path: str) -> list[str]:
     return out
 
 
-def parse_date(value: Any) -> date | None:
-    """A date from an ISO string (a time part is ignored), ``YYYYMMDD``,
-    ``DD/MM/YYYY`` or a date object; ``None`` otherwise."""
+def parse_date(value: Any, order: str = "dmy") -> date | None:
+    """A date from an ISO string (a time part is ignored), ``YYYYMMDD``, a slash date or a
+    date object; ``None`` otherwise. ``order`` is the order of a slash date: ``dmy``
+    (``DD/MM/YYYY``, the default) or ``mdy`` (``MM/DD/YYYY``). It comes from the feed;
+    the two orders are never tried in turn, as ``03/10/2026`` would be read wrong."""
+    if order not in _SLASH_FORMATS:
+        raise ValueError(f"unknown date order {order!r}")
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
@@ -165,7 +170,7 @@ def parse_date(value: Any) -> date | None:
         return date.fromisoformat(v[:10])
     except ValueError:
         pass
-    for fmt in _DATE_FORMATS:
+    for fmt in ("%Y%m%d", _SLASH_FORMATS[order]):
         try:
             return datetime.strptime(v, fmt).date()
         except ValueError:
@@ -242,7 +247,7 @@ class RowPreparer:
         if feed.date_field:
             raw = field_values(row, feed.date_field)
             if raw:
-                event_date = parse_date(raw[0])
+                event_date = parse_date(raw[0], feed.date_order)
                 if event_date is None:
                     stats["bad_dates"] += 1
         return {
@@ -430,8 +435,15 @@ def _check_counts(feed: Feed, paths: Sequence[Path], prep: RowPreparer) -> int |
     total = reader(paths[0])
     if total is None:
         raise _Invalid("the feed declares no meta.total_records")
-    if rows_after != total:
-        raise _Invalid(f"{rows_after} rows after dropping duplicates, meta.total_records = {total}")
+    # EMA's total counts records, and a record key can repeat with other content (the
+    # non-exact repeat is counted as a conflict and the last row is kept): compare the
+    # total with the distinct keys that are left after the exact duplicates went.
+    keys = prep.distinct_keys
+    if keys != total:
+        raise _Invalid(
+            f"{keys} distinct record keys after dropping exact duplicates "
+            f"({rows_after} rows), meta.total_records = {total}"
+        )
     return total
 
 
@@ -539,7 +551,7 @@ def feed_files(source: str, feed: Feed, raw_dir: Path) -> list[Path]:
     base = raw_dir / "drug" / tag
     if not base.is_dir():
         return []
-    return sorted(p for p in base.rglob("*.zip") if p.is_file())
+    return sorted(p for p in base.rglob("*.zip") if p.is_file() and not in_skipped_dir(p, base))
 
 
 def marker_name_for(feed: Feed, release_id: str, raw_dir: Path) -> str:

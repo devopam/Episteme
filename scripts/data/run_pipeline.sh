@@ -16,7 +16,7 @@ fi
 [ -n "$PY" ] || die "python not found (set PYTHON=/path/to/python)"
 
 usage() {
-    echo "usage: $0 <source> <all|download|extract|load|graph|materialize|enrich|serialize> [--dry-run] [--force] [--reason REASON] [--max-files N] [--bulk] [--no-wait] [--skip-unit NAME --reason REASON] [--sample] [--skip-gate --reason REASON] [--allow-partial --reason REASON] [--zip PATH]" >&2
+    echo "usage: $0 <source> <all|download|extract|load|graph|materialize|enrich|serialize|embed|passages|snapshot> [--dry-run] [--force] [--reason REASON] [--max-files N] [--bulk] [--no-wait] [--skip-unit NAME --reason REASON] [--sample] [--skip-gate --reason REASON] [--allow-partial --reason REASON] [--zip PATH]" >&2
     echo "       $0 corpus materialize   # alias: writes the same 03_corpus shard as 'pmc materialize'" >&2
     exit 2
 }
@@ -45,6 +45,7 @@ NO_WAIT=0
 REASON=""
 MAX_FILES=""
 SKIP_UNITS=()
+SYSTEMS=()
 # I1: unrecognised tokens are wrapper MODE positionals (openalex `parquet`,
 # hf_corpus `<repo_id>`, chembl `all`, …). Collect and forward them to the
 # table-driven wrapper rather than WARN-and-drop — the wrapper is the layer that
@@ -89,6 +90,15 @@ while [ $# -gt 0 ]; do
         # aact load only: load this release zip instead of the newest one. The gate pass
         # check applies as for any other full run.
         --zip) ZIP_SET=1; ZIP_PATH="${2:-}"; shift; [ $# -gt 0 ] && shift ;;
+        # refmeta only: load or download just the named code systems (repeatable). Other
+        # sources keep the old behaviour: the token falls through to the passthrough list.
+        --system)
+            if [ "$SOURCE" = "refmeta" ]; then
+                [ $# -ge 2 ] && [ -n "$2" ] || die "--system requires a system name" 2
+                SYSTEMS+=("$2"); shift 2
+            else
+                passthrough+=("$1"); shift
+            fi ;;
         *) passthrough+=("$1"); shift ;;
     esac
 done
@@ -119,6 +129,23 @@ if [ "$BULK" = "1" ] && { [ "$SOURCE" = "ema" ] || [ "$SOURCE" = "openfda" ] || 
     # reg_record partitions, FAERS generations and AACT release schemas carry their own
     # indexes; the articles index group is not theirs.
     die "$SOURCE does not support --bulk (its load builds its own indexes)" 2
+fi
+if [ "$BULK" = "1" ] && [ "$SOURCE" = "openalex" ]; then
+    # The openalex load skips works that pubmed/pmc hold by probing articles_pmid_idx,
+    # articles_pmcid_idx and the lower(doi) indexes; --bulk would drop the first two,
+    # fail every shard and then rebuild the whole articles group for nothing.
+    die "openalex does not support --bulk (its pubmed/pmc dedup needs the articles indexes that --bulk drops)" 2
+fi
+if [ "$BULK" = "1" ] && { [ "$SOURCE" = "pubmed" ] || [ "$SOURCE" = "pmc" ]; }     && [ "$STAGE" = "load" ] && [ "${EPISTEME_DRY_RUN:-0}" != "1" ]; then
+    # The pubmed/pmc load sweeps the openalex rows it duplicates (Ruling R2) and probes the key
+    # indexes that --bulk drops; the loader would refuse after the drop and leave them dropped.
+    oa_rc=0
+    "$PY" -m episteme.ops.openalex_rows || oa_rc=$?
+    if [ "$oa_rc" -eq 1 ]; then
+        die "$SOURCE --bulk is refused while episteme.articles_openalex holds rows: --bulk drops the indexes the openalex sweep needs. Load without --bulk (drift log 2026-11-16, ruling R2)." 2
+    elif [ "$oa_rc" -ne 0 ]; then
+        die "could not check episteme.articles_openalex for rows (exit $oa_rc)" 1
+    fi
 fi
 if [ "$ZIP_SET" = "1" ]; then
     { [ "$SOURCE" = "aact" ] && [ "$STAGE" = "load" ]; } || die "--zip is valid with aact load only" 2
@@ -190,7 +217,14 @@ declare -A WRAPPER=(
     [cdisc_bc]="cdisc_bc/download_cdisc_bc.sh"
     [cdisc_ct]="cdisc_ct/download_cdisc_ct.sh"
     [cdisc_usdm]="cdisc_usdm/download_cdisc_usdm.sh"
+    [ich]="reference_docs/download_reference_docs.sh"
+    [meddra_ptc]="reference_docs/download_reference_docs.sh"
+    [ema_guidance]="reference_docs/download_reference_docs.sh"
+    [refmeta]="refmeta/download_refmeta.sh"
 )
+
+# ich, meddra_ptc and ema_guidance (reference documents) are download-only: they sit in
+# WRAPPER and in no stage list, so extract, load and the rest are refused for them.
 
 # SP2 literature sources: the six that get the full extract -> load -> graph
 # chain (dispatch to $HERE/<source>/<stage>_<source>.sh). Every other source is
@@ -210,7 +244,7 @@ _is_structured() { case " $STRUCTURED_SOURCES " in *" $1 "*) return 0 ;; *) retu
 # release. ema and openfda load into episteme.reg_record (one partition per release;
 # src/episteme/data/regulatory/load_reg.py); aact loads into its own schema per release,
 # exposed by the views of schema aact (src/episteme/data/aact/load_aact.py).
-REG_SOURCES="ema openfda aact"
+REG_SOURCES="ema openfda aact refmeta"
 _is_reg() { case " $REG_SOURCES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # The FAERS generation loader (src/episteme/data/regulatory/faers/load.py).
@@ -233,7 +267,7 @@ if [ "$SOURCE" != "corpus" ] && [ "$SOURCE" != "openfda_faers" ] && [ -z "${WRAP
 fi
 
 case "$STAGE" in
-    all|download|extract|load|graph|materialize|enrich|serialize) ;;
+    all|download|extract|load|graph|materialize|enrich|serialize|embed|passages|snapshot) ;;
     *) usage ;;
 esac
 
@@ -247,7 +281,7 @@ fi
 # `all` is in the list too: it runs a write stage, so the review wants the
 # combination refused outright, not run download-only and silently partial.
 case "$STAGE" in
-    extract|load|graph|enrich|materialize|serialize|all)
+    extract|load|graph|enrich|materialize|serialize|embed|passages|snapshot|all)
         [ "${EPISTEME_DRY_RUN:-0}" != "1" ] \
             || die "$SOURCE $STAGE writes the DB — --dry-run is supported on 'download' only" 3 ;;
 esac
@@ -287,6 +321,19 @@ if [ "$SOURCE" != "pmc" ] && [ "$SOURCE" != "corpus" ]; then
             litw="$HERE/$SRC_DIR/graph_$SOURCE.sh"
             [ -f "$litw" ] || die "wrapper not found: $litw (not yet implemented?)" 3
             ;;
+        embed)
+            [ "$SOURCE" = "mesh" ] || die "embed is wired for mesh only" 3
+            embedw="$HERE/$SRC_DIR/embed_$SOURCE.sh"
+            [ -f "$embedw" ] || die "wrapper not found: $embedw (not yet implemented?)" 3
+            ;;
+        passages)
+            die "passages is wired for pmc only" 3
+            ;;
+        snapshot)
+            [ "$SOURCE" = "dailymed" ] || die "snapshot is wired for dailymed only" 3
+            snapw="$HERE/$SRC_DIR/snapshot_$SOURCE.sh"
+            [ -f "$snapw" ] || die "wrapper not found: $snapw (not yet implemented?)" 3
+            ;;
         serialize)
             _is_structured "$SOURCE" || die "$SOURCE $STAGE is not in SP4 — SP2 (literature) territory" 3
             structw="$HERE/$SRC_DIR/serialize_$SOURCE.sh"
@@ -324,6 +371,10 @@ fi
 if [ "$SOURCE" = "pmc" ]; then
     case "$STAGE" in
         download|extract|load|graph|materialize|enrich|all) ;;
+        passages)
+            passw="$HERE/pmc/passages_pmc.sh"
+            [ -f "$passw" ] || die "wrapper not found: $passw (not yet implemented?)" 3
+            ;;
         # Message distinguished from the belt-and-braces case-arm below on
         # purpose: a dispatch test asserting only "not wired" would still
         # pass if this early guard were ever deleted (the case-arm alone
@@ -438,6 +489,21 @@ if [ "$SAMPLE" = "1" ]; then
             die "--sample load: migrations-check failed (rc=$mig_rc)" 1
         fi
     fi
+    if [ "$STAGE" = "load" ]; then
+        case "$SOURCE" in
+            ema|openfda|openfda_faers)
+                # The coverage figures of these sources need real substance data.
+                sub_rc=0
+                sub_out="$("$PY" -m episteme.ops.gate substance-check)" || sub_rc=$?
+                sub_out="${sub_out//$'\r'/}"
+                if [ "$sub_rc" -eq 1 ] && [ -n "$sub_out" ]; then
+                    die "--sample load: $sub_out" 2
+                elif [ "$sub_rc" -ne 0 ]; then
+                    die "--sample load: substance-check failed (rc=$sub_rc)" 1
+                fi
+                ;;
+        esac
+    fi
     # `gate run` starts the stage from Python: on Windows it needs the path of
     # this bash, or the system search finds the WSL bash in System32 first.
     if command -v cygpath >/dev/null 2>&1; then
@@ -480,7 +546,8 @@ export EPISTEME_STOP_FILE
 _lock_kind() {
     case "$1" in
         download) echo download ;;
-        extract|serialize|load|graph|enrich|materialize) echo heavy ;;
+        extract|serialize|load|graph|enrich|materialize|embed|passages) echo heavy ;;
+        snapshot) echo heavy ;;
     esac
 }
 LOCK_KIND=""     # the lock this run holds now (acquired or re-entered)
@@ -702,6 +769,7 @@ run_stage() {
             3)
                 case "$SOURCE:$name" in
                     ema:download|ema_epar:download) exit 3 ;;
+                    ich:download|meddra_ptc:download|ema_guidance:download) exit 3 ;;
                 esac
                 exit 1 ;;
             *) exit 1 ;;
@@ -731,6 +799,15 @@ fi
 # table-driven wrappers instead read EPISTEME_DRY_RUN from the environment.
 [ "${EPISTEME_DRY_RUN:-0}" = "1" ] && download_args+=(--dry-run)
 [ "$FORCE" = "1" ] && extract_args+=(--force)
+# pmc passages: --max-files N counts XML files (not id buckets); --force re-does every bucket.
+passages_args=()
+[ -n "$MAX_FILES" ] && passages_args+=(--max-files "$MAX_FILES")
+[ "$FORCE" = "1" ] && passages_args+=(--force)
+# dailymed snapshot: --force --reason R overrides its incomplete-load refusal (audited);
+# --release-id YYYY-MM-DD rides the passthrough list.
+snapshot_args=()
+[ "$FORCE" = "1" ] && snapshot_args+=(--force --reason "$REASON")
+snapshot_args+=("${passthrough[@]+"${passthrough[@]}"}")
 
 # --skip-unit NAME ... --reason R: forwarded to the one named stage only
 # (extract, serialize or load; the validation above rejects every other use).
@@ -743,6 +820,7 @@ extract_args+=("${skip_args[@]+"${skip_args[@]}"}" "${skip_reason[@]+"${skip_rea
 load_args+=("${skip_args[@]+"${skip_args[@]}"}")
 [ "$FORCE" = "1" ] || load_args+=("${skip_reason[@]+"${skip_reason[@]}"}")
 [ "$ZIP_SET" = "1" ] && load_args+=(--zip "$ZIP_PATH")
+for _s in "${SYSTEMS[@]+"${SYSTEMS[@]}"}"; do load_args+=(--system "$_s"); done
 if [ "$ALLOW_PARTIAL" = "1" ]; then
     load_args+=(--allow-partial)
     [ "$FORCE" = "1" ] || load_args+=(--reason "$REASON")
@@ -777,8 +855,13 @@ struct_serialize_args+=("${skip_args[@]+"${skip_args[@]}"}" "${skip_reason[@]+"$
 # (pmc's download_pmc.py takes --limit N), the SP3 wrappers take --max-files N
 # and --force --reason R. --dry-run is NOT here — it rides EPISTEME_DRY_RUN.
 wrapper_args=()
+# The reference document sources share one wrapper: it takes the source as its first argument.
+case "$SOURCE" in
+    ich|meddra_ptc|ema_guidance) wrapper_args+=("$SOURCE") ;;
+esac
 [ -n "$MAX_FILES" ] && wrapper_args+=(--max-files "$MAX_FILES")
 [ "$FORCE" = "1" ] && wrapper_args+=(--force --reason "$REASON")
+for _s in "${SYSTEMS[@]+"${SYSTEMS[@]}"}"; do wrapper_args+=(--system "$_s"); done
 # I1: forward the collected MODE positionals last (guard the expansion for set -u).
 [ "${#passthrough[@]}" -eq 0 ] || wrapper_args+=("${passthrough[@]}")
 
@@ -788,6 +871,8 @@ wpath="${wpath:-}"
 idmapw="${idmapw:-}"
 litw="${litw:-}"
 structw="${structw:-}"
+embedw="${embedw:-}"
+snapw="${snapw:-}"
 
 # Best-effort: a down/unreachable DB must not silently skip the run_start
 # bracket. extract's own audit already degrades to a file-only mirror when
@@ -922,6 +1007,8 @@ if [ "$SOURCE" = "pmc" ]; then
         graph)       run_stage graph "$HERE/pmc/graph_pmc.sh" "${graph_args[@]}" ;;
         materialize) run_stage materialize "$HERE/materialize_corpus.sh" ;;
         enrich)      run_stage enrich "$HERE/pmc/enrich_pmc.sh" ;;
+        # Not part of `all`: run it after `pmc load` (it reads the loaded article ids).
+        passages)    run_stage passages "$HERE/pmc/passages_pmc.sh" "${passages_args[@]+"${passages_args[@]}"}" ;;
         all)
             run_stage download "$HERE/pmc/download_pmc.sh" "${download_args[@]}"
             run_stage extract "$HERE/pmc/extract_pmc.sh" "${extract_args[@]}"
@@ -959,9 +1046,14 @@ else
             ;;
         graph)    run_stage graph bash "$HERE/$SRC_DIR/graph_$SOURCE.sh" "${graph_args[@]}" ;;
         serialize) run_stage serialize bash "$HERE/$SRC_DIR/serialize_$SOURCE.sh" "${struct_serialize_args[@]}" ;;
+        # mesh only (validated above); not part of `all`. The trial is --limit N, which
+        # reaches the wrapper through the passthrough list.
+        embed)    run_stage embed bash "$embedw" "${passthrough[@]+"${passthrough[@]}"}" ;;
+        # dailymed only (validated above); not part of `all`: run it after `dailymed load`.
+        snapshot) run_stage snapshot bash "$snapw" "${snapshot_args[@]+"${snapshot_args[@]}"}" ;;
         enrich)
             if [ "$SOURCE" = "europepmc_lite" ]; then
-                run_stage enrich bash "$HERE/europepmc/lite_metadata/enrich_europepmc_lite.sh"
+                run_stage enrich bash "$HERE/europepmc/lite_metadata/enrich_europepmc_lite.sh" "${load_args[@]}"
             else
                 die "$SOURCE enrich is not wired" 3
             fi

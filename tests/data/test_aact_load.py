@@ -207,11 +207,11 @@ def test_missing_dictionary_tables_are_reported_and_only_the_known_three_are_all
 
 
 def test_the_packaged_dictionary_minus_the_known_three_is_the_tables_floor():
-    """The gate floor of ``tables_with_rows`` is the dictionary tables less the three that
-    the zip leaves out: absent tables never enter the load state."""
+    """The gate floor of ``tables_with_rows_or_upstream_empty`` is the dictionary tables
+    less the three that the zip leaves out: absent tables never enter the load state."""
     from episteme.ops import gate
 
-    floor = gate.load_rules("aact")["load"]["min_counts"]["tables_with_rows"]
+    floor = gate.load_rules("aact")["load"]["min_counts"]["tables_with_rows_or_upstream_empty"]
     assert floor == len(dct.read_dictionary()) - len(la.KNOWN_ABSENT_TABLES) == 49
 
 
@@ -281,6 +281,11 @@ def test_text_indexes_use_a_prefix_so_no_value_is_too_long():
         "intervention_substance", ["nct_id", "substance_key", "moiety_key", "method"]
     ) == [("nct_id", None), ("substance_key", None), ("moiety_key", None)]
     assert la.index_plan("conditions", ["id", "name"]) == []  # no such columns, no index
+    # graph_neighbours 'trial': the PMID (digits, no free text) is indexed whole.
+    assert la.index_plan("study_references", ["id", "nct_id", "pmid", "citation"]) == [
+        ("nct_id", None),
+        ("pmid", None),
+    ]
     # 500 characters of up to 4 bytes stay under the btree key limit (about 2700 bytes).
     assert la.INDEX_PREFIX_CHARS * 4 <= 2700
     text = la.index_statement("aact_r20261103", "interventions", "name", 500).as_string(None)
@@ -449,7 +454,7 @@ def _fixture_dictionary() -> dict[str, list[dict]]:
 
 
 @pytest.fixture
-def db(_schema, pg_conn, monkeypatch, tmp_path):
+def db(_schema, pg_conn, clean_substance, monkeypatch, tmp_path):
     monkeypatch.setenv("EPISTEME_ACTOR", "test")
     monkeypatch.setenv("EPISTEME_PROCESSED_ROOT", str(tmp_path / "proc"))
     monkeypatch.setattr(dct, "read_dictionary", _fixture_dictionary)
@@ -497,6 +502,165 @@ def _load(conn, tmp_path, members=None, name=ZIP_NAME, **kw):
     return la.load_release(conn, z, raw_dir=raw, run_id="t", **kw)
 
 
+class _RecCursor:
+    """Records each statement; answers the few reads that ``_resolve_interventions`` makes."""
+
+    def __init__(self, log: list[str]) -> None:
+        self.log = log
+        self._last = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, query, params=None):
+        self._last = query.as_string(None) if hasattr(query, "as_string") else str(query)
+        self.log.append(self._last)
+
+    def fetchall(self):
+        return [("aspirin",)]
+
+    def fetchone(self):
+        return (7, 3) if "FILTER" in self._last else (3,)
+
+    def copy(self, query):
+        self.log.append("COPY")
+        return _RecCopy()
+
+
+class _RecCopy:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def write_row(self, row):
+        pass
+
+
+class _RecConn:
+    def __init__(self, log: list[str]) -> None:
+        self.log = log
+
+    def cursor(self):
+        return _RecCursor(self.log)
+
+
+def test_coverage_count_runs_after_the_index_and_analyze(monkeypatch):
+    """A new table has no statistics: the index and ANALYZE come before the coverage SELECT
+    (without them the count ran as a nested loop for hours)."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    log: list[str] = []
+    monkeypatch.setattr(
+        la,
+        "_columns",
+        lambda conn, schema: {
+            "interventions": ["id", "nct_id", "name"],
+        },
+    )
+    monkeypatch.setattr(la, "resolve_names", lambda conn, names, source: {"matched": 1})
+    monkeypatch.setattr(la.audit_trail, "deferred_mirror", lambda conn: nullcontext())
+    monkeypatch.setattr(la.audit_trail, "record", lambda *a, **k: None)
+    monkeypatch.setattr(la.audit_trail, "commit", lambda conn: None)
+    monkeypatch.setattr(la.audit_trail, "rollback", lambda conn: None)
+    ctx = SimpleNamespace(schema="aact_20261103", release_id="20261103", run_id="r")
+    out = la._resolve_interventions(_RecConn(log), ctx)
+
+    def first(needle: str) -> int:
+        return next(i for i, q in enumerate(log) if needle in q)
+
+    insert, index, analyze, coverage = (
+        first("INSERT INTO"),
+        first("CREATE INDEX"),
+        first('ANALYZE "aact_20261103"'),
+        first("FILTER"),
+    )
+    assert insert < index < analyze < coverage
+    assert "(nct_id, intervention_id)" in log[index]
+    assert 'ON "aact_20261103"."intervention_substance"' in log[index]
+    assert log[analyze].strip().endswith('"aact_20261103"."intervention_substance"')
+    assert out["interventions"] == 7 and out["interventions_matched"] == 3
+
+
+def _switch_with_grants(monkeypatch, grants) -> list[str]:
+    """Run ``_switch`` on a recording connection; ``grants`` stands in for the AACT grant
+    step. Every other owner-grants entry point fails the test if called."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from episteme.data.db import api_grants
+
+    log: list[str] = []
+    monkeypatch.setattr(la.audit_trail, "deferred_mirror", lambda conn: nullcontext())
+    monkeypatch.setattr(la.audit_trail, "record", lambda *a, **k: None)
+    monkeypatch.setattr(la.audit_trail, "commit", lambda conn: log.append("COMMIT"))
+    monkeypatch.setattr(la.audit_trail, "rollback", lambda conn: log.append("ROLLBACK"))
+    monkeypatch.setattr(la, "apply_aact_grants", lambda conn: grants(log))
+
+    def full(conn):
+        raise AssertionError("the AACT switch must not run the full owner grants")
+
+    monkeypatch.setattr(api_grants, "apply_owner_grants", full)
+    ctx = SimpleNamespace(
+        schema="aact_r20261103", release_id="20261103", run_id="r", fp="fp", key="aact/x.zip"
+    )
+    la._switch(_RecConn(log), ctx, ["studies"], {"rows": 3})
+    return log
+
+
+def test_switch_grants_the_api_owner_the_new_release(monkeypatch):
+    """The switch applies ONLY the AACT part of the API owner grants
+    (api_grants.apply_aact_grants, grants/0015_api_aact.sql) in its transaction, after
+    reg_release names the new release the latest: no manual step after an AACT load
+    (ruling R20), and no grant on an episteme relation or function (ruling R21)."""
+    log = _switch_with_grants(monkeypatch, lambda log: log.append("AACT GRANTS"))
+
+    def first(needle: str) -> int:
+        return next(i for i, q in enumerate(log) if needle in q)
+
+    assert first("reg_release") < first("AACT GRANTS") < first("COMMIT")
+    assert log.count("AACT GRANTS") == 1
+    assert la.__dict__.get("apply_owner_grants") is None
+
+
+def test_switch_names_the_grant_step_on_a_lock_timeout(monkeypatch):
+    """A lock wait in the grant step is not reported as a lock on the aact views or
+    reg_release: the message names the grant step; the switch does not commit."""
+
+    def locked(log):
+        raise psycopg.errors.LockNotAvailable("canceling statement due to lock timeout")
+
+    with pytest.raises(la._Invalid) as info:
+        _switch_with_grants(monkeypatch, locked)
+    message = str(info.value)
+    assert "grant step" in message and "0015_api_aact.sql" in message
+    assert "aact views or reg_release" not in message
+
+
+def test_switch_names_the_grant_step_on_a_concurrent_catalog_update(monkeypatch):
+    """ "tuple concurrently updated" is SQLSTATE XX000 (psycopg InternalError_): mapped to
+    a message that names the grant step. Another internal error is not hidden."""
+    assert psycopg.errors.lookup("XX000") is psycopg.errors.InternalError_
+
+    def concurrent(log):
+        raise psycopg.errors.InternalError_("tuple concurrently updated")
+
+    with pytest.raises(la._Invalid) as info:
+        _switch_with_grants(monkeypatch, concurrent)
+    assert "grant step" in str(info.value) and "concurrently" in str(info.value)
+
+    def other(log):
+        raise psycopg.errors.InternalError_("cache lookup failed for relation 1")
+
+    with pytest.raises(psycopg.errors.InternalError_):
+        _switch_with_grants(monkeypatch, other)
+
+
 @pytest.mark.pg
 def test_release_loads_and_views_switch(db, tmp_path):
     out = _load(db, tmp_path)
@@ -523,6 +687,26 @@ def test_release_loads_and_views_switch(db, tmp_path):
     from episteme.data.regulatory.load_reg import latest_release
 
     assert latest_release(db, "aact") == "20261103"
+    # The SQL lookup API owner role reads the new release (once its grants file has run).
+    if _all(db, "SELECT to_regrole('episteme_api_owner') IS NOT NULL") == [(True,)]:
+        assert _all(
+            db,
+            "SELECT has_schema_privilege('episteme_api_owner', 'aact_r20261103', 'USAGE'), "
+            "has_table_privilege('episteme_api_owner', 'aact_r20261103.studies', 'SELECT')",
+        ) == [(True, True)]
+        # Only the AACT grants ran (ruling R21): the module rebuilt the schema episteme,
+        # and the switch granted the owner nothing on it or on reg_release (direct ACL
+        # entries; the tables file would have added both).
+        assert _all(
+            db,
+            "SELECT "
+            "EXISTS (SELECT 1 FROM pg_namespace n, aclexplode(n.nspacl) a "
+            "        WHERE n.nspname = 'episteme' "
+            "          AND a.grantee = 'episteme_api_owner'::regrole), "
+            "EXISTS (SELECT 1 FROM aclexplode((SELECT relacl FROM pg_class "
+            "        WHERE oid = 'episteme.reg_release'::regclass)) a "
+            "        WHERE a.grantee = 'episteme_api_owner'::regrole)",
+        ) == [(False, False)]
     db.rollback()
     # Indexes per release schema.
     idx = {

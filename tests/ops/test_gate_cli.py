@@ -344,7 +344,9 @@ def test_every_migration_file_has_markers():
     assert set(gate_migrations.MIGRATION_MARKERS) | deferred == files
     for markers in gate_migrations.MIGRATION_MARKERS.values():
         assert 1 <= len(markers) <= 3
-        assert all(m.split(":")[0] in ("table", "column", "index") for m in markers)
+        assert all(
+            m.split(":")[0] in ("table", "column", "index", "virtual", "function") for m in markers
+        )
 
 
 class _MarkerCur:
@@ -359,7 +361,17 @@ class _MarkerCur:
         return False
 
     def execute(self, sql, params=None):
-        kind = "table" if "to_regclass" in sql else "column" if "columns" in sql else "index"
+        kind = (
+            "table"
+            if "to_regclass" in sql
+            else "column"
+            if "columns" in sql
+            else "virtual"
+            if "attgenerated = 'v'" in sql
+            else "function"
+            if "to_regprocedure" in sql
+            else "index"
+        )
         self._ans = f"{kind}:{'.'.join(params)}" in self.present
 
     def fetchone(self):
@@ -404,13 +416,64 @@ def test_migrations_check_lists_missing_objects(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
 
+def test_virtual_marker_checks_attgenerated():
+    """0014: text_override is a column and text is a VIRTUAL generated column."""
+    assert gate_migrations.MIGRATION_MARKERS["0014_article_text_virtual.sql"] == [
+        "column:episteme.article_body.text_override",
+        "virtual:episteme.article_body.text",
+    ]
+    conn = _MarkerConn({"column:episteme.article_body.text_override"})
+    assert gate_migrations.missing_markers(conn, ["0014_article_text_virtual.sql"]) == {
+        "0014_article_text_virtual.sql": ["virtual:episteme.article_body.text"]
+    }
+    conn.present |= {"virtual:episteme.article_body.text"}
+    assert gate_migrations.missing_markers(conn, ["0014_article_text_virtual.sql"]) == {}
+
+
+def test_function_marker_checks_pg_proc():
+    """0016: year_windows is a function, checked by its exact signature."""
+    marker = "function:episteme_api_internal.year_windows(int, int, int, int)"
+    assert gate_migrations.MIGRATION_MARKERS["0016_api_perf.sql"] == [marker]
+    conn = _MarkerConn(set())
+    assert gate_migrations.missing_markers(conn, ["0016_api_perf.sql"]) == {
+        "0016_api_perf.sql": [marker]
+    }
+    conn.present |= {marker}
+    assert gate_migrations.missing_markers(conn, ["0016_api_perf.sql"]) == {}
+
+
+def test_function_marker_query():
+    """The function marker resolves the exact signature with to_regprocedure, so an
+    overload with other argument types does not satisfy it."""
+    seen = []
+
+    class _Cur:
+        def execute(self, sql, params=None):
+            seen.append((sql, params))
+
+        def fetchone(self):
+            return (True,)
+
+    assert gate_migrations._present(
+        _Cur(), "function:episteme_api_internal.year_windows(int, int, int, int)"
+    )
+    sql, params = seen[0]
+    assert "to_regprocedure" in sql
+    assert params == ("episteme_api_internal.year_windows(int, int, int, int)",)
+    with pytest.raises(ValueError):
+        gate_migrations._present(_Cur(), "function:episteme_api_internal.year_windows")
+
+
 @pytest.mark.pg
 def test_migrations_check_against_episteme_test(capsys):
     from episteme.data.db.connection import connection
+    from episteme.data.db.text_override import is_supported_server_version
 
     with connection() as conn, conn.cursor() as cur:
         cur.execute("select current_database(), current_setting('server_version')")
-        assert cur.fetchone() == ("episteme_test", "19beta3")
+        db_name, version = cur.fetchone()
+        assert db_name == "episteme_test"
+        assert is_supported_server_version(version)
     rc = gate.main(["migrations-check"])
     out = capsys.readouterr().out
     print(out)
@@ -910,3 +973,49 @@ def test_run_record_of_another_source_has_no_feed_config(tmp_path, monkeypatch):
     argv = ["run", "--record", str(rec), "--source", SRC, "--stage", "extract"]
     assert gate.main([*argv, "--", sys.executable, "-c", "pass"]) == 0
     assert "feeds" not in json.loads(rec.read_text(encoding="utf-8"))
+
+
+class _CountCur:
+    def __init__(self, n):
+        self.n = n
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=None):
+        assert "episteme.substance" in sql
+
+    def fetchone(self):
+        return (self.n,)
+
+
+class _CountConn:
+    def __init__(self, n):
+        self.n = n
+
+    def cursor(self):
+        return _CountCur(self.n)
+
+
+def test_substance_check_refuses_below_the_minimum(monkeypatch, capsys):
+    monkeypatch.setenv("EPISTEME_SAMPLE_MIN_SUBSTANCES", "1000")
+    from episteme.config import get_settings
+
+    get_settings.cache_clear()
+    try:
+        _fake_connect(monkeypatch, _CountConn(3))
+        assert gate.main(["substance-check"]) == 1
+        out = capsys.readouterr().out
+        assert "3 rows" in out and "scripts/data/openfda/load_substance.sh" in out
+        _fake_connect(monkeypatch, _CountConn(1000))
+        assert gate.main(["substance-check"]) == 0
+        assert capsys.readouterr().out == ""
+        monkeypatch.setenv("EPISTEME_SAMPLE_MIN_SUBSTANCES", "5")
+        get_settings.cache_clear()
+        _fake_connect(monkeypatch, _CountConn(3))
+        assert gate.main(["substance-check"]) == 1
+    finally:
+        get_settings.cache_clear()

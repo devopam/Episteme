@@ -13,6 +13,14 @@ owns the transaction boundary):
     4. stream the shard in batches; per batch COPY the hot (non-text) columns
        into episteme.articles,
     5. ... then (article_id, source, year + 4 text cols) into episteme.article_body
+    5a. a ``DEDUP_AGAINST`` source (openalex) COPYs steps 4-5 into temp copies
+       of the two tables instead, deletes the rows whose pmid, else pmcid, else
+       lower(doi) matches a pubmed or pmc row, and INSERTs the rest (counts in
+       the result and in the audit row's ``new_value``)
+    5b. a ``SWEEP_INTO`` source (pubmed, pmc) then deletes every openalex row
+       whose pmid, pmcid or DOI matches a row it just inserted
+       (``swept_openalex`` in the result, ``_lineage.dedup_counts`` and the
+       audit row's ``new_value``)
     6. INSERT one episteme._lineage row per distinct source_file
     7. audit_trail.record("load_replace" if anything was deleted else "load_commit")
 
@@ -35,6 +43,7 @@ import hashlib
 import itertools
 import json
 import logging
+import re
 import threading
 import time
 from collections import Counter
@@ -64,7 +73,7 @@ BODY_COLUMNS: tuple[str, ...] = (
     "title",
     "abstract",
     "body_text",
-    "text",
+    "text_override",
 )
 
 # Rows per streamed batch (the loader's memory bound) and the content-hash
@@ -267,6 +276,19 @@ def _iter_batches(
         yield cols
 
 
+def _text_override(
+    title: str | None, abstract: str | None, body_text: str | None, text: str | None
+) -> str | None:
+    """The stored ``article_body.text_override`` for one row.
+
+    NULL when the shard ``text`` equals the SQL join of the parts (the virtual ``text``
+    then derives it); ``''`` when ``text`` is NULL but the join is not (reads back NULL);
+    else the shard ``text`` itself."""
+    if text == article_schema.sql_join(title, abstract, body_text):
+        return None
+    return "" if text is None else text
+
+
 def _batch_tuples(cols: dict[str, list[Any]]) -> tuple[list[tuple], list[tuple]]:
     """(episteme.articles tuples in HOT_COLUMNS order, episteme.article_body
     tuples in BODY_COLUMNS order) -- the same values the old per-row dict path
@@ -284,6 +306,12 @@ def _batch_tuples(cols: dict[str, list[Any]]) -> tuple[list[tuple], list[tuple]]
         else:
             hot_lists.append(cols[c])
     hot = list(zip(*hot_lists, strict=True))
+    overrides = [
+        _text_override(t, a, b, x)
+        for t, a, b, x in zip(
+            cols["title"], cols["abstract"], cols["body_text"], cols["text"], strict=True
+        )
+    ]
     body = list(
         zip(
             cols["id"],
@@ -292,7 +320,7 @@ def _batch_tuples(cols: dict[str, list[Any]]) -> tuple[list[tuple], list[tuple]]
             cols["title"],
             cols["abstract"],
             cols["body_text"],
-            cols["text"],
+            overrides,
             strict=True,
         )
     )
@@ -346,6 +374,23 @@ _PLANNER_SETTINGS = ("enable_hashjoin", "enable_mergejoin", "enable_seqscan", "e
 
 
 @contextmanager
+def _forced_nested_loops(cur) -> Iterator[None]:
+    """SET LOCAL every ``_PLANNER_SETTINGS`` to off, then put each back to its
+    earlier value. Only the statements inside the block plan with them. After an
+    error the transaction is aborted and rolls the SET LOCALs back, so nothing is
+    restored then."""
+    cur.execute("SELECT " + ", ".join(f"current_setting('{n}')" for n in _PLANNER_SETTINGS))
+    saved = cur.fetchone()
+    for name in _PLANNER_SETTINGS:
+        cur.execute(f"SET LOCAL {name} = off")
+    yield
+    for name, value in zip(_PLANNER_SETTINGS, saved, strict=True):
+        if value not in ("on", "off"):  # booleans only; never format anything else
+            raise ValueError(f"unexpected {name} value {value!r}")
+        cur.execute(f"SET LOCAL {name} = '{value}'")
+
+
+@contextmanager
 def _ordered_index_probes(cur) -> Iterator[None]:
     """Force an index nested loop for the id-keyed deletes, then restore.
 
@@ -386,6 +431,389 @@ def _ordered_index_probes(cur) -> Iterator[None]:
         cur.execute(f"SET LOCAL {name} = '{value}'")
 
 
+# --------------------------------------------------------------------------- #
+# Dedup against pubmed / pmc (owner decision 2026-11-11, migration 0012).
+# --------------------------------------------------------------------------- #
+
+# A source listed here loads only the rows that none of the named sources hold.
+# openalex: ~79.4M staged biomedical works, many of them pubmed or pmc articles.
+DEDUP_AGAINST: dict[str, tuple[str, ...]] = {"openalex": ("pubmed", "pmc")}
+
+# Match keys in priority order: a row is counted under the first key that matches.
+# DOIs are case-insensitive and pubmed / pmc keep the publisher's case, so the DOI
+# compares lower(doi) (the expression indexes of migration 0012).
+DEDUP_KEYS: tuple[str, ...] = ("pmid", "pmcid", "doi")
+
+# Everything the dedup needs. Without these indexes each probe reads the pubmed /
+# pmc partitions in full, per shard; the load refuses instead (a --bulk drop of the
+# articles group removes the first two).
+_DEDUP_REQUIRED: tuple[str, ...] = (
+    "episteme.articles_pmid_idx",
+    "episteme.articles_pmcid_idx",
+    "episteme.articles_pubmed_doi_lower_idx",
+    "episteme.articles_pmc_doi_lower_idx",
+    "episteme.articles_openalex",
+    "episteme.article_body_openalex",
+)
+
+_DEDUP_HOT = "pg_temp._dedup_hot"
+_DEDUP_BODY = "pg_temp._dedup_body"
+
+
+def _check_dedup_ready(cur) -> None:
+    """Raise unless every object of ``_DEDUP_REQUIRED`` and the
+    ``_lineage.dedup_counts`` column (migration 0012) exist."""
+    missing = []
+    for name in _DEDUP_REQUIRED:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (name,))
+        if not cur.fetchone()[0]:
+            missing.append(name)
+    cur.execute(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = "
+        "'episteme' AND table_name = '_lineage' AND column_name = 'dedup_counts')"
+    )
+    if not cur.fetchone()[0]:
+        missing.append("episteme._lineage.dedup_counts")
+    if missing:
+        raise RuntimeError(
+            "the pubmed/pmc dedup needs "
+            + ", ".join(missing)
+            + ": apply migration 0012, or finish the bulk-index rebuild "
+            "(bash scripts/data/db/bulk_load_indexes.sh rebuild); "
+            "never load openalex with --bulk"
+        )
+
+
+def check_dedup_shard(staging_path: Path) -> None:
+    """Raise unless the shard carries the serializer's ids marker
+    (``article_schema.DEDUP_IDS_META_KEY`` = ``DEDUP_IDS_VERSION`` in the parquet
+    key-value metadata). An openalex shard staged before the serializer kept
+    ``ids.pmid`` / ``ids.pmcid`` has both empty and would dedup by DOI only,
+    silently. Reads the parquet footer only. A JSONL shard (pyarrow missing at
+    serialize time) has no metadata and is refused with its own message."""
+    if _shard_format(staging_path) != "parquet":
+        raise RuntimeError(
+            f"{staging_path.name} is a JSONL shard: openalex staging needs pyarrow (the "
+            f"{article_schema.DEDUP_IDS_META_KEY} mark is parquet metadata). Install it "
+            "(uv sync --extra data) and run serialize --force --reason ... again"
+        )
+    import pyarrow.parquet as pq
+
+    want = article_schema.DEDUP_IDS_VERSION.encode("utf-8")
+    meta = pq.read_schema(staging_path).metadata or {}
+    got = meta.get(article_schema.DEDUP_IDS_META_KEY.encode("utf-8"))
+    if got != want:
+        raise RuntimeError(
+            f"{staging_path.name} was staged before the serializer kept ids.pmid/ids.pmcid "
+            f"(no {article_schema.DEDUP_IDS_META_KEY}={article_schema.DEDUP_IDS_VERSION} "
+            "in its parquet metadata): its rows would dedup by DOI only. Run serialize --force "
+            "--reason ... first (docs/10 section 5.2, OpenAlex load)"
+        )
+
+
+def _create_dedup_tables(cur) -> None:
+    """Temp copies of articles and article_body for one shard (ON COMMIT DROP)."""
+    for table, like in ((_DEDUP_HOT, "articles"), (_DEDUP_BODY, "article_body")):
+        cur.execute(f"DROP TABLE IF EXISTS {table}")
+        cur.execute(f"CREATE TEMP TABLE {table} (LIKE episteme.{like}) ON COMMIT DROP")
+
+
+def _key_expr(key: str, alias: str) -> str:
+    """The compared value of ``key`` on table ``alias``: lower() for the DOI."""
+    if key not in DEDUP_KEYS:
+        raise ValueError(f"unknown dedup key {key!r}")
+    return f"lower({alias}.doi)" if key == "doi" else f"{alias}.{key}"
+
+
+def _create_dedup_keys(cur, key: str) -> None:
+    """``pg_temp._dedup_keys``: the shard's DISTINCT values of ``key``, SORTED,
+    with a unique index and fresh statistics (the ``_load_ids`` pattern), so the
+    probe below reads each pubmed / pmc index leaf in key order, about once."""
+    cur.execute("DROP TABLE IF EXISTS pg_temp._dedup_keys")
+    cur.execute(
+        "CREATE TEMP TABLE _dedup_keys ON COMMIT DROP AS "
+        f"SELECT DISTINCT {_key_expr(key, 's')} AS k FROM {_DEDUP_HOT} s "
+        f"WHERE s.{key} IS NOT NULL ORDER BY 1"
+    )
+    cur.execute("CREATE UNIQUE INDEX ON pg_temp._dedup_keys (k)")
+    cur.execute("ANALYZE pg_temp._dedup_keys")
+
+
+def _dedup_probe_sql(key: str, against: tuple[str, ...]) -> str:
+    """SELECT the keys of ``pg_temp._dedup_keys`` that a row of ``against`` holds.
+
+    The source literals come from ``DEDUP_AGAINST`` (code, not input) and are
+    checked against ``article_schema.SOURCES``; they are inlined so the planner
+    prunes to those partitions at plan time. ``IS NOT NULL`` on the articles side
+    matches the partial index predicates.
+
+    A LATERAL ``LIMIT 1`` per key, not ``WHERE EXISTS``: the planner may turn an
+    EXISTS semi-join around (sort + unique ALL pubmed / pmc values of the key, then
+    probe the small key table), which on the real partitions read ~3M blocks and
+    took ~440 s per shard for the DOI. A LATERAL subquery with a LIMIT cannot be
+    flattened, so each key is one index probe per partition (~25 s per 100k keys).
+    Each key still comes back at most once."""
+    for src in against:
+        if src not in article_schema.SOURCES:
+            raise ValueError(f"unknown dedup source {src!r}")
+    sources = ", ".join(f"'{src}'" for src in against)
+    return (
+        "SELECT k.k FROM pg_temp._dedup_keys k CROSS JOIN LATERAL ("
+        f"SELECT 1 FROM episteme.articles a WHERE a.source IN ({sources}) "
+        f"AND a.{key} IS NOT NULL AND {_key_expr(key, 'a')} = k.k LIMIT 1) hit"
+    )
+
+
+def _dedup_and_insert(cur, against: tuple[str, ...]) -> dict[str, int]:
+    """Remove the temp rows that ``against`` already holds, then INSERT the rest.
+
+    Set-based, per key in ``DEDUP_KEYS`` order: build the sorted distinct key
+    table, find the keys that pubmed / pmc hold (an index nested loop, forced as
+    for the id deletes: the key table is small, the partitions are huge, and their
+    statistics can be stale), then DELETE the temp rows with those keys. Each
+    DELETE's row count is the skip count of its key, so a row is counted once,
+    under its first matching key. Returns ``{"skipped_<key>": n}`` per key."""
+    cur.execute(f"CREATE INDEX ON {_DEDUP_HOT} (id)")
+    cur.execute(f"ANALYZE {_DEDUP_HOT}")
+    skipped: dict[str, int] = {}
+    with current().long_statement("dedup against " + ", ".join(against)):
+        for key in DEDUP_KEYS:
+            _create_dedup_keys(cur, key)
+            cur.execute("DROP TABLE IF EXISTS pg_temp._dedup_hits")
+            with _forced_nested_loops(cur):
+                cur.execute(
+                    "CREATE TEMP TABLE _dedup_hits ON COMMIT DROP AS "
+                    + _dedup_probe_sql(key, against)
+                )
+            cur.execute(
+                f"DELETE FROM {_DEDUP_HOT} s WHERE s.{key} IS NOT NULL "
+                f"AND {_key_expr(key, 's')} IN (SELECT k FROM pg_temp._dedup_hits)"
+            )
+            skipped[f"skipped_{key}"] = cur.rowcount
+            cur.execute("DROP TABLE pg_temp._dedup_hits")
+            cur.execute("DROP TABLE pg_temp._dedup_keys")
+        hot_cols_sql = ", ".join(HOT_COLUMNS)
+        cur.execute(
+            f"INSERT INTO episteme.articles ({hot_cols_sql}) "
+            f"SELECT {hot_cols_sql} FROM {_DEDUP_HOT}"
+        )
+        cur.execute(
+            f"INSERT INTO episteme.article_body ({', '.join(BODY_COLUMNS)}) "
+            f"SELECT {', '.join('b.' + c for c in BODY_COLUMNS)} FROM {_DEDUP_BODY} b "
+            f"WHERE EXISTS (SELECT 1 FROM {_DEDUP_HOT} h WHERE h.id = b.article_id)"
+        )
+    return skipped
+
+
+# --------------------------------------------------------------------------- #
+# Reverse sweep: pubmed / pmc loads remove the openalex rows they duplicate
+# (owner decision 2026-11-12, spec 2026-11-12-load-followups section 2).
+# --------------------------------------------------------------------------- #
+
+# A source listed here removes, after its own insert, every row of the named
+# source that shares a pmid, pmcid or DOI with the rows it just inserted. The
+# mirror of DEDUP_AGAINST: an openalex load skips what pubmed / pmc hold; a later
+# pubmed / pmc load removes what openalex loaded first.
+SWEEP_INTO: dict[str, str] = {"pubmed": "openalex", "pmc": "openalex"}
+# A source in both maps would overwrite its own dedup counts.
+assert not set(DEDUP_AGAINST) & set(SWEEP_INTO), "DEDUP_AGAINST and SWEEP_INTO share a source"
+
+# Everything the sweep needs. The three indexes are the articles_openalex copies
+# of the parent pmid / pmcid / doi indexes, which a --bulk drop of the articles
+# group removes (bulk_indexes.COVERED_INDEXES).
+_SWEEP_REQUIRED: tuple[str, ...] = (
+    "episteme.articles_openalex",
+    "episteme.article_body_openalex",
+    "episteme.articles_openalex_pmid_idx",
+    "episteme.articles_openalex_pmcid_idx",
+    "episteme.articles_openalex_doi_idx",
+)
+_SWEEP_PARTITIONS: tuple[str, ...] = _SWEEP_REQUIRED[:2]
+
+_SWEEP_FILES = "pg_temp._sweep_files"
+_SWEEP_ROWS = "pg_temp._sweep_rows"
+_SWEEP_KEYS = "pg_temp._sweep_keys"
+_SWEEP_HITS = "pg_temp._sweep_hits"
+_SWEEP_IDS = "pg_temp._sweep_ids"
+# The probe names the partition: built from a validated target, and checked.
+_PARTITION_NAME = re.compile(r"[a-z_]+")
+
+
+def _sweep_target(target: str) -> str:
+    """``target`` as a SQL literal; only a known source (code, not input)."""
+    if target not in article_schema.SOURCES or target not in SWEEP_INTO.values():
+        raise ValueError(f"unknown sweep target {target!r}")
+    return f"'{target}'"
+
+
+def _check_sweep_ready(cur, target: str) -> bool:
+    """Whether the reverse sweep into ``target`` can run on this database.
+
+    Raises when a partition of ``target`` or ``_lineage.dedup_counts`` is
+    missing (migration 0012 not applied). When one of the three key indexes is
+    missing (a ``--bulk`` drop, Ruling R2): returns False (skip, count 0) while
+    no ``target`` row exists, and raises while one does -- without the indexes
+    each probe would read the whole openalex partition, per shard."""
+    lit = _sweep_target(target)
+    missing = []
+    for name in _SWEEP_PARTITIONS:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (name,))
+        if not cur.fetchone()[0]:
+            missing.append(name)
+    cur.execute(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = "
+        "'episteme' AND table_name = '_lineage' AND column_name = 'dedup_counts')"
+    )
+    if not cur.fetchone()[0]:
+        missing.append("episteme._lineage.dedup_counts")
+    if missing:
+        raise RuntimeError(
+            f"the {target} sweep of a pubmed/pmc load needs " + ", ".join(missing) + ": "
+            "apply migration 0012"
+        )
+    for name in _SWEEP_REQUIRED[len(_SWEEP_PARTITIONS) :]:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (name,))
+        if not cur.fetchone()[0]:
+            missing.append(name)
+    if not missing:
+        return True
+    cur.execute(f"SELECT EXISTS (SELECT 1 FROM episteme.articles WHERE source = {lit})")
+    if not cur.fetchone()[0]:
+        return False
+    raise RuntimeError(
+        f"the {target} sweep of a pubmed/pmc load needs " + ", ".join(missing) + " "
+        f"(episteme holds {target} rows): finish the bulk-index rebuild first "
+        "(bash scripts/data/db/bulk_load_indexes.sh rebuild), or load pubmed/pmc "
+        "without --bulk. A bulk load followed by one sweep after the rebuild is "
+        "deferred (docs/project-incubation-baseline.md, 2026-11-12 load follow-ups)"
+    )
+
+
+def _sweep_probe_sql(key: str, target: str) -> str:
+    """SELECT the ids of the ``target`` rows that hold a key of
+    ``pg_temp._sweep_keys``.
+
+    The PR 110 pattern of ``_dedup_probe_sql``: a LATERAL subquery per key, so
+    each key is one index probe into ``articles_<target>`` and the planner cannot
+    turn the join around. No LIMIT: a key can match more than one row (two works
+    with one DOI) and every match goes. The raw ``a.<key>``: OpenAlex DOIs are
+    lower case (``serialize_openalex._bare_doi``) and the key table holds
+    ``lower(doi)``, so the plain ``articles_openalex_doi_idx`` serves the DOI.
+
+    The probe reads the partition ``articles_<target>`` directly, with no
+    ``source`` predicate (the partition holds only that source). Through the
+    parent, ``a.source = '<target>'`` matches the leading column of the
+    (source, source_file) index, and on a partition with poor statistics the
+    planner chose that index with ``Index Cond: source = ...`` and a join filter
+    on the key: a read of the whole partition per key (found by the pg plan test,
+    Task 3 fix round 1). With no source predicate, only the key index fits."""
+    _sweep_target(target)
+    if key not in DEDUP_KEYS:
+        raise ValueError(f"unknown dedup key {key!r}")
+    partition = f"articles_{target}"
+    if not _PARTITION_NAME.fullmatch(partition):
+        raise ValueError(f"unexpected partition name {partition!r}")
+    return (
+        f"SELECT a.id FROM {_SWEEP_KEYS} k CROSS JOIN LATERAL ("
+        f"SELECT a.id FROM episteme.{partition} a "
+        f"WHERE a.{key} IS NOT NULL AND a.{key} = k.k) a"
+    )
+
+
+def _create_sweep_rows(cur, source_files: list[str], source: str) -> None:
+    """``pg_temp._sweep_rows``: pmid, pmcid and lower(doi) of the ``source`` rows
+    of ``source_files`` (the rows this load just inserted), read once through the
+    (source, source_file) index. The file names go in through a temp table."""
+    if source not in SWEEP_INTO:
+        raise ValueError(f"{source!r} does not sweep")
+    lit = f"'{source}'"  # a SWEEP_INTO key: code, not input
+    cur.execute(f"DROP TABLE IF EXISTS {_SWEEP_FILES}")
+    cur.execute(f"DROP TABLE IF EXISTS {_SWEEP_ROWS}")
+    cur.execute("CREATE TEMP TABLE _sweep_files (sf text PRIMARY KEY) ON COMMIT DROP")
+    with cur.copy(f"COPY {_SWEEP_FILES} (sf) FROM STDIN") as cp:
+        for sf in sorted(set(source_files)):
+            cp.write_row((sf,))
+    cur.execute(f"ANALYZE {_SWEEP_FILES}")
+    cur.execute(
+        "CREATE TEMP TABLE _sweep_rows ON COMMIT DROP AS "
+        f"SELECT a.pmid, a.pmcid, {_key_expr('doi', 'a')} AS doi FROM episteme.articles a "
+        f"WHERE a.source = {lit} AND a.source_file IN (SELECT sf FROM {_SWEEP_FILES})"
+    )
+
+
+def _create_sweep_keys(cur, key: str) -> None:
+    """``pg_temp._sweep_keys``: the DISTINCT non-null ``key`` values of
+    ``_sweep_rows`` (``doi`` there is already lower case), SORTED, with a unique
+    index and fresh statistics (the ``_create_dedup_keys`` pattern)."""
+    if key not in DEDUP_KEYS:
+        raise ValueError(f"unknown dedup key {key!r}")
+    cur.execute(f"DROP TABLE IF EXISTS {_SWEEP_KEYS}")
+    cur.execute(
+        "CREATE TEMP TABLE _sweep_keys ON COMMIT DROP AS "
+        f"SELECT DISTINCT r.{key} AS k FROM {_SWEEP_ROWS} r "
+        f"WHERE r.{key} IS NOT NULL ORDER BY 1"
+    )
+    cur.execute(f"CREATE UNIQUE INDEX ON {_SWEEP_KEYS} (k)")
+    cur.execute(f"ANALYZE {_SWEEP_KEYS}")
+
+
+@contextmanager
+def _no_bitmap_scans(cur) -> Iterator[None]:
+    """SET LOCAL enable_bitmapscan = off, then put it back (as
+    ``_forced_nested_loops``). The sweep probe has no LIMIT, so without this the
+    planner may read each key's matches by a bitmap scan instead of the plain
+    index scan the probe is built for."""
+    cur.execute("SELECT current_setting('enable_bitmapscan')")
+    (saved,) = cur.fetchone()
+    cur.execute("SET LOCAL enable_bitmapscan = off")
+    yield
+    if saved not in ("on", "off"):  # booleans only; never format anything else
+        raise ValueError(f"unexpected enable_bitmapscan value {saved!r}")
+    cur.execute(f"SET LOCAL enable_bitmapscan = '{saved}'")
+
+
+def _sweep(cur, source_files: list[str], source: str, target: str) -> int:
+    """Delete every ``target`` row that shares a pmid, pmcid or (case-insensitive)
+    DOI with the ``source`` rows of ``source_files``. Returns the number of
+    ``articles`` rows deleted (each row once, however many keys match it).
+
+    Per key in ``DEDUP_KEYS``: the sorted distinct key table, then one forced
+    index-probe per key into the ``target`` partition; the matched ids collect in
+    ``_sweep_hits``. Then the ids, DISTINCT and SORTED with a unique index (the
+    ``_load_ids`` pattern), drive two id deletes, ``article_body`` first, both
+    restricted to ``source = target``."""
+    lit = _sweep_target(target)
+    _create_sweep_rows(cur, source_files, source)
+    cur.execute(f"DROP TABLE IF EXISTS {_SWEEP_HITS}")
+    cur.execute(f"DROP TABLE IF EXISTS {_SWEEP_IDS}")
+    cur.execute("CREATE TEMP TABLE _sweep_hits (id text) ON COMMIT DROP")
+    with current().long_statement(f"sweep {target} rows that {source} holds"):
+        for key in DEDUP_KEYS:
+            _create_sweep_keys(cur, key)
+            with _forced_nested_loops(cur), _no_bitmap_scans(cur):
+                cur.execute(f"INSERT INTO {_SWEEP_HITS} (id) " + _sweep_probe_sql(key, target))
+            cur.execute(f"DROP TABLE {_SWEEP_KEYS}")
+        cur.execute(
+            "CREATE TEMP TABLE _sweep_ids ON COMMIT DROP AS "
+            f"SELECT DISTINCT id FROM {_SWEEP_HITS} ORDER BY id"
+        )
+        cur.execute(f"CREATE UNIQUE INDEX ON {_SWEEP_IDS} (id)")
+        cur.execute(f"ANALYZE {_SWEEP_IDS}")
+        with _ordered_index_probes(cur):
+            cur.execute(
+                f"DELETE FROM episteme.article_body WHERE source = {lit} "
+                f"AND article_id IN (SELECT id FROM {_SWEEP_IDS})"
+            )
+            cur.execute(
+                f"DELETE FROM episteme.articles WHERE source = {lit} "
+                f"AND id IN (SELECT id FROM {_SWEEP_IDS})"
+            )
+            swept = cur.rowcount
+        for table in (_SWEEP_IDS, _SWEEP_HITS, _SWEEP_ROWS, _SWEEP_FILES):
+            cur.execute(f"DROP TABLE {table}")
+    return swept
+
+
 def load_source_file(
     conn,
     *,
@@ -414,6 +842,16 @@ def load_source_file(
         raise NotImplementedError(f"{source} loading is SP2+")
 
     fmt = _shard_format(staging_path)
+    dedup_against = DEDUP_AGAINST.get(source)
+    if dedup_against:
+        check_dedup_shard(staging_path)  # before the connection is touched
+        with conn.cursor() as cur:
+            _check_dedup_ready(cur)  # before any work on the shard
+    sweep_into = SWEEP_INTO.get(source)
+    sweep_ready = False
+    if sweep_into:
+        with conn.cursor() as cur:
+            sweep_ready = _check_sweep_ready(cur, sweep_into)  # before any work on the shard
     content_hash = _file_sha256(staging_path)
 
     deleted = 0
@@ -516,8 +954,14 @@ def load_source_file(
 
         # (e)+(f) stream the rows: per batch, COPY the hot columns into
         # episteme.articles, then the text columns into episteme.article_body.
+        # A DEDUP_AGAINST source COPYs into temp copies of the two tables instead;
+        # (f2) below drops the rows pubmed / pmc already hold and inserts the rest.
         hot_cols_sql = ", ".join(HOT_COLUMNS)
         body_cols_sql = ", ".join(BODY_COLUMNS)
+        hot_target, body_target = "episteme.articles", "episteme.article_body"
+        if dedup_against:
+            _create_dedup_tables(cur)
+            hot_target, body_target = _DEDUP_HOT, _DEDUP_BODY
         per_file_inserted: Counter[str] = Counter()
         total = 0
         read_sec = 0.0
@@ -532,10 +976,10 @@ def load_source_file(
                 hot, body = _batch_tuples(cols)
                 t1 = time.perf_counter()
                 read_sec += t1 - t0
-                with cur.copy(f"COPY episteme.articles ({hot_cols_sql}) FROM STDIN") as cp:
+                with cur.copy(f"COPY {hot_target} ({hot_cols_sql}) FROM STDIN") as cp:
                     for row in hot:
                         cp.write_row(row)
-                with cur.copy(f"COPY episteme.article_body ({body_cols_sql}) FROM STDIN") as cp:
+                with cur.copy(f"COPY {body_target} ({body_cols_sql}) FROM STDIN") as cp:
                     for row in body:
                         cp.write_row(row)
                 copy_sec += time.perf_counter() - t1
@@ -543,8 +987,53 @@ def load_source_file(
                 total += len(cols["id"])
                 current().progress(rows_done=_rows_committed() + total)
 
+        dedup_counts: dict[str, int] | None = None
+        if dedup_against:
+            # (f2) ``total`` so far is the shard's rows; what lands is what survives.
+            skipped = _dedup_and_insert(cur, dedup_against)
+            cur.execute(f"SELECT source_file, count(*) FROM {_DEDUP_HOT} GROUP BY source_file")
+            per_file_inserted = Counter({sf: n for sf, n in cur.fetchall()})
+            rows_in, total = total, sum(per_file_inserted.values())
+            dedup_counts = {"rows_in": rows_in, **skipped, "loaded": total}
+            if rows_in - sum(skipped.values()) != total:
+                raise RuntimeError(f"dedup counts do not add up: {dedup_counts}")
+            current().progress(rows_done=_rows_committed() + total)
+
+        if sweep_into:
+            # (f3) a SWEEP_INTO source: remove the openalex rows that share a key
+            # with the rows just inserted (0 when _check_sweep_ready said skip:
+            # bulk indexes dropped and no openalex row exists). Not in ``deleted``:
+            # that stays this shard's own replaced rows (event load_replace).
+            swept = _sweep(cur, source_files, source, sweep_into) if sweep_ready else 0
+            dedup_counts = {f"swept_{sweep_into}": swept}
+
         # (g) one _lineage row per distinct source_file (pmc shards have one).
         for sf in source_files:
+            if dedup_counts is not None:
+                # A DEDUP_AGAINST source: the shard's counts too (migration 0012's
+                # _lineage.dedup_counts; an openalex shard has one source_file).
+                # A SWEEP_INTO source: {"swept_openalex": n}, the shard's total, on
+                # each of its lineage rows.
+                from psycopg.types.json import Jsonb
+
+                cur.execute(
+                    """
+                    INSERT INTO episteme._lineage
+                        (source, source_file, run_id, input_content_hash,
+                         rows_inserted, rows_deleted, dedup_counts)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        source,
+                        sf,
+                        run_id,
+                        content_hash,
+                        per_file_inserted[sf],
+                        per_file_deleted[sf],
+                        Jsonb(dedup_counts),
+                    ),
+                )
+                continue
             cur.execute(
                 """
                 INSERT INTO episteme._lineage
@@ -565,10 +1054,14 @@ def load_source_file(
         object=f"{source} {staging_path.name}",
         input_content_hash=content_hash,
         rows_affected=total,
+        # A DEDUP_AGAINST or SWEEP_INTO source: its counts (ints, hash-safe:
+        # docs/11 section 3).
+        new_value=dedup_counts,
         run_id=run_id,
     )
 
     return {
+        **(dedup_counts or {}),
         "source_file": source_files,
         "rows": total,
         "deleted": deleted,
