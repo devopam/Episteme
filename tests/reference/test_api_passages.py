@@ -42,6 +42,8 @@ _SRC = "mesh/desc2026.gz"
 _PASS_IDX = "episteme.article_passage_bm25_idx"
 _ABS_IDX = "episteme.article_body_pubmed_abstract_bm25_idx"
 _YEAR_IDX = "episteme.article_body_pubmed_year_idx"
+# The stated limit (spec 3): on every searched result.
+_LIMIT_NOTE = "limit: an article that matches only in its body text is not found"
 # The text indexes of passage_candidates (operator indexes, not in schema.sql).
 _FTS_PARTS = ("article_body_pmc", "article_body_pubmed")
 _CREATE_YEAR_IDX = (
@@ -382,6 +384,7 @@ def test_search_passages_missing_index_note(seeded):
     assert none["rows"] == []
     assert f"missing index: {_PASS_IDX}" in none["notes"]
     assert f"missing index: {_ABS_IDX}" in none["notes"]
+    assert _LIMIT_NOTE in none["notes"]
 
 
 def test_search_passages_repeatable(db):
@@ -597,6 +600,11 @@ def test_search_passages_budget_spent_gives_no_rows(db):
         api_settings.sync(db)
     assert out["rows"] == []
     assert out["notes"][-1] == "not run: time budget; search with fewer terms"
+    # No counts of partial work (finding 8); the limit note stays (a searched result).
+    assert out["provenance"]["candidate_articles"] == {"full_text": 0, "abstract": 0}
+    assert out["provenance"]["year_bands"] == 0
+    assert not [n for n in out["notes"] if n.startswith("capped:")]
+    assert _LIMIT_NOTE in out["notes"]
 
 
 def test_search_passages_refusals(db):
@@ -607,6 +615,35 @@ def test_search_passages_refusals(db):
     out = _call(db, ["D0000000", _A])
     assert out["notes"][0] == "unknown descriptor: D0000000"
     assert out["rows"] == _call(db, [_A])["rows"]
+
+
+def test_search_passages_limit_note(db):
+    """Finding 5: every searched result has the limit note once, after the descriptor
+    notes; a refusal or a result without a searchable descriptor has none."""
+    out = _call(db, [_A, _B], include_narrower=True)
+    assert out["notes"].count(_LIMIT_NOTE) == 1
+    i = out["notes"].index(_LIMIT_NOTE)
+    assert all(n.startswith(("terms used: ", "narrower added to ")) for n in out["notes"][:i])
+    assert out["notes"][0].startswith("terms used: ")
+    for uis in (None, [], [f"D{i:07d}" for i in range(21)], ["D0000000"], [_STOP]):
+        assert _LIMIT_NOTE not in _call(db, uis)["notes"], uis
+    assert _call(db, ["D0000000", _A])["notes"].count(_LIMIT_NOTE) == 1
+
+
+def test_search_passages_mesh_only_record_scores_zero(seeded):
+    """Ruling R7: a PubMed record indexed with P (articles.mesh) whose title and abstract
+    do not name P is returned in the abstract tier with BM25 score 0 and no matched
+    descriptor; its basis is {P: mesh}."""
+    y = _year_now(seeded)
+    _add_pubmed(seeded, "985", y, "Nothing relevant here.", ["Quellaric Disease"])
+    _build_indexes(seeded)
+    out = _call(seeded, [_P])
+    rows = [r for r in out["rows"] if r["article_id"] == "pmid:985"]
+    assert [(r["tier"], r["ord"]) for r in rows] == [("abstract", 0)]
+    assert rows[0]["bm25_score"] == 0
+    assert rows[0]["matched_descriptors"] == []
+    assert rows[0]["basis"] == {_P: "mesh"}
+    assert rows[0]["text"] == "Nothing relevant here."
 
 
 def test_article_passages_in_order(db):
@@ -1092,6 +1129,84 @@ def test_candidates_article_once_when_years_differ(seeded):
     assert out["articles"][0]["basis"] == {_P: "text"}
     assert out["articles"][0]["year"] == 0
     assert out["capped"] is False
+
+
+def test_candidates_year_zero_in_last_ranged_band(seeded):
+    """The loaders store year 0 for a record without a year (production has no NULL
+    year): year 0 is in the last ranged band (year < ...), not in the IS NULL band. Cap 1:
+    the walk stops in that band (capped, ruling R3). Year 0 sorts before NULL."""
+    y = _year_now(seeded)
+    _add_pubmed(seeded, "926", 0, "Nothing here.", ["Quellaric Disease"])
+    last_ranged = _band_of(y, 0)
+    assert last_ranged == _band_of(y, None) - 1
+    one = _cands(seeded, "abstract", [_P], cap=1)
+    assert _cand_ids(one) == ["pmid:926"]
+    assert one["articles"][0]["year"] == 0
+    assert one["bands"] == last_ranged
+    assert one["capped"] is True
+    _add_pubmed(seeded, "927", None, "Nothing here.", ["Quellaric Disease"])
+    both = _cands(seeded, "abstract", [_P], cap=10)
+    assert _cand_ids(both) == ["pmid:926", "pmid:927"]
+    assert [a["year"] for a in both["articles"]] == [0, None]
+    assert both["bands"] == _band_of(y, None)
+    assert both["capped"] is False
+
+
+def _add_mesh_rows(conn, ui: str, pmids) -> None:
+    with conn.cursor() as cur:
+        for pmid in pmids:
+            cur.execute(
+                "INSERT INTO episteme.article_mesh (pmid, descriptor_ui, descriptor_name, "
+                "major_topic, source_file) VALUES (%s, %s, 'x', false, 'pubmed/c1.xml')",
+                (pmid, ui),
+            )
+    conn.commit()
+
+
+def test_candidates_rarest_first_same_result(seeded):
+    """Finding 1: the rarest descriptor runs first, the others probe its set. The result
+    (articles, basis, capped, bands) does not depend on the input order: broad first
+    [P, Q] equals rare first [Q, P], on both tiers, with mesh, text and mesh+text bases.
+    First with no article_mesh rows (a tie: input order), then with P broad."""
+    y = _year_now(seeded)
+    _add_pubmed(seeded, "801", y, "Brontavex was given.", ["Quellaric Disease"])
+    _add_pubmed(seeded, "802", y, "No drug was given.", ["Quellaric Disease"])
+    _add_pubmed(seeded, "803", y - 3, "Quellaric disease and brontavex.", None)
+    _add_pubmed(seeded, "804", y - 1, "Quellaric disease seen.", ["Quellaric Disease", "Brontavex"])
+    _add_pubmed(seeded, "805", y - 6, "Brontavex alone.", None)
+    want_abs = [
+        ("pmid:801", y, {_P: "mesh", _Q: "text"}),
+        ("pmid:804", y - 1, {_P: "mesh+text", _Q: "mesh"}),
+        ("pmid:803", y - 3, {_P: "text", _Q: "text"}),
+    ]
+
+    def got(out):
+        return [(a["article_id"], a["year"], a["basis"]) for a in out["articles"]]
+
+    # A tie (no article_mesh rows): [P, Q] runs P first, [Q, P] runs Q first.
+    for cap in (10, 2):
+        broad = _cands(seeded, "abstract", [_P, _Q], cap=cap)
+        rare = _cands(seeded, "abstract", [_Q, _P], cap=cap)
+        assert broad == rare, cap
+        assert got(broad) == want_abs[:cap], cap
+    # Full-text tier; P is broad in article_mesh (8 rows), Q rare (1 row).
+    _add_pmc(seeded, "PMC801", "9801", y, "Brontavex was given.", [_P])
+    _add_pmc(seeded, "PMC802", "9802", y, "No drug was given.", [_P])
+    _add_pmc(seeded, "PMC803", "9803", y - 2, "Quellaric disease seen.", [_P, _Q])
+    _add_pmc(seeded, "PMC804", None, y - 4, "Quellaric disease with brontavex.")
+    _add_mesh_rows(seeded, _P, [f"98{i}" for i in range(11, 16)])
+    want_ft = [
+        ("pmcid:PMC801", y, {_P: "mesh", _Q: "text"}),
+        ("pmcid:PMC803", y - 2, {_P: "mesh+text", _Q: "mesh"}),
+        ("pmcid:PMC804", y - 4, {_P: "text", _Q: "text"}),
+    ]
+    for tier, want in (("abstract", want_abs), ("full_text", want_ft)):
+        for cap in (10, 2):
+            broad = _cands(seeded, tier, [_P, _Q], cap=cap)
+            rare = _cands(seeded, tier, [_Q, _P], cap=cap)
+            assert broad == rare, (tier, cap)
+            assert got(broad) == want[:cap], (tier, cap)
+            assert broad["not_run"] is False and broad["missing"] == []
 
 
 def test_candidates_bad_tier_raises(seeded):
