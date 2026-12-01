@@ -1216,6 +1216,9 @@ class _FakeCur:
     def execute(self, query, params=None) -> None:
         text = query.as_string(None) if isinstance(query, sql.Composable) else query
         self._conn.events.append(("execute", text, self._conn.in_tx))
+        hook = self._conn.on_execute
+        if hook is not None:
+            hook(text)
 
     def fetchall(self):
         return [{"result": {"rows": [], "notes": [], "provenance": {}}}]
@@ -1225,11 +1228,16 @@ class _FakeConn:
     """An autocommit connection: records each statement and whether it ran inside
     ``transaction()``."""
 
-    closed = False
-
-    def __init__(self) -> None:
+    def __init__(self, on_execute=None) -> None:
         self.events: list[tuple] = []
         self.in_tx = False
+        self.closed = False
+        # Called with the statement text after it is recorded (it can block or raise).
+        self.on_execute = on_execute
+
+    def close(self) -> None:
+        self.closed = True
+        self.events.append(("close",))
 
     def cursor(self):
         return _FakeCur(self)
@@ -1242,9 +1250,9 @@ class _FakeConn:
                 conn.in_tx = True
                 conn.events.append(("begin",))
 
-            def __exit__(self, *exc) -> None:
+            def __exit__(self, exc_type, *exc) -> None:
                 conn.in_tx = False
-                conn.events.append(("end",))
+                conn.events.append(("end",) if exc_type is None else ("rollback",))
 
         return _Tx()
 
@@ -1294,17 +1302,100 @@ def test_reader_other_calls_get_no_timeout_and_no_transaction():
     assert not [e for e in conn.events if e[2] or "statement_timeout" in e[1]]
 
 
-def test_passage_statement_timeout_config_default_and_override(monkeypatch):
-    monkeypatch.delenv("EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", raising=False)
-    config.get_settings.cache_clear()
-    try:
-        assert config.DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S == 60
-        assert config.get_settings().passage_statement_timeout_s == 60
-        monkeypatch.setenv("EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", "45")
-        config.get_settings.cache_clear()
-        assert config.get_settings().passage_statement_timeout_s == 45
-    finally:
-        config.get_settings.cache_clear()
+_PASSAGE_SQL = "SELECT episteme_api.search_passages(%s::text[], %s::boolean) AS result"
+
+
+def test_reader_calls_from_threads_do_not_enter_a_passage_transaction():
+    """The MCP tools call ReaderDB from worker threads on one connection. While a passage
+    call is inside its transaction, a call from another thread starts no statement; it
+    runs after the transaction ends, outside it."""
+    inside = threading.Event()
+    release = threading.Event()
+
+    def hold(text: str) -> None:
+        if text == _PASSAGE_SQL:
+            inside.set()
+            assert release.wait(5)
+
+    db, conn = _fake_reader()
+    conn.on_execute = hold
+    first = threading.Thread(target=db.search_passages, args=(["D1"], False))
+    first.start()
+    assert inside.wait(5)
+    second_started = threading.Event()
+
+    def other() -> None:
+        second_started.set()
+        db.match_terms("q")
+
+    second = threading.Thread(target=other)
+    second.start()
+    assert second_started.wait(5)
+    time.sleep(0.2)
+    # The second call waits: no statement of it while the first is in its transaction.
+    assert [e for e in conn.events if e[0] == "execute" and "match_terms" in e[1]] == []
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert not first.is_alive() and not second.is_alive()
+    assert [e[0] for e in conn.events] == ["begin", "execute", "execute", "end", "execute"]
+    last = conn.events[-1]
+    assert "match_terms" in last[1] and last[2] is False
+
+
+def test_reader_two_passage_calls_from_threads_do_not_nest():
+    inside = threading.Event()
+    release = threading.Event()
+
+    def hold(text: str) -> None:
+        if text == _PASSAGE_SQL and not inside.is_set():
+            inside.set()
+            assert release.wait(5)
+
+    db, conn = _fake_reader()
+    conn.on_execute = hold
+    threads = [threading.Thread(target=db.search_passages, args=(["D1"], False))]
+    threads[0].start()
+    assert inside.wait(5)
+    threads.append(threading.Thread(target=db.search_passages, args=(["D2"], False)))
+    threads[1].start()
+    time.sleep(0.2)
+    assert [e[0] for e in conn.events] == ["begin", "execute", "execute"]
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert [e[0] for e in conn.events] == ["begin", "execute", "execute", "end"] * 2
+
+
+def test_reader_cancelled_passage_call_closes_and_reconnects(monkeypatch):
+    """A statement timeout (QueryCanceled, an OperationalError) inside the passage
+    transaction: the transaction ends, the connection is closed and dropped, the error
+    goes to the caller. The next call opens a new connection and runs without the
+    timeout."""
+
+    def cancel(text: str) -> None:
+        if text == _PASSAGE_SQL:
+            raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
+
+    db, conn = _fake_reader()
+    conn.on_execute = cancel
+    with pytest.raises(psycopg.errors.QueryCanceled):
+        db.search_passages(["D1"], False)
+    assert [e[0] for e in conn.events] == ["begin", "execute", "execute", "rollback", "close"]
+    assert conn.closed is True and db._conn is None
+    opened: list[_FakeConn] = []
+
+    def connect(conninfo, **kw):
+        assert conninfo == "x" and kw["autocommit"] is True
+        opened.append(_FakeConn())
+        return opened[-1]
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+    db.match_terms("q")
+    assert len(opened) == 1 and db._conn is opened[0]
+    assert [e[0] for e in opened[0].events] == ["execute"]
+    assert "statement_timeout" not in opened[0].events[0][1]
+    assert opened[0].events[0][2] is False
 
 
 def test_main_passes_the_passage_timeout(monkeypatch):

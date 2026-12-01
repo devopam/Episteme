@@ -201,6 +201,6 @@ def test_0023_refuses_without_0022(pg_conn):
     finally:
         pg_conn.rollback()
         with pg_conn.cursor() as cur:
-            cur.execute((_MIGRATIONS / "0022_passages_probe_fence.sql").read_text("utf-8"))
+            cur.execute((_MIGRATIONS / "0022_passages_probe_fence.sql").read_text(encoding="utf-8"))
             cur.execute(_MIGRATION.read_text(encoding="utf-8"))
         pg_conn.commit()

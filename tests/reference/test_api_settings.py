@@ -213,6 +213,33 @@ def test_reader_timeout_config_default_and_override(clean):
         cfg.get_settings.cache_clear()
 
 
+def test_passage_timeout_config_default_and_override(clean):
+    """statement_timeout of the passage search call only (owner 2026-12-02)."""
+    clean.delenv("EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", raising=False)
+    cfg.get_settings.cache_clear()
+    try:
+        assert cfg.DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S == 60
+        assert cfg.get_settings().passage_statement_timeout_s == 60
+        clean.setenv("EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", "45")
+        cfg.get_settings.cache_clear()
+        assert cfg.get_settings().passage_statement_timeout_s == 45
+        clean.setenv("EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", "0")
+        cfg.get_settings.cache_clear()
+        assert cfg.get_settings().passage_statement_timeout_s == 0
+    finally:
+        cfg.get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("bad", ["-1", "x", "1.5"])
+def test_passage_timeout_bad_value_falls_back_to_default(clean, bad):
+    clean.setenv("EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", bad)
+    cfg.get_settings.cache_clear()
+    try:
+        assert cfg.get_settings().passage_statement_timeout_s == 60
+    finally:
+        cfg.get_settings.cache_clear()
+
+
 def test_reader_password_is_not_in_the_settings_repr(clean):
     clean.setenv("EPISTEME_API_READER_PASSWORD", "s3cret-value")
     cfg.get_settings.cache_clear()
@@ -227,6 +254,7 @@ def test_reader_password_is_not_in_the_settings_repr(clean):
 def test_env_example_names_the_reader_keys():
     text = (Path(__file__).resolve().parents[2] / ".env.example").read_text("utf-8")
     assert "# EPISTEME_API_READER_STATEMENT_TIMEOUT_S=30" in text
+    assert "# EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S=60" in text
     assert "\nEPISTEME_API_READER_PASSWORD=" in text
 
 

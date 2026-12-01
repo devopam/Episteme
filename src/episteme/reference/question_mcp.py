@@ -133,7 +133,11 @@ class ReaderDB:
 
     The passage search call runs in its own transaction with ``SET LOCAL
     statement_timeout`` = ``passage_statement_timeout_s`` (owner 2026-12-02; 0 = none).
-    The setting ends with that transaction: the other calls keep the role's timeout."""
+    The setting ends with that transaction: the other calls keep the role's timeout.
+
+    The MCP tools call it from worker threads. One lock serializes the calls on the shared
+    connection (connect, statements, fetch and close on error), so no call runs inside the
+    transaction of another and no call closes the connection under another."""
 
     def __init__(
         self,
@@ -145,6 +149,7 @@ class ReaderDB:
         self._conninfo = conninfo
         self._passage_timeout_s = int(passage_statement_timeout_s)
         self._conn: Any = None
+        self._lock = threading.Lock()
 
     def _rows(
         self, query: str, params: tuple, statement_timeout_s: int | None = None
@@ -155,30 +160,35 @@ class ReaderDB:
         from psycopg import sql
         from psycopg.rows import dict_row
 
-        if self._conn is None or self._conn.closed:
-            self._conn = psycopg.connect(self._conninfo, autocommit=True, row_factory=dict_row)
-        try:
-            if statement_timeout_s is None:
-                with self._conn.cursor() as cur:
+        with self._lock:
+            if self._conn is None or self._conn.closed:
+                self._conn = psycopg.connect(self._conninfo, autocommit=True, row_factory=dict_row)
+            try:
+                if statement_timeout_s is None:
+                    with self._conn.cursor() as cur:
+                        cur.execute(query, params)
+                        return list(cur.fetchall())
+                timeout = sql.SQL("SET LOCAL statement_timeout = {}").format(
+                    sql.Literal(f"{statement_timeout_s}s")
+                )
+                with self._conn.transaction(), self._conn.cursor() as cur:
+                    cur.execute(timeout)
                     cur.execute(query, params)
                     return list(cur.fetchall())
-            timeout = sql.SQL("SET LOCAL statement_timeout = {}").format(
-                sql.Literal(f"{statement_timeout_s}s")
-            )
-            with self._conn.transaction(), self._conn.cursor() as cur:
-                cur.execute(timeout)
-                cur.execute(query, params)
-                return list(cur.fetchall())
-        except psycopg.OperationalError:
-            self.close()
-            raise
+            except psycopg.OperationalError:
+                self._close_conn()
+                raise
 
-    def close(self) -> None:
+    def _close_conn(self) -> None:
         if self._conn is not None:
             try:
                 self._conn.close()
             finally:
                 self._conn = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_conn()
 
     def match_terms(self, question: str) -> list[dict[str, Any]]:
         return self._rows(
