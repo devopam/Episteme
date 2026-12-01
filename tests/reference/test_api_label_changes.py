@@ -241,9 +241,10 @@ def _clear_bodies(conn) -> None:
 
 
 @pytest.fixture
-def db(ref_db):
+def db(ref_db, clean_substance):
     """ref_db (substances 1 metformin, 2 its salt, 3 aspirin), the API settings from
-    config, and the fixture releases. ref_db's teardown drops the partitions."""
+    config, and the fixture releases. ref_db's teardown drops the partitions;
+    clean_substance clears the substance rows (also substance 4 of the EU-only test)."""
     api_settings.sync(ref_db)
     _clear_bodies(ref_db)
     _seed(ref_db)
