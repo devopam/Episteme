@@ -87,7 +87,7 @@ def test_free_space_refusal_in_build(monkeypatch):
     executed: list[str] = []
 
     monkeypatch.setattr(tool, "validate_partition", lambda conn, p: p)
-    monkeypatch.setattr(tool, "index_state", lambda conn, p: None)
+    monkeypatch.setattr(tool, "index_state", lambda conn, p, k="fts": None)
     monkeypatch.setattr(tool, "relation_size", lambda conn, p: 100)
     monkeypatch.setattr(tool, "index_directory", lambda conn: "E:/pgdata")
 
@@ -105,7 +105,7 @@ def test_free_space_refusal_in_build(monkeypatch):
 
 def test_free_space_unknown_directory_refused(monkeypatch):
     monkeypatch.setattr(tool, "validate_partition", lambda conn, p: p)
-    monkeypatch.setattr(tool, "index_state", lambda conn, p: None)
+    monkeypatch.setattr(tool, "index_state", lambda conn, p, k="fts": None)
     monkeypatch.setattr(tool, "relation_size", lambda conn, p: 100)
     monkeypatch.setattr(tool, "index_directory", lambda conn: None)
     with pytest.raises(tool.FtsSpaceError) as exc:
@@ -115,7 +115,7 @@ def test_free_space_unknown_directory_refused(monkeypatch):
 
 def test_invalid_index_refused(monkeypatch):
     monkeypatch.setattr(tool, "validate_partition", lambda conn, p: p)
-    monkeypatch.setattr(tool, "index_state", lambda conn, p: "invalid")
+    monkeypatch.setattr(tool, "index_state", lambda conn, p, k="fts": "invalid")
     with pytest.raises(tool.FtsRefused) as exc:
         tool.build(object(), "article_body_pmc", yes=True, free_bytes_of=lambda d: 10**15)
     assert "DROP INDEX CONCURRENTLY" in str(exc.value)
@@ -139,6 +139,85 @@ def test_build_sql_uses_concurrently_and_identifier():
 
 def test_index_name():
     assert tool.index_name("article_body_ema_epar") == "article_body_ema_epar_fts_idx"
+
+
+def test_year_index_name_and_sql():
+    assert tool.YEAR_PARTITIONS == ("article_body_pubmed",)
+    assert tool.index_name("article_body_pubmed", "year") == "article_body_pubmed_year_idx"
+    assert tool.index_name("article_body_pubmed") == "article_body_pubmed_fts_idx"
+    assert tool.build_sql("article_body_pubmed", "year").as_string(None) == (
+        'CREATE INDEX CONCURRENTLY "article_body_pubmed_year_idx" '
+        'ON "episteme"."article_body_pubmed" USING btree ("year")'
+    )
+    # The default kind is unchanged.
+    assert tool.build_sql("article_body_pubmed").as_string(None) == (
+        'CREATE INDEX CONCURRENTLY IF NOT EXISTS "article_body_pubmed_fts_idx" '
+        'ON "episteme"."article_body_pubmed" USING gin '
+        "(episteme_api_internal.fts_doc(source, title, abstract, body_text, text_override))"
+    )
+
+
+def test_year_kind_refuses_other_partitions_and_unknown_kinds():
+    for name in ("article_body_pmc", "article_body_default"):
+        with pytest.raises(tool.FtsRefused):
+            tool.build_sql(name, "year")
+        with pytest.raises(tool.FtsRefused):
+            tool.build(_NoDbConn(), name, yes=True, kind="year")
+    with pytest.raises(tool.FtsRefused):
+        tool.index_name("article_body_pubmed", "gist")
+
+
+def test_parser_accepts_kind_year_and_defaults_to_fts():
+    p = tool.build_parser()
+    assert p.parse_args(["build", "--partition", "x"]).kind == "fts"
+    assert p.parse_args(["build", "--partition", "x", "--kind", "year"]).kind == "year"
+    with pytest.raises(SystemExit):
+        p.parse_args(["build", "--partition", "x", "--kind", "gist"])
+
+
+def test_main_year_kind_outside_allowlist_exit_2(capsys):
+    argv = ["build", "--partition", "article_body_pmc", "--kind", "year", "--yes"]
+    assert tool.main(argv) == 2
+    assert "year-index allowlist" in capsys.readouterr().err
+
+
+def test_year_free_space_and_quiet_checks_apply(monkeypatch):
+    _stub_checks(monkeypatch)
+    with pytest.raises(tool.FtsSpaceError):
+        tool.build(
+            _StubConn([]),
+            "article_body_pubmed",
+            yes=True,
+            kind="year",
+            directory="d",
+            free_bytes_of=lambda d: 1,
+        )
+    _stub_checks(monkeypatch)
+    busy = _StubConn(_BUSY)
+    with pytest.raises(tool.FtsRefused):
+        tool.build(
+            busy,
+            "article_body_pubmed",
+            yes=True,
+            kind="year",
+            directory="d",
+            free_bytes_of=lambda d: 9,
+        )
+    assert not any("CREATE INDEX" in q for q in busy.executed)
+    _stub_checks(monkeypatch)
+    quiet = _StubConn([])
+    out = tool.build(
+        quiet,
+        "article_body_pubmed",
+        yes=True,
+        kind="year",
+        directory="d",
+        free_bytes_of=lambda d: 9,
+        lock_timeout_s=0,
+        log=lambda m: None,
+    )
+    assert out["built"] is True
+    assert any("article_body_pubmed_year_idx" in q for q in quiet.executed)
 
 
 @pytest.mark.parametrize("path", [MIGRATION, SCHEMA])
@@ -234,7 +313,9 @@ def _stub_checks(monkeypatch, states=("missing", "valid")):
     it = iter(states)
     monkeypatch.setattr(tool, "validate_partition", lambda conn, p: p)
     monkeypatch.setattr(
-        tool, "index_state", lambda conn, p: (lambda s: None if s == "missing" else s)(next(it))
+        tool,
+        "index_state",
+        lambda conn, p, k="fts": (lambda s: None if s == "missing" else s)(next(it)),
     )
     monkeypatch.setattr(tool, "relation_size", lambda conn, p: 1)
 
@@ -410,7 +491,7 @@ def test_build_creates_a_valid_index_and_status_reports_it(fts_conn):
         log=logs.append,
     )
     assert again["built"] is False
-    rows = {r["partition"]: r for r in tool.status(fts_conn)}
+    rows = {r["partition"]: r for r in tool.status(fts_conn) if r["kind"] == "fts"}
     assert rows["article_body_dailymed"]["index"] == "valid"
     assert rows["article_body_dailymed"]["index_bytes"] > 0
     # The test schema has no pubmed or openalex partition (migrations 0007, 0012).

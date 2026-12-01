@@ -4,9 +4,16 @@ Migration 0015 creates ``episteme_api_internal.fts_doc`` and ``search_text``; th
 indexes are NOT in the migration (one transaction on 100M+ row tables). This tool is
 the operator step:
 
-* ``build --partition article_body_X [--yes]``  ``CREATE INDEX CONCURRENTLY`` of
-  ``<partition>_fts_idx``. Without ``--yes`` it checks and prints the plan only.
-* ``status``  per allowed partition: exists, size, index valid / INVALID / none, size.
+* ``build --partition article_body_X [--kind fts|year] [--yes]``  ``CREATE INDEX
+  CONCURRENTLY`` of ``<partition>_fts_idx`` (kind ``fts``, the default) or
+  ``<partition>_year_idx`` (kind ``year``). Without ``--yes`` it checks and prints the
+  plan only.
+* ``status``  per allowed partition and kind: exists, size, index valid / INVALID / none,
+  size.
+
+The year index (btree on ``year``) exists for the passage abstract tier (spec 2b.3). Only
+``article_body_pubmed`` (``YEAR_PARTITIONS``) takes it; every check below applies to both
+kinds.
 
 The index expression is ``fts_expression()``, the same call that ``search_text`` uses,
 so the planner can use the index (a non-pg test checks the migration text).
@@ -65,6 +72,9 @@ FTS_PARTITIONS: tuple[str, ...] = (
 FTS_SOURCES: tuple[str, ...] = tuple(p.removeprefix(PARTITION_PREFIX) for p in FTS_PARTITIONS)
 # Sources whose document is the full text, not only title + abstract (fts_doc).
 FULL_TEXT_SOURCES: tuple[str, ...] = ("dailymed", "ema_epar")
+# Partitions that take the btree year index (passage abstract tier, spec 2b.3).
+YEAR_PARTITIONS: tuple[str, ...] = ("article_body_pubmed",)
+KINDS: tuple[str, ...] = ("fts", "year")
 # Free space needed, as a multiple of the partition's pg_table_size.
 FREE_SPACE_FACTOR = 2
 
@@ -87,20 +97,37 @@ def fts_expression(alias: str = "") -> str:
     return "episteme_api_internal.fts_doc(" + ", ".join(alias + c for c in cols) + ")"
 
 
-def index_name(partition: str) -> str:
-    return f"{partition}_fts_idx"
+def _check_kind(kind: str) -> str:
+    if kind not in KINDS:
+        raise FtsRefused(f"unknown index kind {kind!r}: {', '.join(KINDS)}")
+    return kind
 
 
-def check_allowed(partition: str) -> str:
-    if partition not in FTS_PARTITIONS:
+def index_name(partition: str, kind: str = "fts") -> str:
+    return f"{partition}_{_check_kind(kind)}_idx"
+
+
+def check_allowed(partition: str, kind: str = "fts") -> str:
+    if _check_kind(kind) == "year":
+        if partition not in YEAR_PARTITIONS:
+            raise FtsRefused(
+                f"{partition!r} is not in the year-index allowlist: {', '.join(YEAR_PARTITIONS)}"
+            )
+    elif partition not in FTS_PARTITIONS:
         raise FtsRefused(
             f"{partition!r} is not in the full-text allowlist: {', '.join(FTS_PARTITIONS)}"
         )
     return partition
 
 
-def build_sql(partition: str) -> sql.Composed:
-    check_allowed(partition)
+def build_sql(partition: str, kind: str = "fts") -> sql.Composed:
+    check_allowed(partition, kind)
+    if kind == "year":
+        return sql.SQL("CREATE INDEX CONCURRENTLY {idx} ON {rel} USING btree ({col})").format(
+            idx=sql.Identifier(index_name(partition, kind)),
+            rel=sql.Identifier(SCHEMA, partition),
+            col=sql.Identifier("year"),
+        )
     return sql.SQL(
         "CREATE INDEX CONCURRENTLY IF NOT EXISTS {idx} ON {rel} USING gin ({expr})"
     ).format(
@@ -117,7 +144,7 @@ def validate_partition(conn: psycopg.Connection, partition: str) -> str:
         raise FtsRefused(str(exc)) from None
 
 
-def index_state(conn: psycopg.Connection, partition: str) -> str | None:
+def index_state(conn: psycopg.Connection, partition: str, kind: str = "fts") -> str | None:
     """``'valid'``, ``'invalid'`` or None (no index of that name on the partition)."""
     with conn.cursor() as cur:
         cur.execute(
@@ -126,7 +153,7 @@ def index_state(conn: psycopg.Connection, partition: str) -> str | None:
             "JOIN pg_namespace n ON n.oid = ic.relnamespace "
             "WHERE n.nspname = %s AND ic.relname = %s "
             "AND i.indrelid = to_regclass(%s)",
-            (SCHEMA, index_name(partition), f"{SCHEMA}.{partition}"),
+            (SCHEMA, index_name(partition, kind), f"{SCHEMA}.{partition}"),
         )
         row = cur.fetchone()
     conn.rollback()
@@ -216,16 +243,17 @@ def build(
     directory: str | None = None,
     lock_timeout_s: int | None = None,
     log: Callable[[str], None] = _log_stdout,
+    kind: str = "fts",
 ) -> dict:
-    """Check, then (with ``yes``) build ``<partition>_fts_idx`` CONCURRENTLY.
+    """Check, then (with ``yes``) build ``<partition>_<kind>_idx`` CONCURRENTLY.
 
     Returns ``{"partition", "built", "state"}``. A valid index already there: nothing
     to do. An INVALID one (a failed concurrent build): refused; the message names the
     DROP INDEX CONCURRENTLY step."""
-    check_allowed(partition)
+    check_allowed(partition, kind)
     validate_partition(conn, partition)
-    idx = index_name(partition)
-    state = index_state(conn, partition)
+    idx = index_name(partition, kind)
+    state = index_state(conn, partition, kind)
     if state == "valid":
         log(f"{partition}: {idx} exists and is valid; nothing to do")
         return {"partition": partition, "built": False, "state": state}
@@ -243,7 +271,7 @@ def build(
         )
     free = free_bytes_of(where)
     check_free_space(partition, rel_bytes=rel_bytes, free_bytes=free, directory=where)
-    stmt = build_sql(partition)
+    stmt = build_sql(partition, kind)
     log(f"{partition}: rel_bytes={rel_bytes} free_bytes={free} on {where}")
     if not yes:
         log(f"{partition}: plan only (add --yes to build): {stmt.as_string(conn)}")
@@ -270,7 +298,7 @@ def build(
             cur.execute("RESET lock_timeout")
     finally:
         conn.autocommit = False
-    state = index_state(conn, partition)
+    state = index_state(conn, partition, kind)
     log(f"{partition}: {idx} state={state} seconds={time.monotonic() - started:.0f}")
     if state != "valid":
         raise FtsRefused(f"{partition}: {idx} is {state} after the build")
@@ -278,10 +306,11 @@ def build(
 
 
 def status(conn: psycopg.Connection) -> list[dict]:
-    """Per allowed partition: exists, rel_bytes, index (valid / invalid / None),
-    index_bytes. Read-only."""
+    """Per allowed partition and kind: exists, rel_bytes, index (valid / invalid / None),
+    index_bytes. Read-only. The ``fts`` rows come first, then the ``year`` rows."""
     out: list[dict] = []
-    for part in FTS_PARTITIONS:
+    pairs = [(p, "fts") for p in FTS_PARTITIONS] + [(p, "year") for p in YEAR_PARTITIONS]
+    for part, kind in pairs:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT c.oid IS NOT NULL AND EXISTS ("
@@ -290,14 +319,15 @@ def status(conn: psycopg.Connection) -> list[dict]:
                 " CASE WHEN c.oid IS NULL THEN NULL ELSE pg_relation_size(c.oid) END,"
                 " pg_relation_size(to_regclass(%s))"
                 " FROM (SELECT to_regclass(%s) AS oid) c",
-                (f"{SCHEMA}.{index_name(part)}", f"{SCHEMA}.{part}"),
+                (f"{SCHEMA}.{index_name(part, kind)}", f"{SCHEMA}.{part}"),
             )
             exists, rel_bytes, idx_bytes = cur.fetchone()
         conn.rollback()
-        state = index_state(conn, part) if exists else None
+        state = index_state(conn, part, kind) if exists else None
         out.append(
             {
                 "partition": part,
+                "kind": kind,
                 "exists": bool(exists),
                 "rel_bytes": rel_bytes,
                 "index": state,
@@ -315,6 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="action", required=True)
     b = sub.add_parser("build", help="CREATE INDEX CONCURRENTLY on one partition")
     b.add_argument("--partition", required=True)
+    b.add_argument("--kind", choices=KINDS, default="fts", help="fts (GIN) or year (btree)")
     b.add_argument("--yes", action="store_true", help="build; without it, check and plan only")
     b.add_argument(
         "--data-dir", help="the index disk's path for the free-space check (on the DB host)"
@@ -330,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.action == "build":
         try:
-            check_allowed(args.partition)
+            check_allowed(args.partition, args.kind)
         except FtsRefused as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -346,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.action == "status":
                 for r in status(conn):
                     print(
-                        f"{r['partition']}\texists={r['exists']}\trel_bytes={r['rel_bytes']}\t"
+                        f"{r['partition']}\tkind={r['kind']}\texists={r['exists']}\trel_bytes={r['rel_bytes']}\t"
                         f"index={r['index'] or 'none'}\tindex_bytes={r['index_bytes']}"
                     )
                 return 0
@@ -357,8 +388,9 @@ def main(argv: list[str] | None = None) -> int:
                 force=args.force,
                 directory=args.data_dir,
                 lock_timeout_s=settings.fts_lock_timeout_s,
+                kind=args.kind,
             )
-            print(f"build {args.partition}: built={r['built']} state={r['state']}")
+            print(f"build {args.partition} ({args.kind}): built={r['built']} state={r['state']}")
             return 0
     except (FtsRefused, FtsSpaceError, TextOverrideError, ConfigError, psycopg.Error) as exc:
         print(f"error: {exc}", file=sys.stderr)
