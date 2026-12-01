@@ -1231,7 +1231,9 @@ def test_candidates_probe_reads_by_primary_key(seeded):
     """Migration 0022: the abstract text-route probe, built as passage_candidates builds
     it (band and ids as fixed literals), reads the candidate rows through
     article_body_pubmed_pkey, never through article_body_pubmed_fts_idx, and gives the
-    records of the ids that match the query."""
+    records of the ids that match the query. The regression guard is the structural test
+    (test_migration_0022::test_probes_read_candidates_behind_a_fence): on this small
+    fixture an unfenced probe can also choose the primary key."""
     ids = ["pmid:11", "pmid:13"]
     in_b = " AND b.article_id = ANY ('{" + ",".join(ids) + "}'::pg_catalog.text[])"
     with seeded.cursor() as cur:

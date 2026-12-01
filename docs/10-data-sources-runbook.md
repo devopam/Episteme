@@ -2444,12 +2444,14 @@ PGDATABASE=episteme python -m episteme.data.db.fts_index build --partition artic
    The index is `episteme.article_body_pubmed_year_idx`. Run `ANALYZE episteme.article_body_pubmed` after the build. Add `--data-dir` as in section 5.21.5 if the tool asks for it. The free-space check for `--kind year` needs 2 x the btree estimate (`reltuples` x 40 bytes), not 2 x the table size. If the partition was never analyzed (`reltuples` < 0), the check uses the table-size rule: run `ANALYZE` first.
 3. Check that `episteme.article_body_pmc_fts_idx` and `episteme.article_body_pubmed_fts_idx` exist and are valid (`status` of `fts_index`). Build any that is missing with `--kind fts`.
 4. Apply `0021_passages_articles_first` alone, like 0019 (section 5.21.3), as `episteme_sys_admin`.
-5. Apply `0022_passages_probe_fence` alone, after 0021, as `episteme_sys_admin`. Where 0021 is already applied, apply only 0022. The function signature does not change, so 0022 alone needs no roles file run.
+5. Apply `0022_passages_probe_fence` alone, after 0021, as `episteme_sys_admin`. Where 0021 is already applied, apply only 0022, skip steps 6 and 7 and go to step 8. The function signature does not change, so 0022 needs no roles file run, and it adds no limit, so it needs no sync.
 6. Run the roles file as superuser.
-7. Run `python -m episteme.reference.api_settings sync`. Expect `27 limits` (0020 adds `label_changes`; 0022 adds no limit). `schema.sql` does not seed `result_limit`; the sync writes the family `candidate_articles` there.
+7. Run `python -m episteme.reference.api_settings sync`. Expect `27 limits` (0021 adds `candidate_articles`; 0022 adds no limit). `schema.sql` does not seed `result_limit`; the sync writes the family `candidate_articles` there.
 8. Run the acceptance of section 5.21.7 on `episteme`. Read the gate there.
 
 `bm25_chunks` and the `passage_scan` family stay in the database. `search_passages` does not use them. Their tests stay.
+
+The pg test `test_0021_idempotent` applies the unfenced 0021 body again in `episteme_test`. After a pg test run, apply 0022 again there.
 
 | Key | Default | Meaning |
 |---|---|---|
