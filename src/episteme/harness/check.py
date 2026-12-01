@@ -34,6 +34,7 @@ _Key = tuple[str, object]
 FIELD_TERMS: dict[str, tuple[str, ...]] = {
     "approval_status": ("approved", "authorised", "authorized", "marketing authorisation"),
     "safety_actions": ("recall", "referral", "DHPC", "PSUSA"),
+    "label_changes": ("label change", "changes to reference safety information", "revised"),
     "current_label": ("label", "contraindication", "boxed warning", "section"),
     "trials": ("trial", "NCT", "phase"),
     "faers_counts": ("adverse event report", "FAERS", "reports"),

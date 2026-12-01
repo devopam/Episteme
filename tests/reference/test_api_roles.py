@@ -115,8 +115,9 @@ def test_every_function_sets_search_path_with_pg_temp_last(path):
 
 def test_owner_read_list_matches_the_migration():
     """The owner's SELECT list is every episteme relation a function body reads (the
-    API migrations 0015 to 0019; 0017 reads mesh_qualifier; the 0018 functions read
-    mesh_term and mesh_term_vec; 0019 reads article_passage)."""
+    API migrations 0015 to 0020; 0017 reads mesh_qualifier; the 0018 functions read
+    mesh_term and mesh_term_vec; 0019 reads article_passage; 0020 reads
+    label_section_release)."""
     code = _migration_code() + "".join(
         _code(MIGRATIONS / name)
         for name in (
@@ -124,11 +125,12 @@ def test_owner_read_list_matches_the_migration():
             "0017_api_no_timeouts.sql",
             "0018_question_terms.sql",
             "0019_passages.sql",
+            "0020_label_history.sql",
         )
     )
     read = set(re.findall(r"\b(?:FROM|JOIN)\s+episteme\.([a-z_0-9]+)", code))
     assert read, "no reads found in migration 0015"
-    assert {"mesh_term", "mesh_term_vec", "article_passage"} <= read
+    assert {"mesh_term", "mesh_term_vec", "article_passage", "label_section_release"} <= read
     assert _array("c_read") == read
 
 
@@ -484,8 +486,17 @@ CALLS: dict[str, list[tuple[str, tuple]]] = {
         ("SELECT * FROM episteme_api.search_passages(%s::text[], %s)", (["D008107"], False))
     ],
     "article_passages": [("SELECT * FROM episteme_api.article_passages(%s)", ("pmcid:PMC0",))],
+    # jsonb envelope (migration 0020). The casts are qualified: in the hijack test the
+    # reader's session resolves a bare 'date' to its own pg_temp domain.
+    "label_changes": [
+        (
+            "SELECT * FROM episteme_api.label_changes(%s, %s::pg_catalog.date, "
+            "%s::pg_catalog.date)",
+            (1, "2026-01-01", "2026-06-30"),
+        )
+    ],
 }
-_JSONB = {"search_passages", "article_passages"}
+_JSONB = {"search_passages", "article_passages", "label_changes"}
 
 
 class Api:

@@ -165,6 +165,7 @@ def test_sft_mix_weights_parse(clean_settings):
 _NEW_TUNABLES = [
     # (env key, Settings field, default, distinct valid value)
     ("EPISTEME_DAILYMED_COPY_BATCH_ROWS", "dailymed_copy_batch_rows", 20_000, 111),
+    ("EPISTEME_DAILYMED_SNAPSHOT_BATCH_LABELS", "dailymed_snapshot_batch_labels", 1_000, 118),
     ("EPISTEME_PMC_SUBMIT_BATCH", "pmc_submit_batch", 2_000, 112),
     ("EPISTEME_SFT_SLICE_BATCH_ROWS", "sft_slice_batch_rows", 2_048, 113),
     ("EPISTEME_SFT_SLICE_ROWS_PER_PART", "sft_slice_rows_per_part", 50_000, 114),
