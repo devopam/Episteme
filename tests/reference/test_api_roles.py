@@ -486,10 +486,12 @@ CALLS: dict[str, list[tuple[str, tuple]]] = {
         ("SELECT * FROM episteme_api.search_passages(%s::text[], %s)", (["D008107"], False))
     ],
     "article_passages": [("SELECT * FROM episteme_api.article_passages(%s)", ("pmcid:PMC0",))],
-    # jsonb envelope (migration 0020).
+    # jsonb envelope (migration 0020). The casts are qualified: in the hijack test the
+    # reader's session resolves a bare 'date' to its own pg_temp domain.
     "label_changes": [
         (
-            "SELECT * FROM episteme_api.label_changes(%s, %s::date, %s::date)",
+            "SELECT * FROM episteme_api.label_changes(%s, %s::pg_catalog.date, "
+            "%s::pg_catalog.date)",
             (1, "2026-01-01", "2026-06-30"),
         )
     ],

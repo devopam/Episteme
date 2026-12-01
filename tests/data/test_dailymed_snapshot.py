@@ -1021,35 +1021,35 @@ def test_snapshot_refuses_older_release(db, tmp_path):
 def test_snapshot_rerun_of_an_older_kept_release_needs_force(db, tmp_path):
     """A kept release that a newer one follows may have been cited: its re-run is refused,
     unless forced with a reason (force_override audit row); the newer release stays the
-    latest."""
+    latest. Its own release ids (2026-10-*): the audit rows of the other tests stay apart."""
     sid = set_id("ab", 1)
     _extract_and_load(db, tmp_path, {sid: _nested_label(sid)})
-    _snap(db, "2026-11-10", batch_labels=10)
-    _snap(db, "2026-11-20", batch_labels=10)
-    first = _partition_rows(db, "2026-11-10")
-    with pytest.raises(snap.SnapshotRefused, match="newer release 2026-11-20"):
-        _snap(db, "2026-11-10", batch_labels=10)
+    _snap(db, "2026-10-10", batch_labels=10)
+    _snap(db, "2026-10-20", batch_labels=10)
+    first = _partition_rows(db, "2026-10-10")
+    with pytest.raises(snap.SnapshotRefused, match="newer release 2026-10-20"):
+        _snap(db, "2026-10-10", batch_labels=10)
     db.rollback()
-    assert _partition_rows(db, "2026-11-10") == first
+    assert _partition_rows(db, "2026-10-10") == first
     with pytest.raises(ValueError, match="reason"):
-        _snap(db, "2026-11-10", batch_labels=10, allow_rerun=True)
+        _snap(db, "2026-10-10", batch_labels=10, allow_rerun=True)
     db.rollback()
     res = _snap(
-        db, "2026-11-10", batch_labels=10, allow_rerun=True, force_reason="parser fix", run_id="t"
+        db, "2026-10-10", batch_labels=10, allow_rerun=True, force_reason="parser fix", run_id="t"
     )
     assert res["replaced"] is True
-    assert [(r[0], r[3]) for r in _releases(db)] == [("2026-11-10", False), ("2026-11-20", True)]
+    assert [(r[0], r[3]) for r in _releases(db)] == [("2026-10-10", False), ("2026-10-20", True)]
     with db.cursor() as cur:
         cur.execute(
             "SELECT reason, new_value FROM episteme._audit WHERE event_type = 'force_override' "
-            "AND object = 'dailymed snapshot 2026-11-10'"
+            "AND object = 'dailymed snapshot 2026-10-10' ORDER BY seq DESC LIMIT 1"
         )
         reason, new_value = cur.fetchone()
     assert reason == "parser fix"
-    assert any("newer release 2026-11-20" in c for c in new_value["overridden"])
+    assert any("newer release 2026-10-20" in c for c in new_value["overridden"])
     # An older release that is not kept is refused even with force.
     with pytest.raises(snap.SnapshotRefused, match="older than the newest kept release"):
-        _snap(db, "2026-11-01", batch_labels=10, allow_rerun=True, force_reason="x")
+        _snap(db, "2026-10-01", batch_labels=10, allow_rerun=True, force_reason="x")
     db.rollback()
 
 
@@ -1095,9 +1095,9 @@ def test_snapshot_refuses_incomplete_load(db, tmp_path, capsys):
     with db.cursor() as cur:
         cur.execute(
             "SELECT reason, new_value FROM episteme._audit WHERE event_type = 'force_override' "
-            "AND object = 'dailymed snapshot 2026-11-10'"
+            "AND object = 'dailymed snapshot 2026-11-10' ORDER BY seq DESC LIMIT 1"
         )
-        reason, new_value = cur.fetchone()
+        reason, new_value = cur.fetchone()  # this test's row: the newest one
     assert reason == "test override"
     assert any("1 failed inputs" in c for c in new_value["overridden"])
 
