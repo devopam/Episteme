@@ -63,4 +63,6 @@ Consequences for the build (Claude's calls, within section 2):
 
 ## 5. Acceptance
 
-The same 41-question run on `episteme` (runbook 5.21.7): 0 `not run`, 41/41 identical on repeat, call time p90 under 15 s, max under 30 s; EXPLAIN of the candidate step shows index use on `article_mesh`, the FTS GIN indexes and the passage primary key, and no sequential scan of `article_passage`.
+The same 41-question run on `episteme` (runbook 5.21.7): 0 `not run` and 0 `cancelled`, 41/41 identical on repeat, call time p90 under 30 s, max under 60 s; EXPLAIN of the candidate step shows index use on `article_mesh`, the FTS GIN indexes and the passage primary key, and no sequential scan of `article_passage`.
+
+**Owner decision 2026-12-02 (relaxed gate).** The first gate was p90 under 15 s and max under 30 s. The run of 2026-12-02 on `episteme` (`D:/episteme/_runlogs/stage41-meshfirst-prod/accept2/`) completed 41/41: p50 16.1 s, p90 25.7 s, max 37.6 s; SQL median 9.1 s, re-rank about 7 s per call. 7 questions were `not run` (the 20 s time budget), 1 was `cancelled` (the reader's 30 s `statement_timeout`), and 4 repeat failures were all among those 8. The owner chose "p90 < 30 s, max < 60 s". For passage search only: a search budget of 45 s (limit family `passage_time_budget_ms`, migration 0023) and a database timeout of 60 s (`passage_statement_timeout_s`, set with `SET LOCAL` on the passage search call). The other lookups keep `time_budget_ms` (20 s) and the reader `statement_timeout` (30 s).
