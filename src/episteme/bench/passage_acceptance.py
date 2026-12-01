@@ -111,9 +111,10 @@ def _summarize(
         "complete": not limited and len(rows) == total_questions,
         "no_not_run_or_cancelled": not_run == 0 and not any_cancelled,
         "all_repeat_ok": all(r["repeat_ok"] for r in rows),
-        "p90_under_15000": latency["p90"] is not None and latency["p90"] < 15000,
-        "max_under_30000": (not any_cancelled and latency["max"] is not None)
-        and latency["max"] < 30000,
+        # Owner decision 2026-12-02: p90 under 30 s, max under 60 s.
+        "p90_under_30000": latency["p90"] is not None and latency["p90"] < 30000,
+        "max_under_60000": (not any_cancelled and latency["max"] is not None)
+        and latency["max"] < 60000,
     }
     gate["pass"] = all(gate.values())
     return {
@@ -249,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     questions = json.loads(Path(args.acceptance).read_text(encoding="utf-8"))
     out_dir = Path(args.out)
-    db = ReaderDB(conninfo)
+    db = ReaderDB(conninfo, settings.passage_statement_timeout_s)
     try:
         service = QuestionService(db, out_dir / "_question_log")
         summary = run(service, questions, out_dir, args.limit)

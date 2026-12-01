@@ -115,7 +115,7 @@ def test_every_function_sets_search_path_with_pg_temp_last(path):
 
 def test_owner_read_list_matches_the_migration():
     """The owner's SELECT list is every episteme relation a function body reads (the
-    API migrations 0015 to 0022; 0017 reads mesh_qualifier; the 0018 functions read
+    API migrations 0015 to 0023; 0017 reads mesh_qualifier; the 0018 functions read
     mesh_term and mesh_term_vec; 0019 reads article_passage; 0020 reads
     label_section_release)."""
     code = _migration_code() + "".join(
@@ -128,6 +128,7 @@ def test_owner_read_list_matches_the_migration():
             "0020_label_history.sql",
             "0021_passages_articles_first.sql",
             "0022_passages_probe_fence.sql",
+            "0023_passage_time_budget.sql",
         )
     )
     read = set(re.findall(r"\b(?:FROM|JOIN)\s+episteme\.([a-z_0-9]+)", code))

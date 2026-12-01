@@ -282,29 +282,37 @@ def test_0022_gate_marker():
 # ---------------------------------------------------------------------------
 @pytest.mark.pg
 def test_0022_idempotent(pg_conn):
-    with pg_conn.cursor() as cur:
-        for name in (
-            "0015_api_layer.sql",
-            "0016_api_perf.sql",
-            "0017_api_no_timeouts.sql",
-            "0018_question_terms.sql",
-            "0019_passages.sql",
-            "0021_passages_articles_first.sql",
-        ):
-            cur.execute((_MIGRATIONS / name).read_text(encoding="utf-8"))
-        cur.execute(_MIGRATION.read_text(encoding="utf-8"))
-        cur.execute(_MIGRATION.read_text(encoding="utf-8"))
-        cur.execute(
-            "SELECT p.prosrc, p.proconfig FROM pg_proc p WHERE p.oid = %s::regprocedure",
-            (_SIGNATURE,),
-        )
-        (src, settings) = cur.fetchone()
-        cur.execute(
-            "SELECT default_limit, max_limit FROM episteme_api_internal.result_limit "
-            "WHERE family = 'probe_chunk'"
-        )
-        limit = cur.fetchone()
-    pg_conn.commit()
+    """0022 applied twice after 0021. Then 0023 again (also on a failure): 0019 and 0021
+    replace search_passages, so episteme_test keeps the newest search_passages body."""
+    try:
+        with pg_conn.cursor() as cur:
+            for name in (
+                "0015_api_layer.sql",
+                "0016_api_perf.sql",
+                "0017_api_no_timeouts.sql",
+                "0018_question_terms.sql",
+                "0019_passages.sql",
+                "0021_passages_articles_first.sql",
+            ):
+                cur.execute((_MIGRATIONS / name).read_text(encoding="utf-8"))
+            cur.execute(_MIGRATION.read_text(encoding="utf-8"))
+            cur.execute(_MIGRATION.read_text(encoding="utf-8"))
+            cur.execute(
+                "SELECT p.prosrc, p.proconfig FROM pg_proc p WHERE p.oid = %s::regprocedure",
+                (_SIGNATURE,),
+            )
+            (src, settings) = cur.fetchone()
+            cur.execute(
+                "SELECT default_limit, max_limit FROM episteme_api_internal.result_limit "
+                "WHERE family = 'probe_chunk'"
+            )
+            limit = cur.fetchone()
+        pg_conn.commit()
+    finally:
+        pg_conn.rollback()
+        with pg_conn.cursor() as cur:
+            cur.execute((_MIGRATIONS / "0023_passage_time_budget.sql").read_text(encoding="utf-8"))
+        pg_conn.commit()
     assert limit == config.API_RESULT_LIMITS["probe_chunk"]
     assert src.count("OFFSET 0) s") == 2
     assert "limit_for('probe_chunk')" in src

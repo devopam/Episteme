@@ -1,7 +1,7 @@
-"""search_passages (migration 0021 body: articles first) and article_passages (0019) on
-fixture passages, PubMed abstracts and MeSH terms, with small BM25 indexes built here
-(pg: episteme_test only, needs the pg_textsearch extension). The descriptor UIs D92xxxxx
-and the words are fixture values.
+"""search_passages (migration 0021 body: articles first; 0023: the passage time budget)
+and article_passages (0019) on fixture passages, PubMed abstracts and MeSH terms, with
+small BM25 indexes built here (pg: episteme_test only, needs the pg_textsearch
+extension). The descriptor UIs D92xxxxx and the words are fixture values.
 
 Since 0021 an article qualifies at article level (MeSH indexing in article_mesh, or its
 title/abstract text) before its passages are scored: PMC1 names A in its title and is
@@ -585,7 +585,8 @@ def test_search_passages_no_seqscan_plan(db):
 
 
 def test_search_passages_budget_spent_gives_no_rows(db):
-    _set_limit(db, "time_budget_ms", 1)
+    """Migration 0023: search_passages takes its deadline from passage_time_budget_ms."""
+    _set_limit(db, "passage_time_budget_ms", 1)
     try:
         with db.cursor() as cur:
             cur.execute(
@@ -605,6 +606,29 @@ def test_search_passages_budget_spent_gives_no_rows(db):
     assert out["provenance"]["year_bands"] == 0
     assert not [n for n in out["notes"] if n.startswith("capped:")]
     assert _LIMIT_NOTE in out["notes"]
+
+
+def test_search_passages_ignores_the_lookup_budget(db):
+    """Migration 0023: time_budget_ms (the other lookups) does not stop search_passages;
+    provenance settings shows the passage budget under both keys."""
+    want = _call(db, [_A, _B])
+    assert want["provenance"]["settings"]["passage_time_budget_ms"] == 45000
+    assert want["provenance"]["settings"]["time_budget_ms"] == 45000
+    _set_limit(db, "time_budget_ms", 1)
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT episteme_api.search_passages("
+                "CASE WHEN s.z IS NOT NULL THEN ARRAY[%s, %s] END, false) "
+                "FROM (SELECT pg_sleep(0.05) IS NULL) AS s(z)",
+                (_A, _B),
+            )
+            (out,) = cur.fetchone()
+        db.rollback()
+    finally:
+        api_settings.sync(db)
+    assert "not run: time budget; search with fewer terms" not in out["notes"]
+    assert out["rows"] == want["rows"]
 
 
 def test_search_passages_refusals(db):
@@ -699,6 +723,13 @@ def test_search_terms_unchanged_after_refactor(db):
     finally:
         with db.cursor() as cur:
             cur.execute((MIGRATIONS / "0019_passages.sql").read_text("utf-8"))
+            # 0019 replaces search_passages: the later bodies again.
+            for name in (
+                "0021_passages_articles_first.sql",
+                "0022_passages_probe_fence.sql",
+                "0023_passage_time_budget.sql",
+            ):
+                cur.execute((MIGRATIONS / name).read_text("utf-8"))
         db.commit()
         grant_owner(db)
     assert new == old

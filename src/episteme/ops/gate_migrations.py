@@ -117,6 +117,11 @@ MIGRATION_MARKERS: dict[str, list[str]] = {
         "(text, text[], tsquery[], jsonb, integer, timestamp with time zone)"
         ":limit_for('probe_chunk')",
     ],
+    # 0023 replaces the body of search_passages (0019, 0021): its marker reads the body.
+    "0023_passage_time_budget.sql": [
+        "function_body:episteme_api.search_passages(text[], boolean)"
+        ":limit_for('passage_time_budget_ms')",
+    ],
 }
 
 DEFERRED_MIGRATIONS: dict[str, str] = {

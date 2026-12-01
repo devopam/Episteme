@@ -36,6 +36,7 @@ _MIGRATION_FILES = (
     "0020_label_history.sql",
     "0021_passages_articles_first.sql",
     "0022_passages_probe_fence.sql",
+    "0023_passage_time_budget.sql",
 )
 
 

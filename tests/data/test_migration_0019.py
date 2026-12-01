@@ -130,8 +130,8 @@ def test_schema_sql_carries_the_0019_bodies_and_table():
     } <= set(new)
     schema_text = (_DB_DIR / "schema.sql").read_text(encoding="utf-8")
     schema = _functions(_DB_DIR / "schema.sql")
-    # 0021 replaces search_passages (articles first); schema.sql carries the 0021 body
-    # (checked in test_migration_0021).
+    # 0021 replaces search_passages (articles first), then 0023 (passage time budget);
+    # schema.sql carries the 0023 body (checked in test_migration_0023).
     later = _functions(_MIGRATIONS / "0021_passages_articles_first.sql")
     assert "episteme_api.search_passages" in later
     for name, text in new.items():
@@ -365,34 +365,47 @@ def test_extensions_sql_creates_pg_textsearch():
 # ---------------------------------------------------------------------------
 @pytest.mark.pg
 def test_0019_idempotent(pg_conn):
-    with pg_conn.cursor() as cur:
-        for name in (
-            "0015_api_layer.sql",
-            "0016_api_perf.sql",
-            "0017_api_no_timeouts.sql",
-            "0018_question_terms.sql",
-        ):
-            cur.execute((_MIGRATIONS / name).read_text(encoding="utf-8"))
-        cur.execute(_MIGRATION.read_text(encoding="utf-8"))
-        cur.execute(_MIGRATION.read_text(encoding="utf-8"))
-        cur.execute(
-            "SELECT to_regclass('episteme.article_passage') IS NOT NULL, "
-            "to_regprocedure('episteme_api.search_passages(text[], boolean)') IS NOT NULL, "
-            "to_regprocedure('episteme_api.article_passages(text)') IS NOT NULL"
-        )
-        assert cur.fetchone() == (True, True, True)
-        cur.execute(
-            "SELECT family, default_limit, max_limit FROM episteme_api_internal.result_limit "
-            "WHERE family = ANY (%s)",
-            (sorted(_NEW_FAMILIES),),
-        )
-        rows = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
-        cur.execute(
-            "SELECT p.proconfig FROM pg_proc p "
-            "WHERE p.oid = 'episteme_api.search_passages(text[], boolean)'::regprocedure"
-        )
-        (settings,) = cur.fetchone()
-    pg_conn.commit()
+    """0019 applied twice. Then 0021, 0022 and 0023 again (also on a failure), so
+    episteme_test keeps the newest search_passages and passage_candidates bodies."""
+    try:
+        with pg_conn.cursor() as cur:
+            for name in (
+                "0015_api_layer.sql",
+                "0016_api_perf.sql",
+                "0017_api_no_timeouts.sql",
+                "0018_question_terms.sql",
+            ):
+                cur.execute((_MIGRATIONS / name).read_text(encoding="utf-8"))
+            cur.execute(_MIGRATION.read_text(encoding="utf-8"))
+            cur.execute(_MIGRATION.read_text(encoding="utf-8"))
+            cur.execute(
+                "SELECT to_regclass('episteme.article_passage') IS NOT NULL, "
+                "to_regprocedure('episteme_api.search_passages(text[], boolean)') IS NOT NULL, "
+                "to_regprocedure('episteme_api.article_passages(text)') IS NOT NULL"
+            )
+            assert cur.fetchone() == (True, True, True)
+            cur.execute(
+                "SELECT family, default_limit, max_limit FROM episteme_api_internal.result_limit "
+                "WHERE family = ANY (%s)",
+                (sorted(_NEW_FAMILIES),),
+            )
+            rows = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
+            cur.execute(
+                "SELECT p.proconfig FROM pg_proc p "
+                "WHERE p.oid = 'episteme_api.search_passages(text[], boolean)'::regprocedure"
+            )
+            (settings,) = cur.fetchone()
+        pg_conn.commit()
+    finally:
+        pg_conn.rollback()
+        with pg_conn.cursor() as cur:
+            for name in (
+                "0021_passages_articles_first.sql",
+                "0022_passages_probe_fence.sql",
+                "0023_passage_time_budget.sql",
+            ):
+                cur.execute((_MIGRATIONS / name).read_text(encoding="utf-8"))
+        pg_conn.commit()
     for family in _NEW_FAMILIES:
         assert rows[family] == config.API_RESULT_LIMITS[family], family
     assert "default_text_search_config=pg_catalog.english" in settings

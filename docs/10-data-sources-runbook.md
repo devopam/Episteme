@@ -215,8 +215,9 @@ Migrations live in `src/episteme/data/db/migrations/`. `scripts/data/db/migrate_
 | `0020_label_history.sql` | Label change history: the partitioned tables `episteme.label_section_release` (section fingerprints per DailyMed release) and `episteme.label_release` (one row per label per release); the helper `episteme_api_internal.dmy_date`; the functions `episteme_api_internal.label_changes` (complete) and `episteme_api.label_changes` (capped); seeds the result limit `label_changes` | Idempotent, one transaction. Light: both tables are empty until the first `dailymed snapshot`. Apply it alone, as `episteme_sys_admin`, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.22.1) |
 | `0021_passages_articles_first.sql` | Passage search, articles first: seeds the limit family `candidate_articles` (500, 5000); the helper `episteme_api_internal.passage_candidates` (the qualifying articles of one tier: MeSH route or text route for each descriptor, AND across descriptors, newest first, capped; PubMed in year bands); a new body of `episteme_api.search_passages` (it scores only the passages and abstracts of those articles; each row gains `basis`). `bm25_chunks` and the `passage_scan` family stay, unused by `search_passages` | Needs 0019 and `pg_textsearch`. Idempotent, one transaction. Light. Apply it alone, like 0019, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.21.10). The text indexes are operator steps: `article_body_pmc_fts_idx`, `article_body_pubmed_fts_idx` and `article_body_pubmed_year_idx` (section 5.21.10). Do not apply it while another heavy job runs |
 | `0022_passages_probe_fence.sql` | Passage search, probe fence: a new body of `episteme_api_internal.passage_candidates`. Each text-route probe of a further descriptor reads the candidate rows by primary key in a subquery fenced with `OFFSET 0`, then tests the query. The probe runs in chunks of `probe_chunk` ids, with a deadline check before each chunk. Seeds the limit family `probe_chunk` (2000, 20000). The result does not change | Needs 0021 (the file stops with `0022 needs 0021` otherwise). Idempotent, one transaction. Light. Apply it alone after 0021, as `episteme_sys_admin`, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.21.10) |
+| `0023_passage_time_budget.sql` | Passage search, relaxed go-live gate (owner decision 2026-12-02): a new body of `episteme_api.search_passages`. The deadline comes from the new limit family `passage_time_budget_ms` (45000, 45000) in place of `time_budget_ms`. `provenance.settings` gains `passage_time_budget_ms`; `time_budget_ms` there holds the same value. The other lookups keep `time_budget_ms` (20 s). The result does not change | Needs 0022 (the file stops with `0023 needs 0022` otherwise). Idempotent, one transaction. Light. Apply it alone after 0022, as `episteme_sys_admin`, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.21.10) |
 
-Because `migrate_database.sh` dies at 0001 and never reaches 0002 to 0018, apply those seventeen directly (0004 with no load running, see the table). Apply 0019 alone, after pg_textsearch is installed (section 5.21). Apply 0020 alone (section 5.22), 0021 alone after it and 0022 alone after 0021 (section 5.21.10). All are idempotent (safe to re-run); applied this way they are **not tracked** in `episteme._migrations` (see the header of each file and docs/08 section 9). Use `episteme_sys_admin`, never `episteme_app`:
+Because `migrate_database.sh` dies at 0001 and never reaches 0002 to 0018, apply those seventeen directly (0004 with no load running, see the table). Apply 0019 alone, after pg_textsearch is installed (section 5.21). Apply 0020 alone (section 5.22), 0021 alone after it, 0022 alone after 0021 and 0023 alone after 0022 (section 5.21.10). All are idempotent (safe to re-run); applied this way they are **not tracked** in `episteme._migrations` (see the header of each file and docs/08 section 9). Use `episteme_sys_admin`, never `episteme_app`:
 
 ```bash
 PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; for f in 0002_container_and_book_parts 0003_mesh_hierarchy 0004_articles_load_indexes 0005_bulk_index_state 0006_pubmed_graph 0007_pubmed_partition 0008_pmc_bookshelf_default_partition 0009_apollo_pubchem_partitions 0010_regulatory_sources 0011_label_section_ordinal 0012_openalex_partitions 0013_reference_codes 0014_article_text_virtual 0015_api_layer 0016_api_perf 0017_api_no_timeouts 0018_question_terms; do PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -v ON_ERROR_STOP=1 -q -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -f "src/episteme/data/db/migrations/$f.sql" || exit 1; done; echo migrations-applied'
@@ -2083,7 +2084,7 @@ PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scr
 PGDATABASE=episteme_test .venv/Scripts/python.exe -m episteme.reference.api_settings sync
 ```
 
-   Expect `api_settings sync: <n> sources, 20 limits` (`25 limits` once migration 0019 is applied: it adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`; `26 limits` once migration 0020 is applied: it adds `label_changes`; `27 limits` once migration 0021 is applied: it adds `candidate_articles`; `28 limits` once migration 0022 is applied: it adds `probe_chunk`). 0018 adds the families `match_ngram_max` (8, 8), `suggest` (10, 50) and `suggest_ef_search` (200, 200). The sync also applies the reads of the owner role: the grants file adds `mesh_term` and `mesh_term_vec`.
+   Expect `api_settings sync: <n> sources, 20 limits` (`25 limits` once migration 0019 is applied: it adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`; `26 limits` once migration 0020 is applied: it adds `label_changes`; `27 limits` once migration 0021 is applied: it adds `candidate_articles`; `28 limits` once migration 0022 is applied: it adds `probe_chunk`; `29 limits` once migration 0023 is applied: it adds `passage_time_budget_ms`). 0018 adds the families `match_ngram_max` (8, 8), `suggest` (10, 50) and `suggest_ef_search` (200, 200). The sync also applies the reads of the owner role: the grants file adds `mesh_term` and `mesh_term_vec`.
 
 #### 5.20.2 Model download (once)
 
@@ -2258,7 +2259,7 @@ Report the two build faults to the upstream project later. Do not post them from
 
 Confirm `server_version` is `19.x` first (section 2.2). Apply `0019_passages` alone, as `episteme_sys_admin`, the way section 5.20.1 step 1 does for 0018. It is not part of the section 2.3 loop. The file stops with `0019 needs the pg_textsearch extension` when the extension is absent. It is idempotent and light: the table is empty until `pmc passages` fills it.
 
-Then run the roles file as superuser and `api_settings sync` (section 5.19.1) on each database (`episteme_test` and `episteme`). Expect `25 limits` (28 after 0020, 0021 and 0022, section 5.21.10): 0019 adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`.
+Then run the roles file as superuser and `api_settings sync` (section 5.19.1) on each database (`episteme_test` and `episteme`). Expect `25 limits` (29 after 0020, 0021, 0022 and 0023, section 5.21.10): 0019 adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`.
 
 - Run `api_settings sync` after every rebuild of a `pubmed` partition. A rebuilt partition loses its column grants.
 - A rebuilt `pubmed` partition also loses `article_body_pubmed_abstract_bm25_idx`. After the rebuild, run `python -m episteme.data.db.bm25_index build --target pubmed_abstracts` (section 5.21.5).
@@ -2355,7 +2356,7 @@ PGDATABASE=episteme_test python -m episteme.bench.passage_acceptance --out D:/ep
 
 It runs the 41 questions of `tests/reference/data/question_terms_acceptance.json` with their expected descriptors as the confirmed terms, each twice. It writes `sheet.md` (top 3 articles with the top passage and its section path, for the owner) and `results.json` (times, counts, `reranked`, `repeat_ok`).
 
-A call that the reader cancels (statement timeout) is recorded as `cancelled`, and the run goes on. A cancelled first call gets no repeat (status `cancelled`, `repeat_status` `skipped`); a cancelled repeat keeps its message in `repeat_error`. `results.json` has `total_questions`, `completed`, `cancelled`, `repeat_cancelled`, `not_run`, `latency_ms` (`n`, `p50`, `p90`, `max` of the first call) and `gate` (the checks of the gate below, and `complete`). A run with `--limit` never passes the gate. The tool writes both files after the first call of each question and again after its repeat (each file by a temporary name and a rename; run one acceptance at a time per output directory), so a stopped run keeps its results. The exit code is 0 only when `gate.pass` is true and no question failed the repeat check; otherwise it is 1.
+A call that the reader cancels (statement timeout) is recorded as `cancelled`, and the run goes on. A cancelled first call gets no repeat (status `cancelled`, `repeat_status` `skipped`); a cancelled repeat keeps its message in `repeat_error`. `results.json` has `total_questions`, `completed`, `cancelled`, `repeat_cancelled`, `not_run`, `latency_ms` (`n`, `p50`, `p90`, `max` of the first call) and `gate` (the checks of the gate below, and `complete`). The `gate` keys are `complete`, `no_not_run_or_cancelled`, `all_repeat_ok`, `p90_under_30000`, `max_under_60000` and `pass`. A run with `--limit` never passes the gate. The tool writes both files after the first call of each question and again after its repeat (each file by a temporary name and a rename; run one acceptance at a time per output directory), so a stopped run keeps its results. The exit code is 0 only when `gate.pass` is true and no question failed the repeat check; otherwise it is 1.
 
 Result of 2026-11-27, on the seeded set (48 descriptors; 7,537 PMC articles with 307,708 passages; 129,523 PubMed abstracts):
 
@@ -2368,13 +2369,15 @@ The acceptance above ran on 308k passages. Before `search_passages` goes live on
 
 **Full-scale acceptance of 2026-12-01 (failed).** On `episteme` (35.9 million passages) the 41-question run failed the gate: 5 of 41 questions `not run`, 4 repeat failures, SQL median 12.3 s, call maximum 77 s. Run logs: `D:/episteme/_runlogs/stage38-passage-accept-prod/`. Probes: `D:/episteme/_runlogs/stage39-meshfirst/`. Section 5.21.10 describes the redesign.
 
-**Gate for the articles-first search (spec section 5).** Run the same 41 questions on `episteme` after the steps of section 5.21.10. All of these must hold:
+**Gate for the articles-first search (spec section 5; owner decision 2026-12-02).** Run the same 41 questions on `episteme` after the steps of section 5.21.10. All of these must hold:
 
-- 0 questions `not run`.
+- 0 questions `not run` and 0 `cancelled`.
 - 41 of 41 identical on repeat.
-- Call time: p90 under 15 s and maximum under 30 s.
+- Call time: p90 under 30 s and maximum under 60 s.
+
+Passage search has its own limits (migration 0023): a search budget of 45 s (`passage_time_budget_ms`) and a database timeout of 60 s (`passage_statement_timeout_s`; `question_mcp` sets it for the passage search call only). The other lookups keep the 20 s budget (`time_budget_ms`) and the 30 s reader `statement_timeout`. Why: the run of 2026-12-02 (`D:/episteme/_runlogs/stage41-meshfirst-prod/accept2/`) completed 41 of 41 with p50 16.1 s, p90 25.7 s and maximum 37.6 s, but 7 questions were `not run` (the 20 s budget) and 1 was `cancelled` (the 30 s timeout). The old gate was p90 under 15 s and maximum under 30 s.
 - `EXPLAIN` of the candidate step uses `article_mesh`, the MeSH GIN on `articles`, the FTS GIN indexes, the year index and the primary key of `article_passage`. It shows no `Seq Scan on article_passage`.
-- `EXPLAIN (ANALYZE, BUFFERS)` of the candidate step at full scale, not only in the capped "newest 500" shape. Each call is under the time budget (`time_budget_ms`). Run these as `episteme_sys_admin` on `episteme`:
+- `EXPLAIN (ANALYZE, BUFFERS)` of the candidate step at full scale, not only in the capped "newest 500" shape. Each call is under the passage time budget (`passage_time_budget_ms`, 45 s). Run these as `episteme_sys_admin` on `episteme`:
   - The full-text tier for myocardial infarction (D009203), without and with the narrower descriptors: `episteme_api_internal.passage_candidates('full_text', ARRAY['D009203'], ARRAY[episteme_api_internal.descriptor_tsquery('D009203')], '{}'::jsonb, 500, clock_timestamp() + interval '30 s')`. For "with narrower", put the narrower UIs in `p_groups` and the OR-extended query in `p_qs`; take both from the `added_narrower` and `query` of a `search_passages(ARRAY['D009203'], true)` provenance.
   - The abstract tier for acute kidney injury and vancomycin (D058186, D014640): `passage_candidates('abstract', ARRAY['D058186', 'D014640'], <their descriptor_tsquery values>, '{}'::jsonb, 500, clock_timestamp() + interval '30 s')`. Run it also with the descriptors in the other order. The result must be the same.
 
@@ -2431,7 +2434,7 @@ Why: the whole-table BM25 scan of 0019 is too slow on 36 million passages (secti
 - The abstract tier scores every qualifying PubMed record, also a record found by MeSH only. Its BM25 score can be 0, and `matched_descriptors` can be empty.
 - `provenance.candidate_articles.abstract` counts the records before the PubMed de-duplication against the full-text articles.
 - A missing or invalid index gives the note `missing index: <schema.name>`. That route does not run. There is no scan as a fallback.
-- The time budget is as before. A step that would start late gives no rows and the note `not run: time budget; search with fewer terms`. Then `provenance.candidate_articles` is `{full_text: 0, abstract: 0}` and `year_bands` is 0.
+- Since migration 0023, the time budget of `search_passages` is `passage_time_budget_ms` (45 s; the other lookups keep `time_budget_ms`, 20 s). A step that would start late gives no rows and the note `not run: time budget; search with fewer terms`. Then `provenance.candidate_articles` is `{full_text: 0, abstract: 0}` and `year_bands` is 0.
 
 **Order of steps, on `episteme_test` and then on `episteme`.** Run one heavy job at a time. Do not overlap these steps with other heavy jobs. One example is the label-history migration 0020 with the first DailyMed snapshot (PR #128): run them before or after, never at the same time.
 
@@ -2447,18 +2450,21 @@ PGDATABASE=episteme python -m episteme.data.db.fts_index build --partition artic
 3. Check that `episteme.article_body_pmc_fts_idx` and `episteme.article_body_pubmed_fts_idx` exist and are valid (`status` of `fts_index`). Build any that is missing with `--kind fts`.
 4. Apply `0021_passages_articles_first` alone, like 0019 (section 5.21.3), as `episteme_sys_admin`.
 5. Apply `0022_passages_probe_fence` alone, after 0021, as `episteme_sys_admin`. Where 0021 is already applied, apply only 0022, then do steps 6 and 7 again. Both are idempotent. The sync writes the family `probe_chunk`.
+   Then apply `0023_passage_time_budget` alone, after 0022, as `episteme_sys_admin`. Where 0022 is already applied, apply only 0023, then do steps 6 and 7 again. The file stops with `0023 needs 0022` when 0022 is missing. The sync writes the family `passage_time_budget_ms`.
 6. Run the roles file as superuser.
-7. Run `python -m episteme.reference.api_settings sync`. Expect `28 limits` (0021 adds `candidate_articles`; 0022 adds `probe_chunk`). `schema.sql` does not seed `result_limit`; the sync writes the families `candidate_articles` and `probe_chunk` there.
+7. Run `python -m episteme.reference.api_settings sync`. Expect `29 limits` (0021 adds `candidate_articles`; 0022 adds `probe_chunk`; 0023 adds `passage_time_budget_ms`). `schema.sql` does not seed `result_limit`; the sync writes the families `candidate_articles`, `probe_chunk` and `passage_time_budget_ms` there.
 8. Run the acceptance of section 5.21.7 on `episteme`. Read the gate there.
 
 `bm25_chunks` and the `passage_scan` family stay in the database. `search_passages` does not use them. Their tests stay.
 
-The pg test `test_0021_idempotent` applies the 0021 body again in `episteme_test`. The test then applies 0022 again, so `episteme_test` keeps the 0022 body.
+The pg test `test_0021_idempotent` applies the 0021 bodies again in `episteme_test`. The test then applies 0022 and 0023 again, so `episteme_test` keeps the newest bodies. `test_0022_idempotent` applies 0023 again at its end.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `EPISTEME_API_LIMIT_CANDIDATE_ARTICLES` | `500,5000` | Qualifying articles that the search keeps for each tier, newest first (`<default>,<max>`; `api_settings sync`) |
 | `EPISTEME_API_LIMIT_PROBE_CHUNK` | `2000,20000` | Candidate articles that one text check of a further descriptor reads in one statement; the time budget is checked before each chunk (migration 0022; `<default>,<max>`; `api_settings sync`) |
+| `EPISTEME_API_LIMIT_PASSAGE_TIME_BUDGET_MS` | `45000,45000` | Time (ms) that `search_passages` may spend; passage search only. A step that would start after it gives the `not run` result (migration 0023, owner decision 2026-12-02; `<default>,<max>`; `api_settings sync`) |
+| `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` | `60` | `statement_timeout` (seconds) of the passage search call only. `question_mcp` runs that call in one transaction with `SET LOCAL statement_timeout`; the other calls keep the reader role's 30 s. 0 to 3600; 0 = no limit. Another value falls back to 60 (owner decision 2026-12-02) |
 
 ### 5.22 Label change history (migration 0020, `dailymed snapshot`, `label_changes`)
 
@@ -2629,3 +2635,4 @@ Upstream cadence per source is in `docs/12-source-inventory.md`. Suggested rhyth
 | v12 | 2026-11-30 | Section 5.22: label change history (migration 0020, `dailymed snapshot`, first snapshot, refusals, safety LOINC codes, new `--sample` pass); section 2.3 table row for 0020; section 5.8 pointer |
 | v13 | 2026-12-01 | Section 5.21.10: passage search articles first (migration 0021, year index, order of steps, stated limits); section 5.21.7: failed full-scale acceptance and the new gate; section 2.3 table row for 0021 |
 | v14 | 2026-12-01 | Section 5.21.10: migration 0022 (probe fence, `probe_chunk`, 28 limits) in the order of steps, in how the search runs and in the key table; section 2.3 table row for 0022 |
+| v15 | 2026-12-02 | Relaxed go-live gate (owner decision): section 5.21.7 gate p90 under 30 s and maximum under 60 s, the `gate` keys of `results.json`; section 5.21.10 migration 0023 (`passage_time_budget_ms` 45 s, `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` 60 s, 29 limits); section 2.3 table row for 0023 |

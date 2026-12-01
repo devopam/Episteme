@@ -192,7 +192,7 @@ def build(log_dir: Path, clock: Callable[[], float]) -> tuple[Any, TimedDB, dict
     t0 = clock()
     encoder = MedCPTEncoder.query(spec)
     model_load_s = clock() - t0
-    timed = TimedDB(ReaderDB(conninfo), clock)
+    timed = TimedDB(ReaderDB(conninfo, settings.passage_statement_timeout_s), clock)
     service = QuestionService(
         timed,
         log_dir,
