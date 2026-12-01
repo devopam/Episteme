@@ -13,7 +13,9 @@ production after a load dropped a label.
 * setC: in R1 only (label removed; it has no current label_substance row).
 * setD: a new SPL version with no section text change (version only).
 * setE: two 42229-5 sections with no title, and a section inserted between them in R2.
-* setF: the warnings and precautions change (safety); no effective date in either release.
+* setF: the warnings and precautions change (safety), and so does its subsection
+  5.3 Hepatotoxicity (coded 42229-5; safety by its W&P ancestor, safety_loinc 43685-7);
+  no effective date in either release.
 * setG: in R2 only (label added).
 * setX: aspirin, changed: never in a metformin answer.
 
@@ -33,6 +35,7 @@ import pytest
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from episteme.config import LABEL_SAFETY_LOINC
 from episteme.data.dailymed import snapshot
 from episteme.reference import api_settings
 
@@ -52,11 +55,18 @@ _AR = ("34084-4", "ADVERSE REACTIONS", "adverse reactions")
 _WP = ("43685-7", "WARNINGS AND PRECAUTIONS", "warnings and precautions")
 _PI = ("34076-0", "PATIENT INFORMATION", "patient information")
 _UNC = ("42229-5", "", "")
+# A W&P subsection: its own code is not a safety code; its W&P ancestor is.
+_HEP = ("42229-5", "5.3 Hepatotoxicity", "hepatotoxicity")
+PROCESSING = "SPL version unchanged: processing change"
 
 
-def _sec(set_id, version, eff, code, occurrence, text_hash):
+def _sec(set_id, version, eff, code, occurrence, text_hash, safety=None):
+    """A label_section_release row. ``safety``: the stored safety_loinc (default: the
+    row's own code when it is a safety code, as snapshot.fingerprint gives it)."""
     loinc, title, title_norm = code
-    return (set_id, version, eff, loinc, title, title_norm, occurrence, text_hash, 10)
+    if safety is None and loinc in LABEL_SAFETY_LOINC:
+        safety = loinc
+    return (set_id, version, eff, loinc, title, title_norm, occurrence, text_hash, 10, safety)
 
 
 _R1_ROWS = [
@@ -68,6 +78,7 @@ _R1_ROWS = [
     _sec("setE", 1, date(2025, 8, 1), _UNC, 1, "e-u1"),
     _sec("setE", 1, date(2025, 8, 1), _UNC, 2, "e-u2"),
     _sec("setF", 1, None, _WP, 1, "f-wp-1"),
+    _sec("setF", 1, None, _HEP, 1, "f-hep-1", safety="43685-7"),
     _sec("setX", 1, date(2025, 7, 1), _AR, 1, "x-ar-1"),
 ]
 _R2_ROWS = [
@@ -80,6 +91,7 @@ _R2_ROWS = [
     _sec("setE", 2, date(2026, 2, 20), _IND, 1, "e-ind"),
     _sec("setE", 2, date(2026, 2, 20), _UNC, 2, "e-u2"),
     _sec("setF", 2, None, _WP, 1, "f-wp-2"),
+    _sec("setF", 2, None, _HEP, 1, "f-hep-2", safety="43685-7"),
     _sec("setG", 1, date(2026, 3, 5), _IND, 1, "g-ind"),
     _sec("setX", 2, date(2026, 3, 1), _AR, 1, "x-ar-2"),
 ]
@@ -89,6 +101,7 @@ _R2_ROWS = [
 _US_EXPECTED = [
     ("setA", "34066-1", "BOXED WARNING", "section_changed", True, 1, 2, "2026-03-10", False),
     ("setB", "34084-4", "ADVERSE REACTIONS", "section_changed", True, 3, 4, "2026-01-20", True),
+    ("setF", "42229-5", "5.3 Hepatotoxicity", "section_changed", True, 1, 2, None, False),
     ("setF", "43685-7", "WARNINGS AND PRECAUTIONS", "section_changed", True, 1, 2, None, False),
     ("setA", "34076-0", "PATIENT INFORMATION", "section_added", False, 1, 2, "2026-03-10", False),
     ("setC", None, None, "label_removed", False, 5, None, None, False),
@@ -185,8 +198,8 @@ def _release(
         )
         cur.executemany(
             "INSERT INTO episteme.label_section_release (release_id, set_id, spl_version, "
-            "effective_date, loinc_code, title, title_norm, occurrence, text_hash, n_chars) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "effective_date, loinc_code, title, title_norm, occurrence, text_hash, n_chars, "
+            "safety_loinc) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             [(release_id, *r) for r in rows],
         )
         cur.execute(
@@ -274,11 +287,14 @@ def test_label_changes_exact_rows(db):
     us = [r for r in out["rows"] if r["region"] == "us"]
     assert {(r["base_release"], r["end_release"]) for r in us} == {(R1, R2)}
     assert us[0]["product"] == "Metformin A tablets"
+    # The claim text names the product (the stored label title) and the set id.
+    assert us[0]["text"].startswith("Metformin A tablets setA section changed: section 34066-1")
+    assert us[1]["text"].startswith("setB section changed")
     assert all(r["product"] is None for r in us if r["set_id"] != "setA")
     assert all(r["source"] == snapshot.DATASET and r["jurisdiction"] == "US" for r in us)
     assert all(r["confidence_basis"] == snapshot.CHANGE_RULE for r in us)
     assert us[0]["record_key"] == "dailymed:setA#34066-1#boxed warning#1"
-    assert us[4]["record_key"] == "dailymed:setC"
+    assert us[5]["record_key"] == "dailymed:setC"
     # The aspirin label is not in the metformin answer; the salt label (setB) is.
     assert "setX" not in {r["set_id"] for r in us}
     prov = out["provenance"]
@@ -286,7 +302,7 @@ def test_label_changes_exact_rows(db):
     assert (prov["us"]["base_release"], prov["us"]["end_release"]) == (R1, R2)
     assert (prov["eu"]["base_release"], prov["eu"]["end_release"]) == ("2026-01", "2026-03")
     assert out["notes"] == [NET, EU_NOTE]
-    assert out["matched"] == len(out["rows"]) == 10
+    assert out["matched"] == len(out["rows"]) == 11
     assert out["missing"] == []
 
 
@@ -323,9 +339,53 @@ def test_label_changes_safety_first_order(db):
     us = _us(_call(db, 1, FROM, TO))
     flags = [r[4] for r in us]
     assert flags == sorted(flags, reverse=True)
-    assert [r[0] for r in us if r[4]] == ["setA", "setB", "setF"]
+    assert [r[0] for r in us if r[4]] == ["setA", "setB", "setF", "setF"]
     # Only one 'added' row for the label that repeats 42229-5 (identity is stable).
-    assert [r for r in us if r[0] == "setE"] == [_US_EXPECTED[6]]
+    assert [r for r in us if r[0] == "setE"] == [_US_EXPECTED[7]]
+
+
+def test_label_changes_subsection_of_a_safety_section_is_safety(db):
+    """A change in a W&P subsection coded 42229-5 is a safety change (stored safety_loinc
+    of its W&P ancestor), not an 'other' change."""
+    rows = [r for r in _call(db, 1, FROM, TO)["rows"] if r["loinc_code"] == "42229-5"]
+    assert [(r["set_id"], r["title"], r["safety_section"]) for r in rows] == [
+        ("setF", "5.3 Hepatotoxicity", True)
+    ]
+
+
+def test_label_changes_removed_section_takes_the_base_safety_flag(db):
+    with db.cursor() as cur:
+        cur.execute(
+            "DELETE FROM episteme.label_section_release WHERE release_id = %s "
+            "AND set_id = 'setF' AND title_norm = 'hepatotoxicity'",
+            (R2,),
+        )
+    db.commit()
+    rows = [r for r in _call(db, 1, FROM, TO)["rows"] if r["loinc_code"] == "42229-5"]
+    assert [(r["change"], r["safety_section"]) for r in rows] == [("section_removed", True)]
+
+
+def test_label_changes_same_version_is_a_processing_change(db):
+    """A section hash that differs while the SPL version is the same: the label was not
+    revised; the fingerprint changed (a parser or normalise change). Reported apart."""
+    with db.cursor() as cur:
+        for table in ("label_section_release", "label_release"):
+            cur.execute(
+                sql.SQL(
+                    "UPDATE {} SET spl_version = 3 WHERE release_id = %s AND set_id = 'setB'"
+                ).format(sql.Identifier("episteme", table)),
+                (R2,),
+            )
+    db.commit()
+    out = _call(db, 1, FROM, TO)
+    (b,) = [r for r in out["rows"] if r["set_id"] == "setB"]
+    assert (b["change"], b["spl_version_before"], b["spl_version_after"]) == (
+        "processing_change",
+        3,
+        3,
+    )
+    assert PROCESSING in b["notes"]
+    assert out["notes"].count(PROCESSING) == 1
 
 
 def test_label_changes_history_starts_note(db):
@@ -347,7 +407,23 @@ def test_label_changes_one_release_note(db):
 def test_label_changes_history_ends_note(db):
     out = _call(db, 1, FROM, date(2026, 6, 30))
     assert f"history ends {R2}" in out["notes"]
+    assert f"changes after {R2} up to 2026-06-30 are not covered" in out["notes"]
     assert _us(out) == _US_EXPECTED
+
+
+def test_label_changes_uncovered_tail_note(db):
+    # One release in the period, earlier than its end: the tail is named.
+    out = _call(db, 1, FROM, date(2026, 2, 28))
+    assert f"changes after {R1} up to 2026-02-28 are not covered" in out["notes"]
+    # The end release is the period end: no such note.
+    assert not any("are not covered" in n for n in _call(db, 1, FROM, TO)["notes"])
+    assert PROCESSING not in _call(db, 1, FROM, TO)["notes"]
+
+
+def test_label_changes_us_period_before_first_release(db):
+    out = _call(db, 1, date(2025, 6, 1), date(2025, 12, 15))
+    assert "US: no release on or before 2025-12-15" in out["notes"]
+    assert _us(out) == []
 
 
 def test_label_changes_effective_before_period_flag(db):
@@ -363,7 +439,7 @@ def test_label_changes_effective_before_period_flag(db):
 
 def test_label_changes_unknown_effective_date(db):
     us = [r for r in _call(db, 1, FROM, TO)["rows"] if r["region"] == "us"]
-    (f,) = [r for r in us if r["set_id"] == "setF"]
+    (f,) = [r for r in us if r["set_id"] == "setF" and r["loinc_code"] == "43685-7"]
     assert f["effective_date"] is None
     assert f["effective_before_period"] is False
     assert f["notes"] == []
@@ -415,8 +491,27 @@ def test_label_changes_eu_rows_and_note(db):
     assert all(r["jurisdiction"] == "EU" and r["source"] == "ema_medicines" for r in eu)
     assert eu[0]["text"].startswith("EU product information revised on 2026-03-15")
     assert "revision 6" in eu[0]["text"]
+    # The text states which match found the product (spec 6.4).
+    assert eu[0]["text"].endswith("matched by name")
+    assert eu[1]["text"].endswith("matched by EPAR")
     # The US rows come first, the EU rows last.
     assert [r["region"] for r in out["rows"]][-2:] == ["eu", "eu"]
+
+
+def test_label_changes_eu_history_starts_note(db):
+    """No EMA medicines release on or before the period start: the first one is the base,
+    and a note says so (no silent fallback)."""
+    out = _call(db, 1, date(2025, 12, 1), TO)
+    assert "EU history starts 2026-01" in out["notes"]
+    assert out["provenance"]["eu"]["base_release"] == "2026-01"
+
+
+def test_label_changes_eu_no_release_before_period_end(db):
+    """No EMA medicines release on or before the period end: no EU comparison, a note."""
+    out = _call(db, 1, date(2025, 6, 1), date(2025, 12, 15))
+    assert _eu(out) == []
+    assert "EU: no release on or before 2025-12-15" in out["notes"]
+    assert EU_NOTE not in out["notes"]
 
 
 def test_label_changes_eu_only(db):
@@ -467,7 +562,7 @@ def test_label_changes_truncates(db):
     finally:
         api_settings.sync(db)
     assert [tuple(r[k] for k in _US_KEYS) for r in out["rows"]] == _US_EXPECTED[:3]
-    assert out["notes"][-1] == "truncated: 3 of 10"
+    assert out["notes"][-1] == "truncated: 3 of 11"
     assert out["matched"] == 3
 
 
@@ -484,10 +579,10 @@ def test_internal_label_changes_is_complete(db):
         capped = _call(db, 1, FROM, TO)
     finally:
         api_settings.sync(db)
-    assert len(full["rows"]) == full["matched"] == 10
+    assert len(full["rows"]) == full["matched"] == 11
     assert not any(n.startswith("truncated:") for n in full["notes"])
     assert capped["rows"] == full["rows"][:3]
-    assert capped["notes"] == [*full["notes"], "truncated: 3 of 10"]
+    assert capped["notes"] == [*full["notes"], "truncated: 3 of 11"]
     assert {k: v for k, v in capped.items() if k not in ("rows", "notes", "matched")} == {
         k: v for k, v in full.items() if k not in ("rows", "notes", "matched")
     }

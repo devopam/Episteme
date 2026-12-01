@@ -101,8 +101,10 @@ $$;
 --   * Base = the newest kept release on or before p_from; with none, the first kept
 --     release and the note 'history starts <first>; changes before it are not
 --     determinable'. End = the newest kept release on or before p_to (none: no US
---     comparison). The newest kept release older than p_to: the note 'history ends
---     <newest>'. Base = end: the note 'one release only in the period' and no US rows.
+--     comparison and the note 'US: no release on or before <p_to>'). The newest kept
+--     release older than p_to: the note 'history ends <newest>'. The end release older
+--     than p_to (also with one release): the note 'changes after <end> up to <p_to> are
+--     not covered'. Base = end: the note 'one release only in the period' and no US rows.
 --     Otherwise the note 'net changes between two releases; a change made and undone
 --     between them is not visible'.
 --   * Labels: the set ids whose label_release row in the base or in the end release lists
@@ -113,25 +115,35 @@ $$;
 --     different text_hash is 'section_changed', a section of the end release only
 --     'section_added', of the base release only 'section_removed'; a label of one
 --     release only is 'label_added' or 'label_removed' (one row, no section); a label
---     with a new spl_version and no section row is 'version_only'. Change rule (in
---     provenance and in each row's confidence_basis): 'changed = different sha256 of the
---     whitespace-normalised section text'. safety_section: the LOINC code is in c_safety
---     (equal to config.LABEL_SAFETY_LOINC; a test compares them). effective_date: of the
+--     with a new spl_version and no section row is 'version_only'. A different text_hash
+--     with the same spl_version in both releases is 'processing_change' (the label was
+--     not revised; the fingerprint changed, e.g. after a parser or normalise change), with
+--     the row note and the note (once) 'SPL version unchanged: processing change'. Change
+--     rule (in provenance and in each row's confidence_basis): 'changed = different
+--     sha256 of the whitespace-normalised section text'. safety_section: the section's
+--     stored safety_loinc is not NULL (the nearest safety ancestor, itself included, by
+--     the snapshot; the end release row, the base row for a removed section; false for a
+--     label-level row). c_safety (equal to config.LABEL_SAFETY_LOINC; a test compares
+--     them) is in provenance. text: the product (when known), the set id, the change,
+--     the section, the SPL versions and the effective date. effective_date: of the
 --     label in the end release (NULL for a removed label or an unknown date);
 --     effective_before_period when it is before p_from (the row note 'effective before the
 --     period'). product: the stored label title (article_body). Order: safety sections
 --     first, then set_id, loinc_code, title_norm, occurrence (COLLATE "C", a label row
 --     before its sections).
 --   * EU rows: the products of the two 'ema_medicines' releases that bracket the
---     period: base = the newest loaded release on or before p_from (else the first),
---     end = the newest on or before p_to (else the first). A product is matched by the
+--     period: end = the newest loaded release on or before p_to (none: no EU comparison
+--     and the note 'EU: no release on or before <p_to>'); base = the newest on or before
+--     p_from (none: the first, and the note 'EU history starts <first>'). A product is
+--     matched by the
 --     EPAR route (an ema_epar label of the family in label_substance; its articles
 --     source_record_id is the product number) or by name (substance_names overlap the
 --     family names, as approval_status); match_basis 'epar' wins over 'name'. A product of
 --     the end release is a row ('eu_revised') when its revision_number or
 --     last_updated_date differs from the base release (or it is not in the base release),
 --     or its last_updated_date (DD/MM/YYYY) is in the period. Each EU row has the note
---     'EU: revision date only; no section-level history', also once in notes. Order:
+--     'EU: revision date only; no section-level history', also once in notes. The text
+--     ends with the match basis ('matched by EPAR' or 'matched by name'). Order:
 --     product number. EU rows follow the US rows. A product that is new in the end
 --     release counts as 'eu_revised' (it has no revision in the base release).
 --   * No cap (the public function caps). matched: the number of rows.
@@ -155,6 +167,7 @@ DECLARE
     c_safety    constant text[] := ARRAY['34066-1', '34070-3', '43685-7', '34071-1',
                                          '42232-9', '34084-4', '34073-7', '43684-0'];
     c_early     constant text := 'effective before the period';
+    c_proc      constant text := 'SPL version unchanged: processing change';
     c_eu_note   constant text := 'EU: revision date only; no section-level history';
     c_net       constant text :=
         'net changes between two releases; a change made and undone between them is not visible';
@@ -251,6 +264,13 @@ BEGIN
             IF to_date(v_newest, 'YYYY-MM-DD') < p_to THEN
                 v_notes := v_notes || format('history ends %s', v_newest);
             END IF;
+            IF v_end IS NULL THEN
+                v_notes := v_notes || format('US: no release on or before %s',
+                                             to_char(p_to, 'YYYY-MM-DD'));
+            ELSIF to_date(v_end, 'YYYY-MM-DD') < p_to THEN
+                v_notes := v_notes || format('changes after %s up to %s are not covered',
+                                             v_end, to_char(p_to, 'YYYY-MM-DD'));
+            END IF;
             IF v_end = v_base THEN
                 v_notes := v_notes || 'one release only in the period'::text;
             ELSIF v_end IS NOT NULL THEN
@@ -276,12 +296,13 @@ BEGIN
                          WHERE l.release_id = %L AND l.set_id IN (SELECT lab.set_id FROM lab)
                     ), b AS (
                         SELECT r.set_id, r.spl_version, r.loinc_code, r.title, r.title_norm,
-                               r.occurrence, r.text_hash
+                               r.occurrence, r.text_hash, r.safety_loinc
                           FROM episteme.label_section_release r
                          WHERE r.release_id = %L AND r.set_id IN (SELECT lab.set_id FROM lab)
                     ), e AS (
                         SELECT r.set_id, r.spl_version, r.effective_date, r.loinc_code,
-                               r.title, r.title_norm, r.occurrence, r.text_hash
+                               r.title, r.title_norm, r.occurrence, r.text_hash,
+                               r.safety_loinc
                           FROM episteme.label_section_release r
                          WHERE r.release_id = %L AND r.set_id IN (SELECT lab.set_id FROM lab)
                     ), both_l AS (
@@ -297,6 +318,8 @@ BEGIN
                                coalesce(es.title_norm, bs.title_norm) AS title_norm,
                                coalesce(es.occurrence, bs.occurrence) AS occurrence,
                                coalesce(es.title, bs.title) AS title,
+                               CASE WHEN es.set_id IS NULL THEN bs.safety_loinc
+                                    ELSE es.safety_loinc END AS safety_loinc,
                                CASE WHEN bs.set_id IS NULL THEN 'section_added'
                                     WHEN es.set_id IS NULL THEN 'section_removed'
                                     ELSE 'section_changed' END AS change
@@ -308,26 +331,29 @@ BEGIN
                             OR bs.text_hash <> es.text_hash
                     ), c AS (
                         SELECT s.set_id, s.loinc_code, s.title_norm, s.occurrence, s.title,
-                               s.change, l.vb, l.ve, l.eff
+                               s.safety_loinc,
+                               CASE WHEN s.change = 'section_changed' AND l.vb = l.ve
+                                    THEN 'processing_change' ELSE s.change END AS change,
+                               l.vb, l.ve, l.eff
                           FROM sec s JOIN both_l l ON l.set_id = s.set_id
                         UNION ALL
-                        SELECT l.set_id, NULL, NULL, NULL, NULL, 'version_only', l.vb, l.ve,
-                               l.eff
+                        SELECT l.set_id, NULL, NULL, NULL, NULL, NULL, 'version_only', l.vb,
+                               l.ve, l.eff
                           FROM both_l l
                          WHERE l.vb <> l.ve
                            AND NOT EXISTS (SELECT 1 FROM sec s WHERE s.set_id = l.set_id)
                         UNION ALL
-                        SELECT bl.set_id, NULL, NULL, NULL, NULL, 'label_removed', bl.v, NULL,
-                               NULL
+                        SELECT bl.set_id, NULL, NULL, NULL, NULL, NULL, 'label_removed', bl.v,
+                               NULL, NULL
                           FROM bl
                          WHERE NOT EXISTS (SELECT 1 FROM el WHERE el.set_id = bl.set_id)
                         UNION ALL
-                        SELECT el.set_id, NULL, NULL, NULL, NULL, 'label_added', NULL, el.v,
-                               el.eff
+                        SELECT el.set_id, NULL, NULL, NULL, NULL, NULL, 'label_added', NULL,
+                               el.v, el.eff
                           FROM el
                          WHERE NOT EXISTS (SELECT 1 FROM bl WHERE bl.set_id = el.set_id)
                     ), k AS (
-                        SELECT c.*, coalesce(c.loinc_code = ANY ($3), false) AS safety,
+                        SELECT c.*, c.safety_loinc IS NOT NULL AS safety,
                                coalesce(c.eff < $2, false) AS early,
                                (SELECT ab.title FROM episteme.article_body ab
                                  WHERE ab.source = 'dailymed'
@@ -349,9 +375,13 @@ BEGIN
                                'effective_before_period', k.early,
                                'base_release', %L,
                                'end_release', %L,
-                               'notes', CASE WHEN k.early THEN jsonb_build_array($4)
-                                             ELSE '[]'::jsonb END,
-                               'text', k.set_id || ' ' || replace(k.change, '_', ' ')
+                               'notes', CASE WHEN k.early THEN jsonb_build_array($3)
+                                             ELSE '[]'::jsonb END
+                                        || CASE WHEN k.change = 'processing_change'
+                                                THEN jsonb_build_array($5)
+                                                ELSE '[]'::jsonb END,
+                               'text', coalesce(k.product || ' ', '') || k.set_id || ' '
+                                   || replace(k.change, '_', ' ')
                                    || CASE WHEN k.loinc_code IS NULL THEN ''
                                            ELSE ': section ' || k.loinc_code || ' '
                                                 || coalesce(nullif(k.title, ''), '(no title)')
@@ -362,7 +392,7 @@ BEGIN
                                    || coalesce(to_char(k.eff, 'YYYY-MM-DD'), 'unknown'),
                                'method', 'computed',
                                'confidence', 1.0,
-                               'confidence_basis', $5,
+                               'confidence_basis', $4,
                                'source', %L,
                                'release_id', %L,
                                'source_file', NULL,
@@ -379,7 +409,11 @@ BEGIN
                     $q$, v_base, v_end, v_base, v_end, v_base, v_end, v_base, v_end,
                        c_dataset, v_end)
                    INTO v_us_rows
-                  USING v_uniis, p_from, c_safety, c_early, c_rule;
+                  USING v_uniis, p_from, c_early, c_rule, c_proc;
+                IF v_us_rows @> jsonb_build_array(
+                       jsonb_build_object('change', 'processing_change')) THEN
+                    v_notes := v_notes || c_proc;
+                END IF;
             END IF;
         END IF;
 
@@ -399,10 +433,19 @@ BEGIN
             EXIT work;
         END IF;
         -- A monthly id (YYYY-MM) sorts before every day of its month (COLLATE "C").
-        SELECT coalesce(max(k COLLATE "C"), v_eu_kept[1]) INTO v_eu_base
-          FROM unnest(v_eu_kept) AS t(k) WHERE k <= to_char(p_from, 'YYYY-MM-DD') COLLATE "C";
-        SELECT coalesce(max(k COLLATE "C"), v_eu_kept[1]) INTO v_eu_end
+        SELECT max(k COLLATE "C") INTO v_eu_end
           FROM unnest(v_eu_kept) AS t(k) WHERE k <= to_char(p_to, 'YYYY-MM-DD') COLLATE "C";
+        IF v_eu_end IS NULL THEN
+            v_notes := v_notes || format('EU: no release on or before %s',
+                                         to_char(p_to, 'YYYY-MM-DD'));
+            EXIT work;
+        END IF;
+        SELECT max(k COLLATE "C") INTO v_eu_base
+          FROM unnest(v_eu_kept) AS t(k) WHERE k <= to_char(p_from, 'YYYY-MM-DD') COLLATE "C";
+        IF v_eu_base IS NULL THEN
+            v_eu_base := v_eu_kept[1];
+            v_notes := v_notes || format('EU history starts %s', v_eu_base);
+        END IF;
         v_epar := ARRAY[]::text[];
         IF cardinality(v_uniis) > 0
            AND to_regclass('episteme.label_substance') IS NOT NULL
@@ -461,7 +504,8 @@ BEGIN
                         || ' (revision ' || coalesce(nullif(r.payload ->> 'revision_number', ''),
                                                      'unknown')
                         || '), ' || coalesce(r.payload ->> 'name_of_medicine', '(no name)')
-                        || ' ' || r.record_key,
+                        || ' ' || r.record_key || ', matched by '
+                        || CASE v_basis WHEN 'epar' THEN 'EPAR' ELSE 'name' END,
                 'method', 'computed',
                 'confidence', 1.0,
                 'confidence_basis', c_eu_basis,

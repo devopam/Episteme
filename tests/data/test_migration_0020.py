@@ -146,6 +146,11 @@ def test_label_changes_states_the_rule_and_the_notes():
         "'effective before the period'",
         "'EU: revision date only; no section-level history'",
         "'net changes between two releases; a change made and undone between them is not visible'",
+        "'EU history starts %s'",
+        "'EU: no release on or before %s'",
+        "'US: no release on or before %s'",
+        "'changes after %s up to %s are not covered'",
+        "'SPL version unchanged: processing change'",
     ):
         assert note in body, note
     for change in (
@@ -156,8 +161,15 @@ def test_label_changes_states_the_rule_and_the_notes():
         "label_removed",
         "version_only",
         "eu_revised",
+        "processing_change",
     ):
         assert f"'{change}'" in body, change
+    # The safety flag is the stored nearest safety ancestor (snapshot.fingerprint), not the
+    # row's own code: a W&P subsection coded 42229-5 is a safety change.
+    assert "safety_loinc IS NOT NULL" in body
+    assert "loinc_code = ANY" not in body
+    # The claim text names the product and, for EU rows, the match basis.
+    assert "', matched by '" in body and "k.product" in body
     # Kept releases of the snapshot dataset; the time budget and the row cap.
     assert f"'{snapshot.DATASET}'" in body
     assert "episteme_api_internal.limit_for('time_budget_ms')" in body
