@@ -2355,6 +2355,8 @@ PGDATABASE=episteme_test python -m episteme.bench.passage_acceptance --out D:/ep
 
 It runs the 41 questions of `tests/reference/data/question_terms_acceptance.json` with their expected descriptors as the confirmed terms, each twice. It writes `sheet.md` (top 3 articles with the top passage and its section path, for the owner) and `results.json` (times, counts, `reranked`, `repeat_ok`).
 
+A call that the reader cancels (statement timeout) is recorded as `cancelled`, and the run goes on. `results.json` has `cancelled`, `not_run`, `latency_ms` (`n`, `p50`, `p90`, `max` of the first call) and `gate` (the checks of the gate below). The tool writes both files after each question, so a stopped run keeps its results.
+
 Result of 2026-11-27, on the seeded set (48 descriptors; 7,537 PMC articles with 307,708 passages; 129,523 PubMed abstracts):
 
 - 41 of 41 searched, 41 of 41 re-ranked, 41 of 41 identical on repeat, 0 without articles.

@@ -105,3 +105,114 @@ def test_not_reranked_counts_only_questions_with_candidates(tmp_path: Path) -> N
             return r
 
     assert pa.run(Empty(), QUESTIONS, tmp_path)["not_reranked"] == 0
+
+
+class CancelService(FakeService):
+    """Raises QueryCanceled on the calls whose 1-based numbers are in ``cancel_on``."""
+
+    def __init__(self, cancel_on: set[int]) -> None:
+        super().__init__()
+        self.cancel_on = cancel_on
+
+    def _search_passages_for(self, *a):
+        from psycopg.errors import QueryCanceled
+
+        if len(self.calls) + 1 in self.cancel_on:
+            self.calls.append(a)
+            raise QueryCanceled("canceling statement due to statement timeout\nCONTEXT: x")
+        return super()._search_passages_for(*a)
+
+
+def test_cancelled_first_call_skips_repeat_and_continues(tmp_path: Path) -> None:
+    svc = CancelService({1})
+    out = pa.run(svc, QUESTIONS, tmp_path)
+    first, second = out["questions"]
+    assert first["status"] == "cancelled"
+    assert first["repeat_ok"] is False
+    assert first["error"] == "canceling statement due to statement timeout"
+    assert second["status"] == "searched" and second["repeat_ok"] is True
+    assert len(svc.calls) == 3  # 1 cancelled + 2 for the second question
+    sheet = (tmp_path / "sheet.md").read_text(encoding="utf-8")
+    assert "Status: cancelled (canceling statement due to statement timeout)" in sheet
+    assert out["cancelled"] == 1
+    assert out["latency_ms"]["n"] == 1
+
+
+def test_cancelled_second_call_marks_repeat(tmp_path: Path) -> None:
+    out = pa.run(CancelService({2}), QUESTIONS[:1], tmp_path)
+    row = out["questions"][0]
+    assert row["status"] == "searched"
+    assert row["repeat_ok"] is False
+    assert row["repeat_status"] == "cancelled"
+    assert out["cancelled"] == 0
+    assert out["gate"]["max_under_30000"] is False
+    assert out["gate"]["pass"] is False
+
+
+def test_other_errors_propagate() -> None:
+    class Boom(FakeService):
+        def _search_passages_for(self, *a):
+            raise RuntimeError("boom")
+
+    try:
+        pa._call(Boom(), QUESTIONS[0])
+    except RuntimeError:
+        return
+    raise AssertionError("RuntimeError did not propagate")
+
+
+def _row(status: str = "searched", total: float = 100.0, repeat_ok: bool = True) -> dict:
+    return {
+        "status": status,
+        "total_ms": total,
+        "repeat_ok": repeat_ok,
+        "counts": None,
+        "reranked": None,
+    }
+
+
+def test_summary_counts_and_percentiles() -> None:
+    rows = [_row(total=float(i)) for i in range(1, 11)]
+    rows += [_row("cancelled", 30000.0, False), _row("not_run", 5.0)]
+    s = pa._summarize(rows)
+    assert s["cancelled"] == 1 and s["not_run"] == 1
+    # Cancelled rows are left out: 10 + 1 not_run (5.0) values.
+    assert s["latency_ms"] == {"n": 11, "p50": 5.0, "p90": 9.0, "max": 10.0}
+    assert pa._summarize([])["latency_ms"] == {"n": 0, "p50": None, "p90": None, "max": None}
+
+
+def test_gate_pass_and_fail_cases() -> None:
+    ok = pa._summarize([_row(total=1000.0), _row(total=2000.0)])["gate"]
+    assert ok == {
+        "no_not_run_or_cancelled": True,
+        "all_repeat_ok": True,
+        "p90_under_15000": True,
+        "max_under_30000": True,
+        "pass": True,
+    }
+    assert pa._summarize([_row(), _row("not_run")])["gate"]["no_not_run_or_cancelled"] is False
+    assert pa._summarize([_row(), _row(repeat_ok=False)])["gate"]["all_repeat_ok"] is False
+    slow = pa._summarize([_row(total=16000.0)])["gate"]
+    assert slow["p90_under_15000"] is False and slow["pass"] is False
+    huge = pa._summarize([_row(total=31000.0)])["gate"]
+    assert huge["max_under_30000"] is False
+    cancelled = pa._summarize([_row(), _row("cancelled", 1.0, False)])["gate"]
+    assert cancelled["max_under_30000"] is False and cancelled["pass"] is False
+
+
+def test_files_written_after_each_question(tmp_path: Path) -> None:
+    class SecondRaises(FakeService):
+        def _search_passages_for(self, *a):
+            if len(self.calls) >= 2:
+                raise RuntimeError("boom")
+            return super()._search_passages_for(*a)
+
+    try:
+        pa.run(SecondRaises(), QUESTIONS, tmp_path)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("expected RuntimeError")
+    data = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
+    assert len(data["questions"]) == 1
+    assert "Does metformin" in (tmp_path / "sheet.md").read_text(encoding="utf-8")
