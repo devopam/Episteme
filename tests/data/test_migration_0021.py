@@ -106,8 +106,9 @@ def test_passage_candidates_routes_and_indexes():
     assert "FROM episteme.articles a" in body
     assert re.search(r"a\.mesh (?:OPERATOR\(pg_catalog\.&&\)|&&) ", body)
     assert "t.term_kind = 'name'" in body
-    # Text route: the exact indexed expression.
-    assert body.count(f"{_FTS_EXPR} @@") == 2
+    # Text route: the exact indexed expression. Full text: full set and probe; abstract:
+    # one statement, the probe filter added for a further descriptor.
+    assert body.count(f"{_FTS_EXPR} @@") == 3
     # Full-text candidates have passages.
     assert body.count("FROM episteme.article_passage p WHERE p.article_id = ") == 2
     for idx in (
@@ -137,8 +138,12 @@ def test_passage_candidates_order_bands_and_deadline():
     assert "pg_catalog.jsonb_object_agg(p_q_uis[h.k], h.how)" in body
     # Ruling R3: capped never under-reports (exact cap with bands left unread is capped).
     assert "OR (pg_catalog.cardinality(v_q_ids) = p_cap AND NOT v_last)" in body
-    # An article collected in a newer band is not added again (its year columns differ).
-    assert "WHERE NOT (u.article_id = ANY (v_q_ids))" in body
+    # An article collected in a newer band is not added again (its year columns differ):
+    # an anti-join on the qualifying ids of the band, after the AND (no per-hit ANY).
+    assert "u.article_id = ANY (v_q_ids)" not in body
+    assert body.index("HAVING pg_catalog.count(*) = v_n) q") < body.index(
+        "WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(v_q_ids) AS e(article_id)"
+    )
     for key in ("'articles'", "'capped'", "'not_run'", "'missing'", "'bands'"):
         assert key in body, key
 
@@ -172,6 +177,38 @@ def _sql_names(body: str) -> set[str]:
     names |= set(re.findall(r"\) (\w+)\b(?! AS)", body))
     names |= set(re.findall(r"\b(?:FROM|JOIN) [\w.]+ (\w+)\b", body))
     return names
+
+
+def test_passage_candidates_rarest_first_and_probes():
+    """Finding 1: the descriptors are ordered rarest first (article_mesh rows of the group,
+    ties in input order); the first reads its full set, each further descriptor probes the
+    running intersection by key, with the band predicate; an empty intersection ends the
+    band."""
+    body = _body(_functions(_MIGRATION)[_HELPER])
+    assert "SELECT pg_catalog.count(*) INTO v_cnt" in body
+    assert "FROM pg_catalog.unnest(v_est) WITH ORDINALITY AS o(cnt, k)" in body
+    assert "ORDER BY o.cnt, o.k);" in body
+    assert "v_i := v_ord[v_j];" in body
+    # The estimate runs after the deadline check, inside the descriptor loop.
+    est = body.index("SELECT pg_catalog.count(*) INTO v_cnt")
+    assert body.rfind("pg_catalog.clock_timestamp() >= p_deadline", 0, est) > body.index(
+        "IF v_n > 1 THEN"
+    )
+    # Probes: abstract by $1 with the band, full text by v_s.
+    assert "v_in_a := CASE WHEN v_j = 1 THEN '' ELSE ' AND a.id = ANY ($1)' END;" in body
+    assert "v_in_b := CASE WHEN v_j = 1 THEN '' ELSE ' AND b.article_id = ANY ($1)' END;" in body
+    assert "v_band_a, v_in_a, v_names[v_i])" in body
+    assert "v_band_b, v_in_b, v_q::text)" in body
+    assert body.count("USING v_s;") == 2
+    assert "AND a.id = ANY (v_s)" in body
+    assert "AND b.article_id = ANY (v_s)" in body
+    assert "WHERE m.pmid = a.pmid AND m.descriptor_ui = ANY (v_grp)" in body
+    # The running intersection and the early end of the band.
+    assert "v_s := ARRAY(SELECT DISTINCT d.id FROM pg_catalog.unnest(v_d_ids) AS d(id));" in body
+    assert "EXIT WHEN pg_catalog.cardinality(v_s) = 0;" in body
+    # Hits keep the input index of the descriptor (basis keys, queries).
+    assert "v_q := p_qs[v_i];" in body
+    assert "pg_catalog.array_fill(v_i, ARRAY[pg_catalog.cardinality(v_r_ids)])" in body
 
 
 def test_passage_candidates_variables_do_not_shadow_sql_names():
@@ -245,6 +282,7 @@ def test_search_passages_notes_and_provenance():
         "'no descriptors given'",
         "'terms used: %s%s; query: %s'",
         "'narrower added to %s: %s'",
+        "'limit: an article that matches only in its body text is not found'",
     ):
         assert piece in body, piece
     assert "'capped: first %s passages by BM25'" not in code
@@ -263,6 +301,37 @@ def test_search_passages_notes_and_provenance():
     assert body.count("IF NOT (('missing index: ' || v_missing) = ANY (v_notes)) THEN") == 2
     # A not-run helper call empties both tiers.
     assert body.count("IF (v_cand ->> 'not_run')::boolean THEN") == 2
+
+
+def test_search_passages_limit_note_on_searched_results_only():
+    """Finding 5: the limit note comes after the 'no query' exit (not on refusals or on
+    results without descriptors) and before the first candidate step."""
+    body = _body(_functions(_MIGRATION)[_SEARCH])
+    note = body.index("v_notes := v_notes || c_limit_note;")
+    assert body.index("IF pg_catalog.cardinality(v_qs) = 0 THEN") < note
+    assert note < body.index("episteme_api_internal.passage_candidates(")
+    assert body.count("c_limit_note") == 2
+
+
+def test_search_passages_not_run_resets_partial_work():
+    """Finding 8: every late step sets v_late and leaves the block; after it, one place
+    empties the rows and the capped notes and resets candidate_articles and year_bands."""
+    body = _body(_functions(_MIGRATION)[_SEARCH])
+    code = _code(body)
+    assert code.count("v_late := true;") == 6
+    assert len(re.findall(r"v_late := true;\n\s+EXIT work;", code)) == 6
+    assert code.count("'not run: time budget; search with fewer terms'") == 1
+    tail = code[code.index("END work;") :]
+    block = tail[tail.index("IF v_late THEN") : tail.index("END IF;")]
+    for reset in (
+        "v_capped := ARRAY[]::text[];",
+        "v_ft_rows := '[]'::jsonb;",
+        "v_abs_rows := '[]'::jsonb;",
+        "v_n_ft := 0;",
+        "v_n_abs := 0;",
+        "v_bands := 0;",
+    ):
+        assert reset in block, reset
 
 
 def _piece(text: str, start: str, end: str) -> str:
