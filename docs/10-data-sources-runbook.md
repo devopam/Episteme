@@ -2206,7 +2206,7 @@ PGDATABASE=episteme .venv/Scripts/python.exe scripts/ops/question_terms_acceptan
 
 ### 5.21 Passage search (migration 0019, pg_textsearch, `search_passages`)
 
-A reviewer asks for the passages of full-text articles that answer a question. The feature uses the MeSH terms that the person confirmed (section 5.20). It reads the passages of PMC articles (`episteme.article_passage`) and the abstracts of PubMed records. BM25 (extension `pg_textsearch`) finds the candidates. The MedCPT cross-encoder re-ranks the top candidates. Design: `docs/superpowers/specs/2026-11-26-passage-search-design.md`. As built: `docs/13-graphrag-design.md` section 6.3.
+A reviewer asks for the passages of full-text articles that answer a question. The feature uses the MeSH terms that the person confirmed (section 5.20). It reads the passages of PMC articles (`episteme.article_passage`) and the abstracts of PubMed records. Since migration 0021, the candidate step picks the qualifying articles (section 5.21.10), and BM25 (extension `pg_textsearch`) only scores their passages. The MedCPT cross-encoder re-ranks the top candidates. Design: `docs/superpowers/specs/2026-11-26-passage-search-design.md`. As built: `docs/13-graphrag-design.md` section 6.3.
 
 Parts:
 
@@ -2255,7 +2255,7 @@ Report the two build faults to the upstream project later. Do not post them from
 
 Confirm `server_version` is `19.x` first (section 2.2). Apply `0019_passages` alone, as `episteme_sys_admin`, the way section 5.20.1 step 1 does for 0018. It is not part of the section 2.3 loop. The file stops with `0019 needs the pg_textsearch extension` when the extension is absent. It is idempotent and light: the table is empty until `pmc passages` fills it.
 
-Then run the roles file as superuser and `api_settings sync` (section 5.19.1) on each database (`episteme_test` and `episteme`). Expect `25 limits`: 0019 adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`.
+Then run the roles file as superuser and `api_settings sync` (section 5.19.1) on each database (`episteme_test` and `episteme`). Expect `25 limits` (26 after 0021, section 5.21.10): 0019 adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`.
 
 - Run `api_settings sync` after every rebuild of a `pubmed` partition. A rebuilt partition loses its column grants.
 - A rebuilt `pubmed` partition also loses `article_body_pubmed_abstract_bm25_idx`. After the rebuild, run `python -m episteme.data.db.bm25_index build --target pubmed_abstracts` (section 5.21.5).
@@ -2293,7 +2293,7 @@ PGDATABASE=episteme_test python -m episteme.data.db.bm25_index build --target pu
 - A build that stops leaves an INVALID index. `status` shows it. Drop it, then build again.
 - Run `ANALYZE` on the table after a build.
 
-**Plan check (once per tier, after the build).** Run `EXPLAIN (ANALYZE, BUFFERS)` on one chunk query of each tier, as `episteme_sys_admin`. `<ext>` is the schema of the extension (`public`). Take `<chunk>` and `<rank text>` from a real call (the provenance of `search_passages` names the query text). Use `<passage_scan>` from `api_settings` (default 2000).
+**Plan check (valid for 0019 only; 0021 does not search the BM25 indexes, so the gate EXPLAIN of section 5.21.7 replaces it).** Run `EXPLAIN (ANALYZE, BUFFERS)` on one chunk query of each tier, as `episteme_sys_admin`. `<ext>` is the schema of the extension (`public`). Take `<chunk>` and `<rank text>` from a real call (the provenance of `search_passages` names the query text). Use `<passage_scan>` from `api_settings` (default 2000).
 
 Passage tier:
 
@@ -2332,7 +2332,7 @@ A good plan shows:
 
 Sizes and times from the acceptance set on `episteme_test` (307,708 passages; 129,523 PubMed abstracts): passage index 77 MB in 38 s; abstract index 57 MB in 33 s. The trial on 728,563 PubMed title and abstracts: BM25 331 MB in 200 s, against 304 MB in 160 s for the GIN index. Estimates for the full build: passage index 6 to 10 GB; PubMed abstract index about 18 GB (40 million rows).
 
-A BM25 index path is off for a `tsquery` with more than 64 exact operands (pg_textsearch limit, `TP_BOOLEAN_MAX_EXACT_OPERANDS`). The planner then reads the whole table (33 s on 308k passages). `search_passages` splits the query into chunks of at most 64 operands (`bm25_chunks`). The result is the same.
+**For 0019 only:** a BM25 index path is off for a `tsquery` with more than 64 exact operands (pg_textsearch limit, `TP_BOOLEAN_MAX_EXACT_OPERANDS`). The planner then reads the whole table (33 s on 308k passages). `search_passages` splits the query into chunks of at most 64 operands (`bm25_chunks`). The result is the same. Migration 0021 does not call `bm25_chunks` (section 5.21.10).
 
 #### 5.21.6 Cross-encoder download (once)
 
@@ -2359,7 +2359,7 @@ Result of 2026-11-27, on the seeded set (48 descriptors; 7,537 PMC articles with
 - Spot check: Stevens-Johnson syndrome and toxic epidermal necrolysis after allopurinol, and drug-induced liver injury: the top passages are on topic, with section paths. One raw table passage ranked third for "MI with ibuprofen". Open owner question: do table passages get a lower weight?
 - Sheet: `D:/episteme/_runlogs/stage36-passage-accept/full/sheet.md`.
 
-The acceptance above ran on 308k passages. Before `search_passages` goes live on `episteme` (25 to 38 million passages and 40 million abstracts), repeat it at full scale: whole-call latency under the 30 s reader timeout, the rate of `capped:` notes, and the `EXPLAIN` check of section 5.21.5. This gate is in the drift log (`docs/project-incubation-baseline.md`, entry 2026-11-26).
+The acceptance above ran on 308k passages. Before `search_passages` goes live on `episteme` (25 to 38 million passages and 40 million abstracts), repeat it at full scale: whole-call latency under the 30 s reader timeout, the rate of `capped:` notes, and the gate `EXPLAIN` of the candidate step below (no `Seq Scan on article_passage`). This gate is in the drift log (`docs/project-incubation-baseline.md`, entry 2026-11-26).
 
 **Full-scale acceptance of 2026-12-01 (failed).** On `episteme` (35.9 million passages) the 41-question run failed the gate: 5 of 41 questions `not run`, 4 repeat failures, SQL median 12.3 s, call maximum 77 s. Run logs: `D:/episteme/_runlogs/stage38-passage-accept-prod/`. Probes: `D:/episteme/_runlogs/stage39-meshfirst/`. Section 5.21.10 describes the redesign.
 
