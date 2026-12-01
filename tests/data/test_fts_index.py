@@ -82,6 +82,83 @@ def test_free_space_refusal():
     )
 
 
+def test_free_space_rule_per_kind():
+    """fts: 2x pg_table_size. year: 2x the btree estimate (reltuples x 40 bytes), not the
+    table size; reltuples unknown: the fts rule."""
+    gb = 1024**3
+    rows = 40_000_000  # 1.6 GB btree estimate: 3.2 GB needed
+    assert tool.YEAR_INDEX_BYTES_PER_ROW == 40
+    need, basis = tool.space_needed("year", rel_bytes=100 * gb, rows=rows)
+    assert need == 2 * rows * 40 and "reltuples 40000000 x 40 bytes" in basis
+    assert tool.space_needed("fts", rel_bytes=100 * gb, rows=rows)[0] == 200 * gb
+    year_unknown = tool.space_needed("year", rel_bytes=100 * gb, rows=None)
+    assert year_unknown[0] == 200 * gb and "ANALYZE" in year_unknown[1]
+    # The year index of a 100 GB partition builds with 4 GB free; the GIN does not.
+    tool.check_free_space(
+        "article_body_pubmed",
+        rel_bytes=100 * gb,
+        free_bytes=4 * gb,
+        directory="E:/pgdata",
+        kind="year",
+        rows=rows,
+    )
+    with pytest.raises(tool.FtsSpaceError) as exc:
+        tool.check_free_space(
+            "article_body_pubmed",
+            rel_bytes=100 * gb,
+            free_bytes=4 * gb,
+            directory="E:/pgdata",
+            kind="fts",
+            rows=rows,
+        )
+    assert "pg_table_size" in str(exc.value)
+    with pytest.raises(tool.FtsSpaceError) as exc:
+        tool.check_free_space(
+            "article_body_pubmed",
+            rel_bytes=100 * gb,
+            free_bytes=2 * rows * 40 - 1,
+            directory="E:/pgdata",
+            kind="year",
+            rows=rows,
+        )
+    assert "btree estimate" in str(exc.value)
+
+
+def test_year_build_reads_reltuples(monkeypatch):
+    """build(kind='year') checks the space against reltuples x 40, not the table size; kind
+    fts never reads reltuples."""
+    _stub_checks(monkeypatch)
+    monkeypatch.setattr(tool, "relation_size", lambda conn, p: 10**12)
+    monkeypatch.setattr(tool, "row_estimate", lambda conn, p: 1000)
+    out = tool.build(
+        _StubConn([]),
+        "article_body_pubmed",
+        yes=True,
+        kind="year",
+        directory="d",
+        free_bytes_of=lambda d: 80_000,
+        lock_timeout_s=0,
+        log=lambda m: None,
+    )
+    assert out["built"] is True
+
+    def _no_rows(conn, p):  # pragma: no cover - reached only on a bug
+        raise AssertionError("kind fts must not read reltuples")
+
+    _stub_checks(monkeypatch)
+    monkeypatch.setattr(tool, "relation_size", lambda conn, p: 100)
+    monkeypatch.setattr(tool, "row_estimate", _no_rows)
+    with pytest.raises(tool.FtsSpaceError):
+        tool.build(
+            _StubConn([]),
+            "article_body_pubmed",
+            yes=False,
+            directory="d",
+            free_bytes_of=lambda d: 199,
+            log=lambda m: None,
+        )
+
+
 def test_free_space_refusal_in_build(monkeypatch):
     """build() refuses (FtsSpaceError) with stubbed sizes and runs no CREATE INDEX."""
     executed: list[str] = []
@@ -146,7 +223,7 @@ def test_year_index_name_and_sql():
     assert tool.index_name("article_body_pubmed", "year") == "article_body_pubmed_year_idx"
     assert tool.index_name("article_body_pubmed") == "article_body_pubmed_fts_idx"
     assert tool.build_sql("article_body_pubmed", "year").as_string(None) == (
-        'CREATE INDEX CONCURRENTLY "article_body_pubmed_year_idx" '
+        'CREATE INDEX CONCURRENTLY IF NOT EXISTS "article_body_pubmed_year_idx" '
         'ON "episteme"."article_body_pubmed" USING btree ("year")'
     )
     # The default kind is unchanged.
@@ -190,7 +267,7 @@ def test_year_free_space_and_quiet_checks_apply(monkeypatch):
             yes=True,
             kind="year",
             directory="d",
-            free_bytes_of=lambda d: 1,
+            free_bytes_of=lambda d: 79,
         )
     _stub_checks(monkeypatch)
     busy = _StubConn(_BUSY)
@@ -201,7 +278,7 @@ def test_year_free_space_and_quiet_checks_apply(monkeypatch):
             yes=True,
             kind="year",
             directory="d",
-            free_bytes_of=lambda d: 9,
+            free_bytes_of=lambda d: 80,
         )
     assert not any("CREATE INDEX" in q for q in busy.executed)
     _stub_checks(monkeypatch)
@@ -212,7 +289,7 @@ def test_year_free_space_and_quiet_checks_apply(monkeypatch):
         yes=True,
         kind="year",
         directory="d",
-        free_bytes_of=lambda d: 9,
+        free_bytes_of=lambda d: 80,
         lock_timeout_s=0,
         log=lambda m: None,
     )
@@ -318,6 +395,7 @@ def _stub_checks(monkeypatch, states=("missing", "valid")):
         lambda conn, p, k="fts": (lambda s: None if s == "missing" else s)(next(it)),
     )
     monkeypatch.setattr(tool, "relation_size", lambda conn, p: 1)
+    monkeypatch.setattr(tool, "row_estimate", lambda conn, p: 1)
 
 
 _BUSY = [(4242, "00:12:00", "SELECT count(*) FROM episteme.article_body_pmc")]

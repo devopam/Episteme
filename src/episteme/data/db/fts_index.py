@@ -1,4 +1,5 @@
-"""Full-text GIN index builds on ``episteme.article_body``, one partition at a time.
+"""The full-text GIN indexes and the PubMed year index on ``episteme.article_body``, one
+partition at a time.
 
 Migration 0015 creates ``episteme_api_internal.fts_doc`` and ``search_text``; the
 indexes are NOT in the migration (one transaction on 100M+ row tables). This tool is
@@ -13,7 +14,7 @@ the operator step:
 
 The year index (btree on ``year``) exists for the passage abstract tier (spec 2b.3). Only
 ``article_body_pubmed`` (``YEAR_PARTITIONS``) takes it; every check below applies to both
-kinds.
+kinds, except the free-space rule (below).
 
 The index expression is ``fts_expression()``, the same call that ``search_text`` uses,
 so the planner can use the index (a non-pg test checks the migration text).
@@ -25,7 +26,9 @@ rows are in ``article_body_default`` with the structured sources, which is not c
 Before a build: the partition must be in the allowlist (else exit 2), a partition of
 ``episteme.article_body`` (pg_inherits) with no INVALID index of that name, and the free
 space on the disk of the index tablespace must be at least 2x the partition's
-``pg_table_size`` (main fork + TOAST; else exit 1). The free space is read with
+``pg_table_size`` (main fork + TOAST; kind ``fts``) or 2x the btree estimate
+``reltuples`` x 40 bytes (kind ``year``; a partition never analyzed, reltuples < 0, falls
+back to the ``fts`` rule); else exit 1. The free space is read with
 ``shutil.disk_usage`` on the server's directory, so the tool runs on the database host.
 The directory comes from the server (``data_directory`` needs superuser or
 ``pg_read_all_settings``) or from ``--data-dir``. ``main()`` connects as the table owner
@@ -75,8 +78,11 @@ FULL_TEXT_SOURCES: tuple[str, ...] = ("dailymed", "ema_epar")
 # Partitions that take the btree year index (passage abstract tier, spec 2b.3).
 YEAR_PARTITIONS: tuple[str, ...] = ("article_body_pubmed",)
 KINDS: tuple[str, ...] = ("fts", "year")
-# Free space needed, as a multiple of the partition's pg_table_size.
+# Free space needed, as a multiple of the size estimate of the new index: the partition's
+# pg_table_size (kind fts), or reltuples x YEAR_INDEX_BYTES_PER_ROW (kind year).
 FREE_SPACE_FACTOR = 2
+# Bytes per row of the btree year index (tuple header, int key, line pointer, fill).
+YEAR_INDEX_BYTES_PER_ROW = 40
 
 
 class FtsRefused(Exception):
@@ -123,7 +129,9 @@ def check_allowed(partition: str, kind: str = "fts") -> str:
 def build_sql(partition: str, kind: str = "fts") -> sql.Composed:
     check_allowed(partition, kind)
     if kind == "year":
-        return sql.SQL("CREATE INDEX CONCURRENTLY {idx} ON {rel} USING btree ({col})").format(
+        return sql.SQL(
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS {idx} ON {rel} USING btree ({col})"
+        ).format(
             idx=sql.Identifier(index_name(partition, kind)),
             rel=sql.Identifier(SCHEMA, partition),
             col=sql.Identifier("year"),
@@ -170,6 +178,20 @@ def relation_size(conn: psycopg.Connection, partition: str) -> int:
     return int(size)
 
 
+def row_estimate(conn: psycopg.Connection, partition: str) -> int | None:
+    """The planner's row count of the partition (pg_class.reltuples), or None when it is
+    unknown (never vacuumed or analyzed: reltuples < 0)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT reltuples FROM pg_class WHERE oid = %s::regclass", (f"{SCHEMA}.{partition}",)
+        )
+        row = cur.fetchone()
+    conn.rollback()
+    if row is None or row[0] is None or row[0] < 0:
+        return None
+    return int(row[0])
+
+
 def index_directory(conn: psycopg.Connection) -> str | None:
     """The directory of the tablespace a new index goes to (default_tablespace, else the
     database's), or None when the server does not show it to this role."""
@@ -193,12 +215,36 @@ def free_bytes(directory: str) -> int:
     return shutil.disk_usage(directory).free
 
 
-def check_free_space(partition: str, *, rel_bytes: int, free_bytes: int, directory: str) -> None:
-    need = FREE_SPACE_FACTOR * rel_bytes
+def space_needed(kind: str, *, rel_bytes: int, rows: int | None) -> tuple[int, str]:
+    """(bytes, basis) for the free-space check. Kind ``fts``: FREE_SPACE_FACTOR x
+    pg_table_size. Kind ``year``: FREE_SPACE_FACTOR x reltuples x YEAR_INDEX_BYTES_PER_ROW;
+    with reltuples unknown, the ``fts`` rule."""
+    if _check_kind(kind) == "year" and rows is not None:
+        estimate = rows * YEAR_INDEX_BYTES_PER_ROW
+        return FREE_SPACE_FACTOR * estimate, (
+            f"{FREE_SPACE_FACTOR}x btree estimate {estimate}: reltuples {rows} x "
+            f"{YEAR_INDEX_BYTES_PER_ROW} bytes"
+        )
+    basis = f"{FREE_SPACE_FACTOR}x pg_table_size {rel_bytes}"
+    if kind == "year":
+        basis += "; reltuples unknown, run ANALYZE for the btree estimate"
+    return FREE_SPACE_FACTOR * rel_bytes, basis
+
+
+def check_free_space(
+    partition: str,
+    *,
+    rel_bytes: int,
+    free_bytes: int,
+    directory: str,
+    kind: str = "fts",
+    rows: int | None = None,
+) -> None:
+    need, basis = space_needed(kind, rel_bytes=rel_bytes, rows=rows)
     if free_bytes < need:
         raise FtsSpaceError(
             f"{partition}: {free_bytes} bytes free on {directory}, need at least {need} "
-            f"({FREE_SPACE_FACTOR}x pg_table_size {rel_bytes}); not built"
+            f"({basis}); not built"
         )
 
 
@@ -263,6 +309,7 @@ def build(
             f"DROP INDEX CONCURRENTLY {SCHEMA}.{idx}; then run the build again"
         )
     rel_bytes = relation_size(conn, partition)
+    rows = row_estimate(conn, partition) if kind == "year" else None
     where = directory or index_directory(conn)
     if not where:
         raise FtsSpaceError(
@@ -270,9 +317,12 @@ def build(
             "(needs pg_read_all_settings); pass --data-dir with the index disk's path"
         )
     free = free_bytes_of(where)
-    check_free_space(partition, rel_bytes=rel_bytes, free_bytes=free, directory=where)
+    check_free_space(
+        partition, rel_bytes=rel_bytes, free_bytes=free, directory=where, kind=kind, rows=rows
+    )
     stmt = build_sql(partition, kind)
-    log(f"{partition}: rel_bytes={rel_bytes} free_bytes={free} on {where}")
+    rows_part = f" reltuples={rows}" if kind == "year" else ""
+    log(f"{partition}: rel_bytes={rel_bytes}{rows_part} free_bytes={free} on {where}")
     if not yes:
         log(f"{partition}: plan only (add --yes to build): {stmt.as_string(conn)}")
         return {"partition": partition, "built": False, "state": None}
@@ -340,7 +390,10 @@ def status(conn: psycopg.Connection) -> list[dict]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python -m episteme.data.db.fts_index",
-        description="Full-text GIN index builds on article_body, one partition at a time.",
+        description=(
+            "Build the full-text GIN indexes and the PubMed year index on article_body, "
+            "one partition at a time."
+        ),
     )
     sub = p.add_subparsers(dest="action", required=True)
     b = sub.add_parser("build", help="CREATE INDEX CONCURRENTLY on one partition")
