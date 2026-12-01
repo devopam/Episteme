@@ -405,28 +405,36 @@ def test_search_passages_variables_do_not_shadow_sql_names():
 # ---------------------------------------------------------------------------
 @pytest.mark.pg
 def test_0021_idempotent(pg_conn):
-    with pg_conn.cursor() as cur:
-        for name in (
-            "0015_api_layer.sql",
-            "0016_api_perf.sql",
-            "0017_api_no_timeouts.sql",
-            "0018_question_terms.sql",
-            "0019_passages.sql",
-        ):
-            cur.execute((_MIGRATIONS / name).read_text(encoding="utf-8"))
-        cur.execute(_MIGRATION.read_text(encoding="utf-8"))
-        cur.execute(_MIGRATION.read_text(encoding="utf-8"))
-        cur.execute("SELECT to_regprocedure(%s) IS NOT NULL", (_SIGNATURE,))
-        assert cur.fetchone() == (True,)
-        cur.execute(
-            "SELECT default_limit, max_limit FROM episteme_api_internal.result_limit "
-            "WHERE family = 'candidate_articles'"
-        )
-        assert cur.fetchone() == config.API_RESULT_LIMITS["candidate_articles"]
-        cur.execute(
-            "SELECT p.proconfig FROM pg_proc p WHERE p.oid = %s::regprocedure", (_SIGNATURE,)
-        )
-        (settings,) = cur.fetchone()
-    pg_conn.commit()
+    """0021 applied twice. Then 0022 again (also on a failure), so episteme_test keeps the
+    newest passage_candidates body."""
+    try:
+        with pg_conn.cursor() as cur:
+            for name in (
+                "0015_api_layer.sql",
+                "0016_api_perf.sql",
+                "0017_api_no_timeouts.sql",
+                "0018_question_terms.sql",
+                "0019_passages.sql",
+            ):
+                cur.execute((_MIGRATIONS / name).read_text(encoding="utf-8"))
+            cur.execute(_MIGRATION.read_text(encoding="utf-8"))
+            cur.execute(_MIGRATION.read_text(encoding="utf-8"))
+            cur.execute("SELECT to_regprocedure(%s) IS NOT NULL", (_SIGNATURE,))
+            assert cur.fetchone() == (True,)
+            cur.execute(
+                "SELECT default_limit, max_limit FROM episteme_api_internal.result_limit "
+                "WHERE family = 'candidate_articles'"
+            )
+            assert cur.fetchone() == config.API_RESULT_LIMITS["candidate_articles"]
+            cur.execute(
+                "SELECT p.proconfig FROM pg_proc p WHERE p.oid = %s::regprocedure", (_SIGNATURE,)
+            )
+            (settings,) = cur.fetchone()
+        pg_conn.commit()
+    finally:
+        pg_conn.rollback()
+        with pg_conn.cursor() as cur:
+            cur.execute((_MIGRATIONS / "0022_passages_probe_fence.sql").read_text(encoding="utf-8"))
+        pg_conn.commit()
     assert "enable_seqscan=off" in settings
     assert "search_path=pg_catalog, pg_temp" in settings
