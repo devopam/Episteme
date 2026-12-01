@@ -204,6 +204,9 @@ def test_flags_are_real_and_used_sensibly():
                 assert f in ("--limit", "--batch"), f"{f} is not a flag of mesh embed: {rest}"
                 assert f in _embed_wrapper_text(), rest
                 continue
+            if stage == "snapshot":  # dailymed only: --release-id rides the passthrough list
+                assert f == "--release-id", f"{f} is not a flag of dailymed snapshot: {rest}"
+                continue
             # a passthrough flag must be understood by the source's own download wrapper
             assert stage in ("download", "all"), f"{f} passes through on download only: {rest}"
             assert f in _wrapper_text(src), f"{f} is not a flag of {src}'s wrapper: {rest}"
