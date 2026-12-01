@@ -38,8 +38,7 @@ _FENCE_COLUMNS = (
 )
 # The variables 0022 adds to the DECLARE block of passage_candidates.
 _NEW_VARS = (
-    "    v_pchunk    int := "
-    "pg_catalog.greatest(episteme_api_internal.limit_for('probe_chunk'), 1);\n"
+    "    v_pchunk    int := GREATEST(episteme_api_internal.limit_for('probe_chunk'), 1);\n"
     "    v_off       int;\n"
     "    v_chunk     text[];\n"
     "    v_sql       text;\n"
@@ -206,6 +205,10 @@ def test_probes_run_in_chunks_with_deadline_checks():
     are joined into v_r_ids and v_r_years."""
     body = _body(_functions(_MIGRATION)[_HELPER])
     assert _NEW_VARS in body
+    # GREATEST is SQL syntax, not a function: no schema prefix (with one, the call fails:
+    # "function pg_catalog.greatest(integer, integer) does not exist").
+    for text in (body, (_DB_DIR / "schema.sql").read_text(encoding="utf-8")):
+        assert "pg_catalog.greatest" not in text.lower()
     branch = _code(_probe_branch(body))
     loop = branch[branch.index("WHILE v_off < pg_catalog.cardinality(v_s) LOOP") :]
     loop = loop[: loop.index("END LOOP;")]

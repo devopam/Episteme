@@ -138,7 +138,7 @@ DECLARE
     v_q_years   int[] := ARRAY[]::int[];
     v_q_basis   jsonb[] := ARRAY[]::jsonb[];
     v_out       jsonb;
-    v_pchunk    int := pg_catalog.greatest(episteme_api_internal.limit_for('probe_chunk'), 1);
+    v_pchunk    int := GREATEST(episteme_api_internal.limit_for('probe_chunk'), 1);
     v_off       int;
     v_chunk     text[];
     v_sql       text;
