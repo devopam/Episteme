@@ -50,9 +50,21 @@ file name holds none). A zip whose name gives no date (a weekly update) refuses 
 give ``--release-id``.
 
 **Refusals** (exit 1, the cause printed): a release id older than the newest kept one
-(never overridden); an incomplete last DailyMed extract or load (``check_complete``:
-``--force --reason`` overrides it, with a ``force_override`` audit row in the same
-transaction); a page or count mismatch inside the transaction (rolled back).
+that is not kept itself (never overridden); the re-run of a kept release that a newer
+kept release follows (answers may cite it: ``--force --reason`` overrides it, with a
+``force_override`` audit row; the newer release stays the latest); an incomplete last
+DailyMed extract or load (``check_complete``: ``--force --reason`` overrides it, with a
+``force_override`` audit row in the same transaction); a page or count mismatch inside
+the transaction (rolled back).
+
+**Partitions and locks.** A new release partition is created as a standalone table
+(``new_partition_sql``: the parent's columns and a ``CHECK`` on the release id), filled,
+and attached at the end of the transaction (``attach_partition_sql``). ATTACH PARTITION
+takes SHARE UPDATE EXCLUSIVE on the parent (reads and writes of the parent go on) and
+builds the partition's indexes; the CHECK lets it skip the validation scan.
+``CREATE TABLE ... PARTITION OF`` would hold ACCESS EXCLUSIVE on the parent for the
+whole fill, blocking every ``label_changes`` call. The re-run of an existing partition
+keeps TRUNCATE + fill: that partition (only) is locked until the commit.
 
 **Memory.** Labels are read in pages of ``Settings.dailymed_snapshot_batch_labels``
 (``EPISTEME_DAILYMED_SNAPSHOT_BATCH_LABELS``) by ``articles.id`` (keyset), one COPY per
@@ -268,6 +280,40 @@ def partition_name(release_id: str) -> str:
 
 def label_partition_name(release_id: str) -> str:
     return f"{LABEL_TABLE}_{check_release_id(release_id).replace('-', '')}"
+
+
+def _part_name(parent: str, release_id: str) -> str:
+    return f"{parent}_{check_release_id(release_id).replace('-', '')}"
+
+
+def new_partition_sql(parent: str, release_id: str) -> list[Any]:
+    """The statements that create the partition of ``parent`` for ``release_id`` as a
+    standalone table (not yet attached): the parent's columns, NOT NULLs and defaults,
+    and a CHECK on the release id that lets ATTACH PARTITION skip its validation scan."""
+    from psycopg import sql
+
+    part = _part_name(parent, release_id)
+    ident = sql.Identifier("episteme", part)
+    return [
+        sql.SQL("CREATE TABLE {} (LIKE {} INCLUDING DEFAULTS)").format(
+            ident, sql.Identifier("episteme", parent)
+        ),
+        sql.SQL(
+            "ALTER TABLE {} ADD CONSTRAINT {} CHECK (release_id IS NOT NULL AND release_id = {})"
+        ).format(ident, sql.Identifier(f"{part}_release_id"), sql.Literal(release_id)),
+    ]
+
+
+def attach_partition_sql(parent: str, release_id: str) -> Any:
+    """ATTACH PARTITION of the filled standalone table (it builds the indexes of the
+    parent's partitioned indexes on it)."""
+    from psycopg import sql
+
+    return sql.SQL("ALTER TABLE {} ATTACH PARTITION {} FOR VALUES IN ({})").format(
+        sql.Identifier("episteme", parent),
+        sql.Identifier("episteme", _part_name(parent, release_id)),
+        sql.Literal(release_id),
+    )
 
 
 def _label_head(article_id: str, version: Any, effective_date: Any) -> tuple[str, int, date | None]:
@@ -542,17 +588,24 @@ def snapshot(
     run_id: str | None = None,
     force_reason: str | None = None,
     overridden: list[str] | None = None,
+    allow_rerun: bool = False,
 ) -> dict[str, Any]:
     """Write the partitions of ``release_id`` (sections and labels) and its
     ``reg_release`` row, with the audit row(s), in one transaction (REPEATABLE READ).
     ``overridden``: the completeness causes that ``--force --reason`` overrides (a
-    ``force_override`` row). ``SnapshotRefused`` for an older release id or a count
-    mismatch; any error rolls everything back."""
+    ``force_override`` row). ``allow_rerun`` (``--force``, needs ``force_reason``): the
+    re-run of a kept release that a newer kept release follows (a cause in the same
+    ``force_override`` row). ``SnapshotRefused`` for an older release id that is not
+    kept, for such a re-run without ``allow_rerun``, or a count mismatch; any error
+    rolls everything back."""
     from psycopg import pq, sql
 
     release_id = check_release_id(release_id)
     if batch_labels < 1:
         raise ValueError("batch_labels must be at least 1")
+    if allow_rerun and not force_reason:
+        raise ValueError("allow_rerun needs a force_reason (audited)")
+    overrides = list(overridden or [])
     part = partition_name(release_id)
     part_ident = sql.Identifier("episteme", part)
     lpart = label_partition_name(release_id)
@@ -564,17 +617,27 @@ def snapshot(
             with conn.cursor() as cur:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 cur.execute(
-                    'SELECT max(release_id COLLATE "C") FROM episteme.reg_release '
-                    "WHERE dataset = %s",
-                    (DATASET,),
+                    'SELECT max(release_id COLLATE "C"), coalesce(bool_or(release_id = %s), '
+                    "false) FROM episteme.reg_release WHERE dataset = %s",
+                    (release_id, DATASET),
                 )
-                newest = cur.fetchone()[0]
-                if newest is not None and release_id < newest:
+                newest, kept = cur.fetchone()
+                is_newest = newest is None or release_id >= newest
+                if not is_newest and not kept:
                     raise SnapshotRefused(
                         f"release {release_id} is older than the newest kept release {newest}; "
                         "snapshots are taken in load order"
                     )
+                if not is_newest:
+                    cause = (
+                        f"re-run of kept release {release_id} while the newer release "
+                        f"{newest} exists (answers may cite the snapshot it replaces)"
+                    )
+                    if not allow_rerun:
+                        raise SnapshotRefused(f"{cause}; use --force --reason (audited)")
+                    overrides.append(cause)
                 replaced = False
+                to_attach: list[str] = []
                 for ident, name, parent in (
                     (part_ident, part, PARENT_TABLE),
                     (lpart_ident, lpart, LABEL_TABLE),
@@ -584,13 +647,10 @@ def snapshot(
                         replaced = True
                         cur.execute(sql.SQL("TRUNCATE {}").format(ident))
                     else:
-                        cur.execute(
-                            sql.SQL("CREATE TABLE {} PARTITION OF {} FOR VALUES IN ({})").format(
-                                ident,
-                                sql.Identifier("episteme", parent),
-                                sql.Literal(release_id),
-                            )
-                        )
+                        # Filled as a standalone table; attached after the checks.
+                        for stmt in new_partition_sql(parent, release_id):
+                            cur.execute(stmt)
+                        to_attach.append(parent)
                 cur.execute(
                     "SELECT count(*) FROM episteme.label_section s "
                     "JOIN episteme.articles a ON a.id = s.article_id AND a.source = %s",
@@ -649,23 +709,27 @@ def snapshot(
                     "DailyMed links; rolled back"
                 )
             with conn.cursor() as cur:
+                for parent in to_attach:
+                    cur.execute(attach_partition_sql(parent, release_id))
                 cur.execute(
                     "SELECT release_id FROM episteme.reg_release WHERE dataset = %s AND is_latest",
                     (DATASET,),
                 )
                 prev = cur.fetchone()
-                cur.execute(
-                    "UPDATE episteme.reg_release SET is_latest = false "
-                    "WHERE dataset = %s AND is_latest AND release_id <> %s",
-                    (DATASET, release_id),
-                )
+                # A forced re-run of an older release leaves the newer one the latest.
+                if is_newest:
+                    cur.execute(
+                        "UPDATE episteme.reg_release SET is_latest = false "
+                        "WHERE dataset = %s AND is_latest AND release_id <> %s",
+                        (DATASET, release_id),
+                    )
                 cur.execute(
                     "INSERT INTO episteme.reg_release "
                     "(dataset, release_id, loaded_at, rows, status, is_latest) "
-                    "VALUES (%s, %s, now(), %s, 'loaded', true) "
+                    "VALUES (%s, %s, now(), %s, 'loaded', %s) "
                     "ON CONFLICT (dataset, release_id) DO UPDATE SET loaded_at = now(), "
-                    "rows = EXCLUDED.rows, status = 'loaded', is_latest = true",
-                    (DATASET, release_id, written),
+                    "rows = EXCLUDED.rows, status = 'loaded', is_latest = EXCLUDED.is_latest",
+                    (DATASET, release_id, written, is_newest),
                 )
             summary = {
                 "release_id": release_id,
@@ -679,12 +743,12 @@ def snapshot(
                 "previous_latest": prev[0] if prev else None,
                 "change_rule": CHANGE_RULE,
             }
-            if overridden:
+            if overrides:
                 audit_trail.record(
                     "force_override",
                     conn=conn,
                     object=f"{SOURCE} {STAGE} {release_id}",
-                    new_value={"overridden": overridden},
+                    new_value={"overridden": overrides},
                     reason=force_reason,
                     run_id=run_id,
                 )
@@ -725,7 +789,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument(
         "--force",
         action="store_true",
-        help="go on when the last DailyMed load is incomplete (needs --reason; audited)",
+        help=(
+            "go on when the last DailyMed load is incomplete, or re-run a kept release that "
+            "a newer one follows (needs --reason; audited)"
+        ),
     )
     p.add_argument("--reason", default=None)
     p.add_argument("--raw-dir", type=Path, default=settings.raw_root / SOURCE)
@@ -766,8 +833,8 @@ def _main(args: argparse.Namespace, holder: list, dsn: str) -> int:
     from episteme.data.db.guard import pool_kwargs
 
     print(f"source={SOURCE} stage={STAGE} release_id={release_id}")
-    # The table owner (episteme_sys_admin): CREATE TABLE ... PARTITION OF and TRUNCATE
-    # need it; episteme_app has neither right.
+    # The table owner (episteme_sys_admin): ATTACH PARTITION and TRUNCATE need it;
+    # episteme_app has neither right.
     with psycopg.connect(dsn, autocommit=False, **pool_kwargs(settings)) as conn:
         holder[0] = conn
         try:
@@ -776,8 +843,9 @@ def _main(args: argparse.Namespace, holder: list, dsn: str) -> int:
                 release_id,
                 batch_labels=settings.dailymed_snapshot_batch_labels,
                 run_id=run_id,
-                force_reason=args.reason if causes else None,
+                force_reason=args.reason if args.force else None,
                 overridden=causes or None,
+                allow_rerun=bool(args.force),
             )
         except SnapshotRefused as e:
             print(f"ERROR: {e}", file=sys.stderr)

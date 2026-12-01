@@ -350,6 +350,29 @@ def test_unii_count_check_trims_like_python():
     assert "btrim(s.unii, %s)" in src and "btrim(s.unii)" not in src
 
 
+def test_new_partition_is_filled_alone_then_attached():
+    """A new release partition is a standalone table while it is filled; ATTACH PARTITION
+    (SHARE UPDATE EXCLUSIVE on the parent) joins it at the end, so readers of the parent
+    are not blocked for the fill (CREATE TABLE ... PARTITION OF would hold ACCESS
+    EXCLUSIVE on the parent until the commit)."""
+    create = [q.as_string(None) for q in snap.new_partition_sql(snap.PARENT_TABLE, "2026-11-10")]
+    assert create == [
+        'CREATE TABLE "episteme"."label_section_release_20261110" '
+        '(LIKE "episteme"."label_section_release" INCLUDING DEFAULTS)',
+        'ALTER TABLE "episteme"."label_section_release_20261110" ADD CONSTRAINT '
+        '"label_section_release_20261110_release_id" '
+        "CHECK (release_id IS NOT NULL AND release_id = '2026-11-10')",
+    ]
+    assert snap.attach_partition_sql(snap.LABEL_TABLE, "2026-11-10").as_string(None) == (
+        'ALTER TABLE "episteme"."label_release" ATTACH PARTITION '
+        '"episteme"."label_release_20261110" FOR VALUES IN (\'2026-11-10\')'
+    )
+    import inspect
+
+    src = inspect.getsource(snap.snapshot)
+    assert "PARTITION OF" not in src
+
+
 def test_safety_loinc_list():
     assert config.LABEL_SAFETY_LOINC == (
         "34066-1",
@@ -646,6 +669,33 @@ def test_main_connects_as_the_table_owner(tmp_path, monkeypatch, _cli, capsys):
     assert connects == [("ADMIN-DSN", False)]
     assert seen == [("_FakeConn", "2026-11-10")]
     assert "done release_id=2026-11-10" in capsys.readouterr().out
+
+
+def test_main_passes_force_for_a_rerun_without_completeness_causes(tmp_path, monkeypatch, _cli):
+    """--force --reason reaches snapshot() also when the load is complete: it may then
+    allow the re-run of a release that a newer one follows (audited there)."""
+    seen: list[dict] = []
+    monkeypatch.setattr(psycopg, "connect", lambda dsn, **kw: _FakeConn())
+
+    def _snapshot(conn, release_id, **kw):
+        seen.append(kw)
+        return {
+            "release_id": release_id,
+            "partition": "p",
+            "rows": 1,
+            "labels": 1,
+            "replaced": True,
+        }
+
+    monkeypatch.setattr(snap, "snapshot", _snapshot)
+    assert snap.main([*_complete_args(tmp_path), "--force", "--reason", "re-run R1"]) == 0
+    assert (seen[0]["force_reason"], seen[0]["allow_rerun"], seen[0]["overridden"]) == (
+        "re-run R1",
+        True,
+        None,
+    )
+    assert snap.main(_complete_args(tmp_path)) == 0
+    assert (seen[1]["force_reason"], seen[1]["allow_rerun"]) == (None, False)
 
 
 def test_main_exits_1_on_an_unusable_label(tmp_path, monkeypatch, _cli, capsys):
@@ -965,6 +1015,63 @@ def test_snapshot_refuses_older_release(db, tmp_path):
         cur.execute("SELECT to_regclass('episteme.label_section_release_20261110')")
         assert cur.fetchone()[0] is None
     assert [r[0] for r in _releases(db)] == ["2026-11-20"]
+
+
+@pytest.mark.pg
+def test_snapshot_rerun_of_an_older_kept_release_needs_force(db, tmp_path):
+    """A kept release that a newer one follows may have been cited: its re-run is refused,
+    unless forced with a reason (force_override audit row); the newer release stays the
+    latest."""
+    sid = set_id("ab", 1)
+    _extract_and_load(db, tmp_path, {sid: _nested_label(sid)})
+    _snap(db, "2026-11-10", batch_labels=10)
+    _snap(db, "2026-11-20", batch_labels=10)
+    first = _partition_rows(db, "2026-11-10")
+    with pytest.raises(snap.SnapshotRefused, match="newer release 2026-11-20"):
+        _snap(db, "2026-11-10", batch_labels=10)
+    db.rollback()
+    assert _partition_rows(db, "2026-11-10") == first
+    with pytest.raises(ValueError, match="reason"):
+        _snap(db, "2026-11-10", batch_labels=10, allow_rerun=True)
+    db.rollback()
+    res = _snap(
+        db, "2026-11-10", batch_labels=10, allow_rerun=True, force_reason="parser fix", run_id="t"
+    )
+    assert res["replaced"] is True
+    assert [(r[0], r[3]) for r in _releases(db)] == [("2026-11-10", False), ("2026-11-20", True)]
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT reason, new_value FROM episteme._audit WHERE event_type = 'force_override' "
+            "AND object = 'dailymed snapshot 2026-11-10'"
+        )
+        reason, new_value = cur.fetchone()
+    assert reason == "parser fix"
+    assert any("newer release 2026-11-20" in c for c in new_value["overridden"])
+    # An older release that is not kept is refused even with force.
+    with pytest.raises(snap.SnapshotRefused, match="older than the newest kept release"):
+        _snap(db, "2026-11-01", batch_labels=10, allow_rerun=True, force_reason="x")
+    db.rollback()
+
+
+@pytest.mark.pg
+def test_new_partitions_are_attached_with_the_parent_indexes(db, tmp_path):
+    sid = set_id("ab", 1)
+    _extract_and_load(db, tmp_path, {sid: _nested_label(sid)})
+    _snap(db, "2026-11-10", batch_labels=10)
+    with db.cursor() as cur:
+        for part, n_idx in (("label_section_release_20261110", 2), ("label_release_20261110", 2)):
+            cur.execute(
+                "SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
+                "WHERE c.relname = %s",
+                (part,),
+            )
+            assert cur.fetchone()[0] == 1, part
+            cur.execute(
+                "SELECT count(*) FROM pg_indexes WHERE schemaname = 'episteme' AND tablename = %s",
+                (part,),
+            )
+            assert cur.fetchone()[0] == n_idx, part
+    db.rollback()
 
 
 @pytest.mark.pg
