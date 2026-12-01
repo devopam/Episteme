@@ -1,6 +1,6 @@
 # Passage search: articles first (short design)
 
-- **Status:** draft for owner review, 2026-12-01
+- **Status:** approved by the owner 2026-12-01 ("this looks good enough, please go ahead"); section 2b added from the plan probes the same day
 - **Owner direction:** "Ok" (2026-12-01) to the MeSH-first redesign of the SQL step of `search_passages`, after the full-scale acceptance failed its gate.
 - **Changes:** the candidate step of `episteme_api.search_passages` (migration 0019, `docs/superpowers/specs/2026-11-26-passage-search-design.md` section 6.3 steps 1-3). Everything after the candidates (cross-encoder re-rank, tiers, table weight, output, MCP tool) stays.
 
@@ -28,6 +28,26 @@ The full-scale acceptance on `episteme` (35.9 M passages, 2026-12-01; `D:/episte
 | Myocardial infarction (broad; hits the 500 cap) | 500 | 1.8 s | 200 kept | 4.1 s |
 
 The small two-descriptor counts show why the text route is needed as well: only open-access PMC articles with PubMed MeSH indexing are reached by the MeSH route.
+
+## 2b. PubMed side: measured before the plan (read-only, 2026-12-01; `D:/episteme/_runlogs/stage39-meshfirst/`)
+
+The section 2a numbers cover the full-text tier only. On the PubMed abstract tier (40 M records) the plain shape is too slow:
+
+| Step (PubMed) | Myocardial infarction | AKI | Vancomycin |
+|---|---|---|---|
+| `article_mesh` PMIDs -> `article_body` newest 500 | 63.6 s | 16.6 s | 4.1 s |
+| title/abstract GIN match, all years (count) | 296,216 rows, 21.3 s | 104,766, 18.1 s | 38,597, 4.4 s |
+| `articles.mesh` GIN (descriptor names), years 2025-2029 | 2,886, 0.5 s | 2,952, 0.5 s | 633, 0.1 s |
+| same, years 2020-2024 | 18,604, 3.2 s | 13,574, 2.3 s | 3,254, 0.5 s |
+| title/abstract GIN match, years >= 2025, no year index | 15,798, 19.0 s | 8,849, 3.5 s | 2,543, 0.7 s |
+
+About half of the 2025+ PubMed records have no MeSH yet (1% sample: 9,587 of 19,981), so the text route matters most for the newest records.
+
+Consequences for the build (Claude's calls, within section 2):
+1. **Abstract tier: year bands, newest first.** The candidates are found band by band (widths 1, 1, 2, 4, 8, ... years down from the current year + 1; then the records without a year), and the walk stops after the band that fills the cap. The result is the same as "newest `candidate_articles` of all qualifying records" (bands are disjoint and walked in year order), but a broad descriptor reads only its recent records.
+2. **Abstract tier MeSH route through `articles.mesh`** (the descriptor names of the PubMed record, GIN index, year partitions) instead of `article_mesh` (no year column). The names are the current `mesh_term` names of the descriptor (and of the added narrower ones); NLM updates the headings of existing records when MeSH renames a descriptor, so the current name matches. The full-text tier keeps the `article_mesh` route of section 2 (measured 1.8 s).
+3. **New operator index `article_body_pubmed_year_idx`** (btree on `year`, built CONCURRENTLY with `fts_index`), so a band's text match reads only that band's rows (BitmapAnd with the GIN). Without it the abstract text route is not run and the note says `missing index: episteme.article_body_pubmed_year_idx` (no slow fallback). This adds an index; the stored data and the BM25 indexes do not change.
+4. **Basis per row:** each row carries `basis`, an object {descriptor UI: `mesh` | `text` | `mesh+text`}; the MCP tool shows it on the article (an added field; nothing else changes in the tool).
 
 ## 3. Goals and limits
 
