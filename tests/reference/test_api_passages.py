@@ -1,11 +1,16 @@
-"""search_passages and article_passages (migration 0019) on fixture passages, PubMed
-abstracts and MeSH terms, with small BM25 indexes built here (pg: episteme_test only,
-needs the pg_textsearch extension). The descriptor UIs D92xxxxx and the words are
-fixture values."""
+"""search_passages (migration 0021 body: articles first) and article_passages (0019) on
+fixture passages, PubMed abstracts and MeSH terms, with small BM25 indexes built here
+(pg: episteme_test only, needs the pg_textsearch extension). The descriptor UIs D92xxxxx
+and the words are fixture values.
+
+Since 0021 an article qualifies at article level (MeSH indexing in article_mesh, or its
+title/abstract text) before its passages are scored: PMC1 names A in its title and is
+indexed with B; PMC3 names C (below A) in its title and B in its abstract."""
 
 from __future__ import annotations
 
 import os
+import re
 import secrets
 
 import psycopg
@@ -77,14 +82,17 @@ _PASSAGES = [
     ("pmcid:PMC9", 4, "Body", "paragraph", "Flurbinex was not used in these samples."),
     ("pmcid:PMC8", 0, "Body", "paragraph", "A velq39 morandite case."),
 ]
-# (pmcid, pmid, title)
+# (pmcid, pmid, title, abstract)
 _PMC = [
-    ("PMC1", "12", "Zymoquartz syndrome in adults"),
-    ("PMC2", "14", "Zymoquartz syndrome in a child"),
-    ("PMC3", None, "Velmorian fever outbreak"),
-    ("PMC8", None, "Velq case"),
-    ("PMC9", None, "Morandite samples"),
+    ("PMC1", "12", "Zymoquartz syndrome in adults", None),
+    ("PMC2", "14", "Zymoquartz syndrome in a child", None),
+    ("PMC3", None, "Velmorian fever outbreak", "Flurbinex shortened the fever."),
+    ("PMC8", None, "Velq case", None),
+    ("PMC9", None, "Morandite samples", None),
 ]
+# (pmid, descriptor_ui): the MeSH indexing of PubMed records (article_mesh). PMC1's
+# record (12) is indexed with B: PMC1 qualifies for [A, B] (A by title, B by MeSH).
+_MESH = [("12", _B)]
 # (pmid, pmcid, title, abstract)
 _PUBMED = [
     ("11", None, "Abstract only", "Zymoquartz syndrome treated with flurbinex."),
@@ -139,6 +147,7 @@ def _clear(conn) -> None:
         cur.execute("DELETE FROM episteme.article_passage")
         cur.execute("DELETE FROM episteme.article_body WHERE source IN ('pmc', 'pubmed')")
         cur.execute("DELETE FROM episteme.articles WHERE source IN ('pmc', 'pubmed')")
+        cur.execute("DELETE FROM episteme.article_mesh")
         cur.execute("DELETE FROM episteme.mesh_term")
         cur.execute("DELETE FROM episteme.mesh_tree")
     conn.commit()
@@ -164,7 +173,7 @@ def _seed(conn) -> None:
                 "kind, text, n_words, source_file) VALUES (%s, 'pmc', %s, %s, %s, %s, %s, %s)",
                 (article_id, ord_, path, kind, text, len(text.split()), f"oa/{article_id}.xml"),
             )
-        for pmcid, pmid, title in _PMC:
+        for pmcid, pmid, title, abstract in _PMC:
             cur.execute(
                 "INSERT INTO episteme.articles (id, source, source_file, pmid, pmcid, doi, "
                 "journal, year, license) VALUES (%s, 'pmc', %s, %s, %s, %s, 'J Test', 2020, "
@@ -172,9 +181,9 @@ def _seed(conn) -> None:
                 (f"pmcid:{pmcid}", f"oa/{pmcid}.xml", pmid, pmcid, f"10.1/{pmcid.lower()}"),
             )
             cur.execute(
-                "INSERT INTO episteme.article_body (article_id, source, year, title) "
-                "VALUES (%s, 'pmc', 2020, %s)",
-                (f"pmcid:{pmcid}", title),
+                "INSERT INTO episteme.article_body (article_id, source, year, title, abstract) "
+                "VALUES (%s, 'pmc', 2020, %s, %s)",
+                (f"pmcid:{pmcid}", title, abstract),
             )
         for pmid, pmcid, title, abstract in _PUBMED:
             cur.execute(
@@ -187,6 +196,12 @@ def _seed(conn) -> None:
                 "INSERT INTO episteme.article_body (article_id, source, year, title, abstract) "
                 "VALUES (%s, 'pubmed', 2019, %s, %s)",
                 (f"pmid:{pmid}", title, abstract),
+            )
+        for pmid, ui in _MESH:
+            cur.execute(
+                "INSERT INTO episteme.article_mesh (pmid, descriptor_ui, descriptor_name, "
+                "major_topic, source_file) VALUES (%s, %s, 'x', false, 'pubmed/b1.xml')",
+                (pmid, ui),
             )
     conn.commit()
 
@@ -251,7 +266,7 @@ def _set_limit(conn, family: str, value: int) -> None:
 
 
 def test_search_passages_article_level_and(db):
-    """PMC1 has A in one passage and B in another: returned. PMC2 has A only: not."""
+    """PMC1 has A (title) and B (MeSH): returned. PMC2 has A only: not."""
     out = _call(db, [_A, _B])
     assert _ids(out, "full_text") == ["pmcid:PMC1"]
     assert "pmcid:PMC2" not in _ids(out)
@@ -300,13 +315,14 @@ def test_search_passages_tiers_full_text_first(db):
 def test_search_passages_pubmed_dedup(db):
     """pmid:12 is PMC1's PubMed record and PMC1 is in the full-text tier: pmid:12 is not
     shown again. pmid:14 is PMC2's record; PMC2 has passages but is not in the [A, B]
-    full-text result (A only), so pmid:14 is shown in the abstract tier."""
+    full-text result (A only, not a candidate), so pmid:14 is shown in the abstract
+    tier."""
     out = _call(db, [_A, _B])
     assert "pmid:12" not in _ids(out)
     assert "pmcid:PMC1" in _ids(out, "full_text")
     assert "pmcid:PMC2" not in _ids(out)
     assert "pmid:14" in _ids(out, "abstract")
-    # pmid:13 matches A only: the abstract must match every descriptor.
+    # pmid:13 matches A only: not a candidate (every descriptor, article level).
     assert "pmid:13" not in _ids(out)
     # With [A] alone PMC2 is in the full-text result: pmid:14 (and pmid:12) are dropped.
     only_a = _call(db, [_A])
@@ -385,13 +401,184 @@ def test_search_passages_rank_text_distinct(db):
     assert f"terms used: {_A} Zymoquartz Syndrome; query: " in out["notes"][0]
 
 
-def test_search_passages_capped_scan(db):
-    _set_limit(db, "passage_scan", 1)
+def test_search_passages_capped_candidates(db):
+    """[A]: two full-text candidates (PMC1, PMC2, same year) and four PubMed records (all
+    2019). Cap 1: the newest by article_id of each tier, and the capped notes."""
+    y = _year_now(db)
+    roomy = _call(db, [_A])
+    assert roomy["provenance"]["candidate_articles"] == {"full_text": 2, "abstract": 4}
+    assert roomy["provenance"]["year_bands"] == _band_of(y, None)
+    assert roomy["provenance"]["settings"]["candidate_articles"] == 500
+    assert "passage_scan" not in roomy["provenance"]["settings"]
+    assert "index_chunks" not in roomy["provenance"]
+    assert not [n for n in roomy["notes"] if "newest articles" in n]
+    _set_limit(db, "candidate_articles", 1)
+    try:
+        out = _call(db, [_A])
+    finally:
+        api_settings.sync(db)
+    assert "capped: 1 newest articles of full_text" in out["notes"]
+    assert "capped: 1 newest articles of abstract" in out["notes"]
+    assert _ids(out, "full_text") == ["pmcid:PMC1"]
+    assert _ids(out, "abstract") == ["pmid:11"]
+    assert out["provenance"]["candidate_articles"] == {"full_text": 1, "abstract": 1}
+    assert out["provenance"]["year_bands"] == _band_of(y, 2019)
+    assert out["provenance"]["settings"]["candidate_articles"] == 1
+
+
+def _add_passage(conn, article_id: str, ord_: int, text: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO episteme.article_passage (article_id, source, ord, section_path, "
+            "kind, text, n_words, source_file) VALUES (%s, 'pmc', %s, 'Results', "
+            "'paragraph', %s, %s, 'oa/extra.xml')",
+            (article_id, ord_, text, len(text.split())),
+        )
+    conn.commit()
+
+
+def test_search_passages_mesh_only_article(seeded):
+    """PMC5 is indexed with A (article_mesh); its title and abstract do not name A. One
+    paragraph names A's entry term: that paragraph is returned, basis {A: mesh}. Its
+    other paragraph matches no descriptor and is not returned."""
+    y = _year_now(seeded)
+    _add_pmc(seeded, "PMC5", "15", y, "Nothing relevant here.", [_A])
+    _add_passage(seeded, "pmcid:PMC5", 1, "Two zymoquartz syndromes were seen.")
+    _build_indexes(seeded)
+    out = _call(seeded, [_A])
+    rows = [r for r in out["rows"] if r["article_id"] == "pmcid:PMC5"]
+    assert [(r["tier"], r["ord"]) for r in rows] == [("full_text", 1)]
+    assert rows[0]["basis"] == {_A: "mesh"}
+    assert rows[0]["matched_descriptors"] == [_A]
+    assert rows[0]["bm25_score"] > 0
+
+
+def test_search_passages_body_only_match_not_found(seeded):
+    """Spec 3 limit: PMC6 names A only in a passage (no MeSH indexing, no title or
+    abstract match). It is not found, although the passage matches A."""
+    y = _year_now(seeded)
+    _add_pmc(seeded, "PMC6", None, y, "Nothing relevant here.")
+    _add_passage(seeded, "pmcid:PMC6", 1, "Zymoquartz syndrome in the body only.")
+    _build_indexes(seeded)
+    with seeded.cursor() as cur:
+        cur.execute(
+            "SELECT to_tsvector('english', p.text) @@ "
+            "episteme_api_internal.descriptor_tsquery(%s) FROM episteme.article_passage p "
+            "WHERE p.article_id = 'pmcid:PMC6' AND p.ord = 1",
+            (_A,),
+        )
+        assert cur.fetchone() == (True,)
+    seeded.rollback()
+    out = _call(seeded, [_A])
+    assert "pmcid:PMC6" not in _ids(out)
+    assert {"pmcid:PMC1", "pmcid:PMC2"} <= set(_ids(out, "full_text"))
+
+
+def test_search_passages_basis_on_rows(db):
+    """Every row carries its article's basis, one key per searched descriptor, the same
+    on every row of one article."""
+    out = _call(db, [_A, _B])
+    assert out["rows"]
+    for r in out["rows"]:
+        assert set(r["basis"]) == {_A, _B}, r["article_id"]
+    pmc1 = [r["basis"] for r in out["rows"] if r["article_id"] == "pmcid:PMC1"]
+    assert len(pmc1) == 3 and all(b == {_A: "text", _B: "mesh"} for b in pmc1)
+    abstract = [r["basis"] for r in out["rows"] if r["article_id"] == "pmid:11"]
+    assert abstract == [{_A: "text", _B: "text"}]
+    # With narrower terms PMC3 qualifies: A through C in its title, B in its abstract.
+    wide = _call(db, [_A, _B], include_narrower=True)
+    pmc3 = [r["basis"] for r in wide["rows"] if r["article_id"] == "pmcid:PMC3"]
+    assert pmc3 and all(b == {_A: "text", _B: "text"} for b in pmc3)
+
+
+def test_search_passages_missing_text_index_note(db):
+    """Without the PubMed year index the abstract text route is not run: the note names
+    the index once, no error; the full-text tier is unchanged."""
+    with db.cursor() as cur:
+        cur.execute(f"DROP INDEX {_YEAR_IDX}")
+    db.commit()
     try:
         out = _call(db, [_A, _B])
     finally:
-        api_settings.sync(db)
-    assert "capped: first 1 passages by BM25" in out["notes"]
+        with db.cursor() as cur:
+            cur.execute(_CREATE_YEAR_IDX)
+        db.commit()
+    assert out["notes"].count(f"missing index: {_YEAR_IDX}") == 1
+    assert _ids(out, "full_text") == ["pmcid:PMC1"]
+    # The fixture records have no MeSH names: no abstract candidate without the text route.
+    assert _ids(out, "abstract") == []
+    assert f"missing index: {_YEAR_IDX}" not in _call(db, [_A, _B])["notes"]
+
+
+def _scoring_template(index_arg: str) -> str:
+    """The format() template of a search_passages scoring query, as the SQL string value."""
+    text = (MIGRATIONS / "0021_passages_articles_first.sql").read_text("utf-8")
+    body = text[text.index("CREATE OR REPLACE FUNCTION episteme_api.search_passages(") :]
+    m = re.search(
+        r"EXECUTE pg_catalog\.format\(\s*'((?:[^']|'')*)',\s*v_ext, v_rank, " + index_arg, body
+    )
+    assert m, index_arg
+    return m.group(1).replace("''", "'")
+
+
+def test_search_passages_no_seqscan_plan(db):
+    """The scoring queries, built as search_passages builds them for [A], read the
+    candidate rows by key: the passage primary key, no sequential scan, no BM25 index
+    scan of the whole table."""
+    out = _call(db, [_A])
+    prov = out["provenance"]
+    ids = ["pmcid:PMC1", "pmcid:PMC2"]
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT quote_ident(n.nspname) FROM pg_extension e "
+            "JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_textsearch'"
+        )
+        (ext,) = cur.fetchone()
+        cur.execute("SET LOCAL enable_seqscan = off")
+        cur.execute("SET LOCAL default_text_search_config = 'pg_catalog.english'")
+        cur.execute(
+            "SELECT format(%s, %s::text, %s::text, %s::text, %s::text[], %s::text, %s::int)",
+            (
+                _scoring_template("c_pass_idx"),
+                ext,
+                prov["rank_text"],
+                _PASS_IDX,
+                ids,
+                prov["query"],
+                200,
+            ),
+        )
+        (passage_sql,) = cur.fetchone()
+        cur.execute(
+            "SELECT format(%s, %s::text, %s::text, %s::text, %s::text[], %s::int)",
+            (
+                _scoring_template("c_abs_idx"),
+                ext,
+                prov["rank_text"],
+                _ABS_IDX,
+                ["pmid:11", "pmid:13"],
+                200,
+            ),
+        )
+        (abstract_sql,) = cur.fetchone()
+        cur.execute("EXPLAIN " + passage_sql)
+        passage_plan = "\n".join(r[0] for r in cur.fetchall())
+        cur.execute("EXPLAIN " + abstract_sql)
+        abstract_plan = "\n".join(r[0] for r in cur.fetchall())
+        cur.execute(passage_sql)
+        (got_ids, got_ords, _scores) = cur.fetchone()
+    db.rollback()
+    assert "article_passage_pkey" in passage_plan, passage_plan
+    assert "Seq Scan on article_passage" not in passage_plan, passage_plan
+    assert "Index Scan using article_passage_bm25_idx" not in passage_plan, passage_plan
+    assert "Seq Scan" not in abstract_plan, abstract_plan
+    assert "_pkey" in abstract_plan, abstract_plan
+    assert "Index Scan using article_body_pubmed_abstract_bm25_idx" not in abstract_plan
+    # The rebuilt statement gives the rows search_passages returned for [A].
+    assert sorted(set(got_ids)) == ids
+    assert [(r["article_id"], r["ord"]) for r in out["rows"] if r["tier"] == "full_text"] == [
+        (a, o) for a, o in zip(got_ids, got_ords, strict=True)
+    ]
 
 
 def test_search_passages_budget_spent_gives_no_rows(db):
@@ -623,102 +810,6 @@ def test_bm25_chunks_split_at_64_operands(seeded):
     assert rows[2][2] == _tsq_text(seeded, *branches[32:])
     # Exactly 64 operands is one chunk.
     assert [r[3] for r in _chunks(seeded, branches[:32])] == [64]
-
-
-def test_search_passages_over_64_operands_same_rows_as_reference(db):
-    """_BIG's query has 80 operands: two BM25 scans. The result holds every passage that
-    the whole query matches (reference: to_tsvector filtering), in BM25 order, and each
-    chunk's scan uses the BM25 index."""
-    out = _call(db, [_BIG])
-    with db.cursor() as cur:
-        cur.execute(
-            "SELECT p.article_id, p.ord FROM episteme.article_passage p "
-            "WHERE to_tsvector('english', p.text) @@ "
-            "episteme_api_internal.descriptor_tsquery(%s) ORDER BY 1, 2",
-            (_BIG,),
-        )
-        reference = [tuple(r) for r in cur.fetchall()]
-    db.rollback()
-    assert reference == [("pmcid:PMC8", 0), ("pmcid:PMC9", 0), ("pmcid:PMC9", 1)]
-    got = sorted((r["article_id"], r["ord"]) for r in out["rows"] if r["tier"] == "full_text")
-    assert got == reference
-    assert out["provenance"]["index_chunks"] == 2
-    keys = [
-        (-r["bm25_score"], r["article_id"], r["ord"])
-        for r in out["rows"]
-        if r["tier"] == "full_text"
-    ]
-    assert keys == sorted(keys)
-    # The stated query is the whole OR, unchanged.
-    with db.cursor() as cur:
-        cur.execute("SELECT episteme_api_internal.descriptor_tsquery(%s)::text", (_BIG,))
-        (whole,) = cur.fetchone()
-        cur.execute(
-            "SELECT quote_ident(n.nspname) FROM pg_extension e "
-            "JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_textsearch'"
-        )
-        (ext,) = cur.fetchone()
-        cur.execute(
-            "SELECT c.query::text FROM episteme_api_internal.bm25_chunks(ARRAY("
-            "SELECT d.query FROM episteme_api_internal.descriptor_term_queries(%s) d "
-            "ORDER BY d.n)) AS c WHERE c.chunk > 0 ORDER BY c.chunk",
-            (_BIG,),
-        )
-        chunks = [r[0] for r in cur.fetchall()]
-        cur.execute("SET LOCAL enable_seqscan = off")
-        cur.execute("SET LOCAL default_text_search_config = 'pg_catalog.english'")
-        plans = []
-        for q in chunks:
-            # Literals, as search_passages runs it (a bound parameter is no constant query).
-            cur.execute(
-                sql.SQL(
-                    "EXPLAIN SELECT p.article_id FROM episteme.article_passage p "
-                    "WHERE p.text @@ {q}::tsquery "
-                    "ORDER BY p.text OPERATOR({ext}.<@>) "
-                    "{ext}.to_bm25query({rank}, 'episteme.article_passage_bm25_idx'), "
-                    'p.article_id COLLATE "C", p.ord LIMIT 2000'
-                ).format(
-                    q=sql.Literal(q),
-                    ext=sql.SQL(ext),
-                    rank=sql.Literal(out["provenance"]["rank_text"]),
-                )
-            )
-            plans.append("\n".join(r[0] for r in cur.fetchall()))
-    db.rollback()
-    assert out["provenance"]["query"] == whole
-    assert len(chunks) == 2
-    # Two descriptors, several chunks, the article-level AND: PMC9 names _BIG in one
-    # passage and _B in another (passes); PMC8 names _BIG only (fails).
-    both = _call(db, [_BIG, _B])
-    assert both["provenance"]["index_chunks"] >= 2
-    assert _ids(both, "full_text") == ["pmcid:PMC9"]
-    rows = {
-        r["ord"]: r["matched_descriptors"] for r in both["rows"] if r["article_id"] == "pmcid:PMC9"
-    }
-    assert rows == {0: [_BIG], 1: [_BIG], 4: [_B]}
-    assert both == _call(db, [_BIG, _B])
-    for plan in plans:
-        assert "Index Scan using article_passage_bm25_idx" in plan, plan
-
-
-def test_search_passages_capped_after_chunk_merge(db):
-    """_BIG's chunks match 1 and 2 passages: each below passage_scan 3, their union 3.
-    One scan of the whole query would return a full set of 3, so the capped note is
-    given; with passage_scan 4 it is not."""
-    _set_limit(db, "passage_scan", 3)
-    try:
-        capped = _call(db, [_BIG])
-    finally:
-        api_settings.sync(db)
-    assert capped["provenance"]["index_chunks"] == 2
-    assert "capped: first 3 passages by BM25" in capped["notes"]
-    assert len([r for r in capped["rows"] if r["tier"] == "full_text"]) == 3
-    _set_limit(db, "passage_scan", 4)
-    try:
-        roomy = _call(db, [_BIG])
-    finally:
-        api_settings.sync(db)
-    assert not [n for n in roomy["notes"] if n.startswith("capped: first")]
 
 
 def test_bm25_chunks_absorber_guards(seeded):
