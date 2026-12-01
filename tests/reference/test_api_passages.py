@@ -858,7 +858,9 @@ def test_candidates_and_before_cap(seeded):
     out = _cands(seeded, "abstract", [_P, _Q], cap=2)
     assert _cand_ids(out) == ["pmid:910", "pmid:914"]
     assert [a["year"] for a in out["articles"]] == [y, y - 4]
-    assert out["capped"] is False
+    # The cap filled in band 4 with older bands unread: capped (ruling R3, an accepted
+    # over-report when exactly cap records qualify in all).
+    assert out["capped"] is True
     assert out["articles"][0]["basis"] == {_P: "text", _Q: "text"}
 
 
@@ -872,6 +874,7 @@ def test_candidates_bands_equal_all_years(seeded):
     three = _cands(seeded, "abstract", [_P], cap=3)
     assert _cand_ids(three) == ["pmid:920", "pmid:921", "pmid:922"]
     assert three["bands"] == _band_of(y, y - 5) == 4
+    assert three["capped"] is True
     every = _cands(seeded, "abstract", [_P], cap=10)
     assert _cand_ids(every) == ["pmid:920", "pmid:921", "pmid:922", "pmid:923", "pmid:924"]
     assert [a["year"] for a in every["articles"]] == years
@@ -947,20 +950,57 @@ def test_candidates_deadline_past(seeded):
 
 def test_candidates_capped_flag(seeded):
     """Exactly cap qualifying: not capped; cap + 1: capped (the newest cap kept). Full
-    text (no bands) and abstract with every record in one band."""
+    text (no bands); abstract where the cap fills only in the last band (NULL year), so
+    no band is left unread."""
     y = _year_now(seeded)
     _add_pmc(seeded, "PMC991", "9991", y, "Quellaric disease.")
     _add_pmc(seeded, "PMC992", "9992", y - 1, "Quellaric disease.")
     _add_pubmed(seeded, "991", y, "Quellaric disease.")
-    _add_pubmed(seeded, "992", y, "Quellaric disease.")
+    _add_pubmed(seeded, "992", None, "Quellaric disease.")
     assert _cands(seeded, "full_text", [_P], cap=2)["capped"] is False
-    assert _cands(seeded, "abstract", [_P], cap=2)["capped"] is False
+    exact = _cands(seeded, "abstract", [_P], cap=2)
+    assert exact["capped"] is False and _cand_ids(exact) == ["pmid:991", "pmid:992"]
     _add_pmc(seeded, "PMC993", "9993", y - 2, "Quellaric disease.")
     _add_pubmed(seeded, "993", y, "Quellaric disease.")
     ft = _cands(seeded, "full_text", [_P], cap=2)
     assert ft["capped"] is True and _cand_ids(ft) == ["pmcid:PMC991", "pmcid:PMC992"]
     ab = _cands(seeded, "abstract", [_P], cap=2)
-    assert ab["capped"] is True and _cand_ids(ab) == ["pmid:991", "pmid:992"]
+    assert ab["capped"] is True and _cand_ids(ab) == ["pmid:991", "pmid:993"]
+
+
+def test_candidates_capped_at_band_edge(seeded):
+    """Ruling R3: cap 2, two qualifying records in band 1 and one more in an older band.
+    The walk stops after band 1 with exactly cap collected: capped is still true."""
+    y = _year_now(seeded)
+    _add_pubmed(seeded, "995", y, "Quellaric disease.")
+    _add_pubmed(seeded, "996", y, "Quellaric disease.")
+    _add_pubmed(seeded, "997", y - 5, "Quellaric disease.")
+    out = _cands(seeded, "abstract", [_P], cap=2)
+    assert out["bands"] == 1
+    assert out["capped"] is True
+    assert _cand_ids(out) == ["pmid:995", "pmid:996"]
+
+
+def test_candidates_article_once_when_years_differ(seeded):
+    """articles.year NULL, article_body.year 0: the text route finds the record in the
+    last ranged band (year < ...), the MeSH route in the NULL band. It is returned once,
+    from the newer band."""
+    with seeded.cursor() as cur:
+        cur.execute(
+            "INSERT INTO episteme.articles (id, source, source_file, pmid, year, mesh) "
+            "VALUES ('pmid:931', 'pubmed', 'pubmed/c1.xml', '931', NULL, "
+            "ARRAY['Quellaric Disease'])"
+        )
+        cur.execute(
+            "INSERT INTO episteme.article_body (article_id, source, year, title, abstract) "
+            "VALUES ('pmid:931', 'pubmed', 0, 'Record', 'Quellaric disease.')"
+        )
+    seeded.commit()
+    out = _cands(seeded, "abstract", [_P])
+    assert _cand_ids(out) == ["pmid:931"]
+    assert out["articles"][0]["basis"] == {_P: "text"}
+    assert out["articles"][0]["year"] == 0
+    assert out["capped"] is False
 
 
 def test_candidates_bad_tier_raises(seeded):

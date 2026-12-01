@@ -135,6 +135,10 @@ def test_passage_candidates_order_bands_and_deadline():
     assert "pg_catalog.clock_timestamp() >= p_deadline" in body
     assert "HAVING pg_catalog.count(*) = v_n" in body
     assert "pg_catalog.jsonb_object_agg(p_q_uis[h.k], h.how)" in body
+    # Ruling R3: capped never under-reports (exact cap with bands left unread is capped).
+    assert "OR (pg_catalog.cardinality(v_q_ids) = p_cap AND NOT v_last)" in body
+    # An article collected in a newer band is not added again (its year columns differ).
+    assert "WHERE NOT (u.article_id = ANY (v_q_ids))" in body
     for key in ("'articles'", "'capped'", "'not_run'", "'missing'", "'bands'"):
         assert key in body, key
 

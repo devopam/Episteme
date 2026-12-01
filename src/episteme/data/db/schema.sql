@@ -4194,7 +4194,10 @@ $$;
 --     bands on articles.year, the text route on article_body.year (the same value).
 --   * articles: the newest p_cap qualifying articles (year DESC NULLS LAST, article_id
 --     COLLATE "C"), with source, pmid and pmcid (article_meta) and year as stored.
---     capped: more than p_cap qualifying articles were collected.
+--     capped: more than p_cap qualifying articles were collected, or exactly p_cap
+--     and the walk stopped before the last band (older records may qualify; never an
+--     under-report). An article already collected in a newer band is not added again
+--     (its two year columns can differ: the newest band wins).
 --   * A missing or invalid text index: its name in missing, the text route not run.
 --   * p_deadline: checked before each route query; late: not_run true, articles empty,
 --     capped false.
@@ -4403,6 +4406,7 @@ BEGIN
                                     WHEN pg_catalog.bool_or(u.via = 'mesh') THEN 'mesh'
                                     ELSE 'text' END AS how
                           FROM unnest(v_h_ids, v_h_k, v_h_via, v_h_years) AS u(article_id, k, via, yr)
+                         WHERE NOT (u.article_id = ANY (v_q_ids))
                          GROUP BY u.article_id, u.k) h
                  GROUP BY h.article_id
                 HAVING pg_catalog.count(*) = v_n) q;
@@ -4425,7 +4429,8 @@ BEGIN
       LEFT JOIN LATERAL episteme_api_internal.article_meta(s.article_id, v_src) am ON true;
     RETURN pg_catalog.jsonb_build_object(
         'articles', v_out,
-        'capped', pg_catalog.cardinality(v_q_ids) > p_cap,
+        'capped', pg_catalog.cardinality(v_q_ids) > p_cap
+                  OR (pg_catalog.cardinality(v_q_ids) = p_cap AND NOT v_last),
         'not_run', false,
         'missing', pg_catalog.to_jsonb(v_missing),
         'bands', v_bands);
