@@ -8,8 +8,10 @@ from episteme.reference import lookups
 from episteme.reference._api import envelope_to_result
 
 
-def _row(change="section_changed", loinc="34066-1", region="us", notes=()):
+def _row(change="section_changed", loinc="34066-1", region="us", notes=(), **kw):
     return {
+        "safety_section": kw.get("safety", False),
+        "effective_before_period": kw.get("early", False),
         "region": region,
         "set_id": "S1",
         "change": change,
@@ -28,7 +30,7 @@ def _row(change="section_changed", loinc="34066-1", region="us", notes=()):
 
 
 ENVELOPE = {
-    "rows": [_row(notes=["effective before the period"])],
+    "rows": [_row(notes=["effective before the period"], safety=True, early=True)],
     "notes": [
         "net changes between two releases; a change made and undone between them is not visible"
     ],
@@ -78,6 +80,15 @@ def test_label_changes_wrapper_passes_dates():
     assert c.value == "section_changed" and c.method == "computed"
     assert c.provenance.jurisdiction == "US" and c.provenance.release == "2026-06-30"
     assert c.text.endswith("(effective before the period)")
+    # The row flags travel on the claim (section 4 orders by them, not by record_key).
+    assert c.flags == ("safety_section", "effective_before_period")
+
+
+def test_envelope_flags_only_when_set():
+    env = {**ENVELOPE, "rows": [_row(loinc="42229-5", safety=True), _row(loinc="34067-9")]}
+    res = envelope_to_result([(env,)])
+    assert [c.flags for c in res.claims] == [("safety_section",), ()]
+    assert "flags" in res.claims[0].to_json() and "flags" not in res.claims[1].to_json()
 
 
 def test_envelope_basis_note_first():

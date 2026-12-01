@@ -16,6 +16,7 @@ The Python lookups call the complete ("internal") functions of schema
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import Callable, Sequence
 
@@ -50,6 +51,8 @@ INTERNAL_FUNCTIONS: frozenset[str] = frozenset(
 # The note of every EU row (migration 0020), and the start of the basis note.
 EU_NOTE = "EU: revision date only; no section-level history"
 BASIS_PREFIX = "changes between release "
+# The boolean fields of a label_changes row that become claim flags (in this order).
+ROW_FLAGS: tuple[str, ...] = ("safety_section", "effective_before_period")
 
 # Column order of episteme_api_internal.article_row.
 ARTICLE_COLUMNS: tuple[str, ...] = (
@@ -217,7 +220,8 @@ def envelope_to_result(rows: Sequence[tuple]) -> LookupResult:
     row holds the claim fields of a ``claim_row`` (``text``, ``method``, ``confidence``,
     ``confidence_basis``, ``source``, ``release_id``, ``source_file``, ``record_key``,
     ``jurisdiction``) and the change in ``change``, which becomes the claim value. The
-    notes of a row (``effective before the period``) are added to the claim text. When the
+    notes of a row (``effective before the period``) are added to the claim text; its true
+    ``ROW_FLAGS`` fields become the claim's ``flags``. When the
     US comparison ran over two different releases, the first note states the basis:
     ``changes between release <base> and <end>; <change rule>``. Raises ``ValueError`` for
     a result that is not one jsonb object."""
@@ -232,7 +236,9 @@ def envelope_to_result(rows: Sequence[tuple]) -> LookupResult:
     for row in env.get("rows") or []:
         extra = [n for n in row.get("notes") or [] if n != EU_NOTE]
         text = row["text"] + "".join(f" ({n})" for n in extra)
-        claims.append(_claim({**row, "text": text, "value": row["change"]}))
+        claim = _claim({**row, "text": text, "value": row["change"]})
+        flags = tuple(f for f in ROW_FLAGS if row.get(f))
+        claims.append(dataclasses.replace(claim, flags=flags) if flags else claim)
     notes = list(env.get("notes") or [])
     prov = env.get("provenance") or {}
     us = prov.get("us") or {}

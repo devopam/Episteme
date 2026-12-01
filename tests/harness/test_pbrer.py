@@ -217,7 +217,7 @@ def test_title_page_shows_substance_and_interval():
 SEC4 = "4. Changes to Reference Safety Information"
 
 
-def _change(text, loinc, jur="US"):
+def _change(text, loinc, jur="US", flags=()):
     key = f"dailymed:S#{loinc}#t#1" if loinc else "EMEA/H/C/1"
     return Claim(
         text=text,
@@ -226,6 +226,7 @@ def _change(text, loinc, jur="US"):
         provenance=Provenance("dailymed_sections", "2026-06-30", None, key, jur),
         confidence=1.0,
         confidence_basis="rule",
+        flags=tuple(flags),
     )
 
 
@@ -265,24 +266,34 @@ def test_pbrer_section4_uses_label_changes():
 
 def test_pbrer_section4_lists_safety_first():
     other = _change("OTHER", "34068-7")
-    safety = _change("SAFETY", "34066-1")
-    eu = _change("EUREV", None, "EU")
+    # A W&P subsection coded 42229-5: safety by the flag of the row, not by its code.
+    safety = _change("SAFETY", "42229-5", flags=("safety_section",))
+    early = _change("EARLY", "34066-1", flags=("safety_section", "effective_before_period"))
+    eu = _change("EUREV", None, "EU", flags=("effective_before_period",))
     notes = ("changes between release 2025-12-31 and 2026-06-30; rule", "a note")
-    body = _sec4(LookupResult((eu, other, safety), Coverage(3, notes=notes)))
+    body = _sec4(LookupResult((eu, early, other, safety), Coverage(4, notes=notes)))
     lines = body.splitlines()
     idx = {
         k: next(i for i, ln in enumerate(lines) if ln.startswith(k))
         for k in (
             "SAFETY",
             "OTHER",
+            pbrer.EARLY_HEADING,
+            "EARLY",
             "EUREV",
             "label section",
             "changes between",
             "Coverage note: a note",
         )
     }
-    assert idx["SAFETY"] < idx["OTHER"] < idx["EUREV"] < idx["label section"]
+    assert idx["SAFETY"] < idx["OTHER"] < idx[pbrer.EARLY_HEADING] < idx["EARLY"]
+    assert idx["EARLY"] < idx["EUREV"] < idx["label section"]
     assert idx["label section"] < idx["changes between"] < idx["Coverage note: a note"]
+
+
+def test_pbrer_section4_no_early_heading_without_early_rows():
+    body = _sec4(LookupResult((_change("X", "34066-1", flags=("safety_section",)),), Coverage(1)))
+    assert pbrer.EARLY_HEADING not in body
 
 
 def test_pbrer_section4_gap_note_only_without_history():
@@ -300,3 +311,9 @@ def test_pbrer_section4_gap_note_only_without_history():
     assert LABEL_GAP not in _sec4(starts_ok)
     none_kept = LookupResult((), Coverage(0, missing=("dailymed_sections",)))
     assert LABEL_GAP in _sec4(none_kept)
+    # A lookup that did not run (time budget) shows no history: the gap note stays.
+    not_run = LookupResult(
+        (), Coverage(0, notes=("not run: time budget of 1 ms spent; no partial result",))
+    )
+    body = _sec4(not_run)
+    assert LABEL_GAP in body and "not run: time budget" in body

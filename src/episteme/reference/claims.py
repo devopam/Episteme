@@ -72,6 +72,9 @@ class Claim:
     confidence: float
     confidence_basis: str
     alternatives: tuple[Claim, ...] = ()
+    # Named facts of the row a claim was made from that a consumer orders or groups by
+    # (label_changes: "safety_section", "effective_before_period"). In JSON only when set.
+    flags: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.method not in _METHODS:
@@ -82,7 +85,7 @@ class Claim:
             raise ValueError("alternatives are allowed only when method is 'mapped'")
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "text": self.text,
             "value": self.value,
             "method": self.method,
@@ -91,6 +94,9 @@ class Claim:
             "confidence_basis": self.confidence_basis,
             "alternatives": [a.to_json() for a in self.alternatives],
         }
+        if self.flags:
+            out["flags"] = list(self.flags)
+        return out
 
     @classmethod
     def from_json(cls, d: dict[str, Any]) -> Claim:
@@ -102,6 +108,7 @@ class Claim:
             confidence=d["confidence"],
             confidence_basis=d["confidence_basis"],
             alternatives=tuple(cls.from_json(a) for a in d.get("alternatives", ())),
+            flags=tuple(d.get("flags", ())),
         )
 
 

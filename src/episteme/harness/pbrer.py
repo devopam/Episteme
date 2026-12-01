@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Literal
 
-from episteme.config import LABEL_SAFETY_LOINC
 from episteme.reference._api import BASIS_PREFIX
 from episteme.reference.claims import Claim, Coverage, LookupResult
 from episteme.reference.lookups import FAERS_LABEL, LABEL_HISTORY_GAP
@@ -58,7 +57,11 @@ NO_SOURCE_BODY = SKELETON_PLACEHOLDER + "no public source is mapped to this sect
 
 _NEEDS_DATES = {"safety_actions", "faers_counts"}
 _HISTORY_STARTS = "history starts "
+_NOT_RUN = "not run:"
 _LABEL_HISTORY_DATASET = "dailymed_sections"
+# Section 4: the heading line above the US changes whose label took effect before the
+# reporting interval (listed apart from the changes in the interval).
+EARLY_HEADING = "US label changes effective before the reporting interval:"
 
 
 @dataclass(frozen=True)
@@ -88,8 +91,11 @@ def _merge(results: list[LookupResult]) -> LookupResult:
 
 def _no_history(changes: LookupResult, end: date) -> bool:
     """True when the ``label_changes`` result shows no history for the interval: no kept
-    DailyMed release, or a history that starts after the interval end."""
+    DailyMed release, a history that starts after the interval end, or a lookup that did
+    not run (``not run: ...``, the time budget)."""
     if _LABEL_HISTORY_DATASET in changes.coverage.missing:
+        return True
+    if any(n.startswith(_NOT_RUN) for n in changes.coverage.notes):
         return True
     for n in changes.coverage.notes:
         if n.startswith(_HISTORY_STARTS):
@@ -177,19 +183,28 @@ def _title_page(facts: PbrerFacts) -> str:
 
 
 def _section4_rank(c: Claim) -> int:
-    """0 safety-section change, 1 other US change, 2 EU revision, 3 current label section."""
+    """0 safety-section change in the interval, 1 other US change in the interval, 2 US
+    change effective before the interval, 3 EU revision, 4 current label section. By the
+    claim flags of label_changes (a W&P subsection is a safety section by its ancestor)."""
     if c.method != "computed":
-        return 3
+        return 4
     if c.provenance.jurisdiction == "EU":
+        return 3
+    if "effective_before_period" in c.flags:
         return 2
-    parts = (c.provenance.record_key or "").split("#")
-    return 0 if len(parts) > 1 and parts[1] in LABEL_SAFETY_LOINC else 1
+    return 0 if "safety_section" in c.flags else 1
 
 
 def _section4_lines(r: LookupResult) -> list[str]:
-    """Section 4: safety-section changes first, then other changes, then EU revisions, then
-    the current label sections, the basis line and the other notes and gaps."""
-    claims = sorted(r.claims, key=_section4_rank)  # stable: SQL order inside a rank
+    """Section 4: the safety-section changes in the interval, the other US changes in the
+    interval, the US changes effective before the interval (under ``EARLY_HEADING``), the
+    EU revisions, the current label sections, the basis line and the other notes and gaps."""
+    ranked = sorted((_section4_rank(c), i, c) for i, c in enumerate(r.claims))
+    lines: list[str] = []
+    for rank, _, c in ranked:  # stable: SQL order inside a rank
+        if rank == 2 and EARLY_HEADING not in lines:
+            lines.append(EARLY_HEADING)
+        lines.append(_claim_line(c))
     basis = [n for n in r.coverage.notes if n.startswith(BASIS_PREFIX)]
     rest = LookupResult(
         (),
@@ -199,7 +214,7 @@ def _section4_lines(r: LookupResult) -> list[str]:
             tuple(n for n in r.coverage.notes if n not in basis),
         ),
     )
-    return [_claim_line(c) for c in claims] + basis + gap_lines(rest)
+    return lines + basis + gap_lines(rest)
 
 
 def _body(section_id: str, mah_data: bool, result: LookupResult | None) -> str:
