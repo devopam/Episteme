@@ -26,12 +26,17 @@ inside each other: both hash the whole span. The pieces are joined with one spac
 then normalised, so a child in the middle of its parent leaves one space between the
 parent's text before and after it (also a zero-length child: it splits the parent's text
 at its offset, which adds one space there). The text is normalised (``normalise``:
-whitespace runs made one space, trimmed; case and punctuation kept). ``text_hash`` is
+whitespace runs made one space, trimmed; case and punctuation kept). When the text starts
+with the section's own heading, the heading's leading number (``5.3``) is left out, so a
+renumbered section keeps its hash. ``safety_loinc`` is the code of the nearest section
+that holds it (itself included) whose code is in ``LABEL_SAFETY_LOINC`` (NULL for none):
+a W&P subsection coded 42229-5 is a safety section. ``text_hash`` is
 the sha256 (hex) of that text in UTF-8, ``n_chars`` its length.
 The change rule: ``CHANGE_RULE``.
 
 **Identity.** ``(set_id, loinc_code, title_norm, occurrence)``: ``title_norm`` is the
-normalised title in lower case (``''`` for no title; ``title`` is then ``''`` too);
+normalised title without its leading numbering (``5.3``), in lower case (``''`` for no
+title; ``title`` is then ``''`` too);
 ``occurrence`` counts 1, 2, ... the sections of the label with the same code and
 ``title_norm`` in document order. Document order is ``(start_offset, end_offset``
 descending, ``loinc_code, title)``: ``label_section`` keeps no order for DailyMed.
@@ -69,7 +74,7 @@ from pathlib import Path
 from typing import Any
 
 from episteme import audit_trail
-from episteme.config import DAILYMED_DISCARDED_SET_IDS, get_settings
+from episteme.config import DAILYMED_DISCARDED_SET_IDS, LABEL_SAFETY_LOINC, get_settings
 from episteme.data.checkpoint_markers import (
     failed_marker_path,
     load_success_marker_path,
@@ -96,12 +101,18 @@ COLUMNS = (
     "occurrence",
     "text_hash",
     "n_chars",
+    "safety_loinc",
 )
 ID_PREFIX = "dailymed:"
 # At most this many causes are printed per kind of check.
 _CAUSES_LISTED = 20
 
 _WS_RE = re.compile(r"\s+")
+# Leading section numbering of a title ("5.3 ", "12. "): not part of the section identity.
+_NUMBERING_RE = re.compile(r"^\d+(\.\d+)*\.?\s*")
+# The characters trimmed from a UNII, in Python (label_row) and in SQL (the count check,
+# btrim(s.unii, UNII_TRIM)): the same set on both sides.
+UNII_TRIM = " \t\r\n"
 _RELEASE_ID_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MONTHLY_RE = re.compile(r"^dm_spl_monthly_update_([a-z]{3})(\d{4})\.zip$", re.IGNORECASE)
 _DAILY_RE = re.compile(r"^dm_spl_daily_update_(\d{2})(\d{2})(\d{4})\.zip$", re.IGNORECASE)
@@ -151,6 +162,13 @@ def own_spans(sections: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
     return out
 
 
+def title_norm(title: str | None) -> str:
+    """The title of a section as its identity: normalised, the leading numbering
+    (``5.3``, ``12.``) removed, lower case (``''`` for no title). A new subsection that
+    renumbers the ones after it then changes no identity."""
+    return _NUMBERING_RE.sub("", normalise(title)).lower()
+
+
 def _doc_order(sec: dict[str, Any]) -> tuple[int, int, str, str]:
     return (
         int(sec["start_offset"]),
@@ -164,25 +182,45 @@ def fingerprint(body_text: str, sections: list[dict]) -> list[dict]:
     """The fingerprint rows of one label, in document order. ``sections``: dicts with
     ``loinc_code``, ``title`` (may be None), ``start_offset``, ``end_offset`` (0-based,
     end-exclusive offsets into ``body_text``). Rows: ``loinc_code``, ``title``,
-    ``title_norm``, ``occurrence``, ``text_hash``, ``n_chars``."""
+    ``title_norm``, ``occurrence``, ``text_hash``, ``n_chars``, ``safety_loinc``.
+
+    ``safety_loinc``: the code of the nearest section that holds this one (itself
+    included) whose code is in ``LABEL_SAFETY_LOINC``, else None. A W&P or adverse
+    reactions subsection coded 42229-5 is then a safety section too."""
     ordered = sorted(sections, key=_doc_order)
-    spans = own_spans([(int(s["start_offset"]), int(s["end_offset"])) for s in ordered])
+    bounds = [(int(s["start_offset"]), int(s["end_offset"])) for s in ordered]
+    spans = own_spans(bounds)
+    safety = [
+        (i, s, e)
+        for i, (s, e) in enumerate(bounds)
+        if str(ordered[i]["loinc_code"]) in LABEL_SAFETY_LOINC
+    ]
     seen: Counter[tuple[str, str]] = Counter()
     rows: list[dict] = []
-    for sec, pieces in zip(ordered, spans, strict=True):
+    for idx, (sec, pieces) in enumerate(zip(ordered, spans, strict=True)):
         text = normalise(" ".join(body_text[a:b] for a, b in pieces))
         title = sec.get("title") or ""
-        title_norm = normalise(title).lower()
-        key = (str(sec["loinc_code"]), title_norm)
+        tnorm = title_norm(title)
+        # The heading's own number is not hashed either: a renumbered section is unchanged.
+        heading = normalise(title)
+        number = _NUMBERING_RE.match(heading)
+        if number and number.end() and text.startswith(heading):
+            text = text[number.end() :]
+        # Nearest holder: the smallest span; itself first, then document order.
+        s0, e0 = bounds[idx]
+        holders = [(e - s, i != idx, i) for i, s, e in safety if s <= s0 and e0 <= e]
+        safety_loinc = str(ordered[min(holders)[2]]["loinc_code"]) if holders else None
+        key = (str(sec["loinc_code"]), tnorm)
         seen[key] += 1
         rows.append(
             {
                 "loinc_code": key[0],
                 "title": title,
-                "title_norm": title_norm,
+                "title_norm": tnorm,
                 "occurrence": seen[key],
                 "text_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
                 "n_chars": len(text),
+                "safety_loinc": safety_loinc,
             }
         )
     return rows
@@ -260,7 +298,8 @@ def label_row(
     """The ``label_release`` row (``LABEL_COLUMNS`` order) of one loaded label: the distinct
     non-empty UNIIs, sorted (``[]`` for none)."""
     set_id, spl_version, eff = _label_head(article_id, version, effective_date)
-    clean = sorted({str(u).strip() for u in uniis if u is not None and str(u).strip()})
+    trimmed = (str(u).strip(UNII_TRIM) for u in uniis if u is not None)
+    clean = sorted({u for u in trimmed if u})
     return (release_id, set_id, spl_version, eff, clean)
 
 
@@ -292,6 +331,7 @@ def label_rows(
             r["occurrence"],
             r["text_hash"],
             r["n_chars"],
+            r["safety_loinc"],
         )
         for r in fingerprint(body_text, sections)
     ]
@@ -562,11 +602,11 @@ def snapshot(
                 )
                 expected_labels = int(cur.fetchone()[0])
                 cur.execute(
-                    "SELECT count(DISTINCT (s.article_id, btrim(s.unii))) "
+                    "SELECT count(DISTINCT (s.article_id, btrim(s.unii, %s))) "
                     "FROM episteme.label_substance s "
                     "JOIN episteme.articles a ON a.id = s.article_id AND a.source = %s "
-                    "WHERE coalesce(btrim(s.unii), '') <> ''",
-                    (SOURCE,),
+                    "WHERE coalesce(btrim(s.unii, %s), '') <> ''",
+                    (UNII_TRIM, SOURCE, UNII_TRIM),
                 )
                 expected_links = int(cur.fetchone()[0])
             written = labels = label_count = links = 0

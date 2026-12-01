@@ -4183,6 +4183,7 @@ CREATE TABLE IF NOT EXISTS episteme.label_section_release (
     occurrence     int  NOT NULL,
     text_hash      text NOT NULL,
     n_chars        int  NOT NULL,
+    safety_loinc   text,
     PRIMARY KEY (release_id, set_id, loinc_code, title_norm, occurrence)
 ) PARTITION BY LIST (release_id);
 -- A partitioned index: every partition the snapshot creates gets its own.

@@ -19,7 +19,10 @@
 -- (articles.source = 'dailymed') are written; the EU labels in label_section are not.
 --
 -- Section identity across releases: (set_id, loinc_code, title_norm, occurrence).
--- title_norm: the title lower-cased and whitespace-normalised ('' for no title).
+-- title_norm: the title whitespace-normalised, its leading numbering (5.3) removed,
+-- lower-cased ('' for no title). safety_loinc: the code of the nearest section holding
+-- this one (itself included) whose code is a safety code (config.LABEL_SAFETY_LOINC);
+-- NULL for none.
 -- occurrence: 1, 2, ... among the sections of the label with the same loinc_code and
 -- title_norm, in document order (start_offset, end_offset descending, loinc_code, title).
 --
@@ -44,6 +47,7 @@ CREATE TABLE IF NOT EXISTS episteme.label_section_release (
     occurrence     int  NOT NULL,
     text_hash      text NOT NULL,
     n_chars        int  NOT NULL,
+    safety_loinc   text,
     PRIMARY KEY (release_id, set_id, loinc_code, title_norm, occurrence)
 ) PARTITION BY LIST (release_id);
 -- A partitioned index: every partition the snapshot creates gets its own.

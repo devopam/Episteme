@@ -116,7 +116,7 @@ def test_occurrence_keeps_repeated_codes_stable():
     k2 = _keys(snap.fingerprint(two["body_text"], _sections(two)))
     assert {k[2] for k in k1 if k[0] == unclassified} == {1, 2}
     added = set(k2) - set(k1)
-    assert added == {("34067-9", "1 indications", 1)}
+    assert added == {("34067-9", "indications", 1)}
     assert set(k1) - set(k2) == set()
     assert all(k1[k] == k2[k] for k in k1)  # no false "changed"
 
@@ -147,7 +147,66 @@ def test_subsection_change_changes_only_child_hash():
     )
     assert set(before) == set(after)
     changed = {k for k in before if before[k] != after[k]}
-    assert changed == {("42229-5", "5.1 liver", 1)}
+    assert changed == {("42229-5", "liver", 1)}
+
+
+def _wp_label(children: list[tuple[str, str, str]], *, extra: list | None = None) -> list[dict]:
+    """Fingerprint rows of a label with a W&P section (43685-7) holding ``children``
+    (code, title, text) and, after it, the sections in ``extra``."""
+    parsed = spl.parse_spl(
+        spl_xml(
+            set_id("ab", 4),
+            sections=[
+                section(
+                    "43685-7",
+                    "5 WARNINGS AND PRECAUTIONS",
+                    ["General warning."],
+                    children=[section(c, t, [x]) for c, t, x in children],
+                ),
+                *(extra or []),
+            ],
+        )
+    )
+    return snap.fingerprint(parsed["body_text"], _sections(parsed))
+
+
+def test_subsection_of_a_safety_section_carries_the_safety_code():
+    rows = _wp_label(
+        [("42229-5", "5.3 Hepatotoxicity", "Liver text."), ("34084-4", "5.4 AR", "AR text.")],
+        extra=[section("34067-9", "1 INDICATIONS", ["Use it."])],
+    )
+    by_title = {r["title_norm"]: r for r in rows}
+    # Self included: the W&P section is its own nearest safety section.
+    assert by_title["warnings and precautions"]["safety_loinc"] == "43685-7"
+    # An unclassified subsection (42229-5) under W&P is a safety section.
+    assert by_title["hepatotoxicity"]["safety_loinc"] == "43685-7"
+    # The nearest safety ancestor wins (self, a safety code, before the parent).
+    assert by_title["ar"]["safety_loinc"] == "34084-4"
+    # Not under a safety section: NULL.
+    assert by_title["indications"]["safety_loinc"] is None
+
+
+def test_section_numbers_are_not_part_of_the_identity():
+    before = _keys(
+        _wp_label([("42229-5", "5.1 Liver", "Liver text."), ("42229-5", "5.2 Kidney", "K.")])
+    )
+    after = _keys(
+        _wp_label(
+            [
+                ("42229-5", "5.1 Heart", "Heart text."),
+                ("42229-5", "5.2 Liver", "Liver text."),
+                ("42229-5", "5.3 Kidney", "K."),
+            ]
+        )
+    )
+    # Inserting 5.1 renumbers Liver and Kidney: no removed/added pair for them.
+    assert set(before) - set(after) == set()
+    assert set(after) - set(before) == {("42229-5", "heart", 1)}
+    assert before[("42229-5", "liver", 1)] == after[("42229-5", "liver", 1)]
+    assert snap.title_norm("5.3. Hepatotoxicity") == "hepatotoxicity"
+    assert snap.title_norm("  12   CLINICAL  PHARMACOLOGY ") == "clinical pharmacology"
+    assert snap.title_norm("BOXED WARNING") == "boxed warning"
+    assert snap.title_norm(None) == ""
 
 
 def test_fingerprint_offsets_are_zero_based_end_exclusive():
@@ -245,6 +304,7 @@ def test_label_rows():
         3,
         "2024-01-15",
     )
+    assert (r["title"], r["title_norm"], r["safety_loinc"]) == ("1 USE", "use", None)
     # A label loaded before the effective date was kept: NULL, no error.
     assert snap.label_rows("2026-11-10", "dailymed:abc", 3, None, "Use it", secs)[0][3] is None
     assert snap.label_rows("2026-11-10", "dailymed:abc", 3, None, None, []) == []
@@ -268,6 +328,11 @@ def test_label_row():
         "2024-01-15",
     )
     assert r["uniis"] == ["U1", "U2"]
+    # Tabs and line ends are trimmed as the SQL count check trims them (btrim with
+    # UNII_TRIM): no false count refusal.
+    tabbed = snap.label_row("2026-11-10", "dailymed:abc", 3, None, ["\tU3\n", "\r\n"])
+    assert tabbed[4] == ["U3"]
+    assert snap.UNII_TRIM == " \t\r\n"
     # No link and no effective date: an empty array and NULL, no error.
     assert snap.label_row("2026-11-10", "dailymed:abc", 3, None, [])[3:] == (None, [])
     with pytest.raises(RuntimeError, match="no usable version"):
@@ -276,6 +341,13 @@ def test_label_row():
         snap.label_row("2026-11-10", "ema_epar:x", 1, None, [])
     with pytest.raises(RuntimeError, match="effective_date is not YYYY-MM-DD"):
         snap.label_row("2026-11-10", "dailymed:abc", 1, "2024", [])
+
+
+def test_unii_count_check_trims_like_python():
+    import inspect
+
+    src = inspect.getsource(snap.snapshot)
+    assert "btrim(s.unii, %s)" in src and "btrim(s.unii)" not in src
 
 
 def test_safety_loinc_list():
@@ -784,12 +856,24 @@ def test_snapshot_writes_partition_and_release(db, tmp_path, monkeypatch):
     assert len(rows) == expected
     assert {r[0] for r in rows} == set(sids)
     assert {(r[1], r[2], r[3]) for r in rows if r[0] == sids[0]} == {
-        ("34067-9", "1 indications", 1),
-        ("43685-7", "5 warnings and precautions", 1),
-        ("42229-5", "5.1 liver", 1),
+        ("34067-9", "indications", 1),
+        ("43685-7", "warnings and precautions", 1),
+        ("42229-5", "liver", 1),
         ("42229-5", "", 1),
         ("42229-5", "", 2),
     }
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT title_norm, safety_loinc FROM episteme.label_section_release "
+            "WHERE release_id = '2026-11-10' AND set_id = %s AND title_norm <> ''",
+            (sids[0],),
+        )
+        # The W&P subsection carries the code of its safety ancestor.
+        assert dict(cur.fetchall()) == {
+            "indications": None,
+            "warnings and precautions": "43685-7",
+            "liver": "43685-7",
+        }
     assert {(r[5], str(r[6])) for r in rows} == {(1, "2024-01-15")}
     # label_release: one row per label, with the UNIIs of its label_substance rows.
     labels = _label_partition_rows(db, "2026-11-10")

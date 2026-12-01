@@ -41,6 +41,7 @@ _COLUMNS = [
     ("occurrence", "int  NOT NULL"),
     ("text_hash", "text NOT NULL"),
     ("n_chars", "int  NOT NULL"),
+    ("safety_loinc", "text"),
 ]
 
 
