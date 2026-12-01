@@ -534,7 +534,13 @@ def row_from_xml(xml: bytes) -> tuple[dict[str, Any], list[dict[str, Any]], dict
         # Metadata of the label: the LOINC code of the document (human Rx / OTC label).
         # book_meta is the only metadata column that fits; it makes decide_extract_status
         # treat the row as a book row (never empty), so the status is set here.
-        "book_meta": json.dumps({"doc_type": parsed["doc_type"], "version": version}),
+        "book_meta": json.dumps(
+            {
+                "doc_type": parsed["doc_type"],
+                "version": version,
+                "effective_date": parsed["effective_date"],
+            }
+        ),
         "extract_status": "ok" if parsed["body_text"].strip() else "empty",
     }
     out = finalize_row(row)

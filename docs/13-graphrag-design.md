@@ -53,7 +53,8 @@ All functions are read-only (SELECT only) and take keyword arguments `tenant` an
 | `resolve_entity` | `reference/resolve.py` | `substance`, `substance_xref` | Exact UNII or exact normalised name gives `fetched`, confidence 1.0. A name shared by n substances gives `mapped`, confidence 1/n, the others as alternatives. No match gives no claim and `missing = ("substance",)` |
 | `approval_status` | `reference/lookups.py` | `fda_drugsfda`, `ema_medicines`, `ema_article57`, `ema_outside_eu` | Matches the family's names on `reg_record.substance_names` |
 | `safety_actions` | `reference/lookups.py` | `fda_enforcement`, `ema_referrals`, `ema_dhpc`, `ema_psusa` | Filtered on `event_date` in the interval |
-| `current_label` | `reference/lookups.py` | DailyMed (`label_section`, `label_substance`) | Claim value is the section title; record key `<article_id>#<loinc_code>`. Coverage note `change history not determinable`: the DailyMed extract keeps only the newest SPL version per `setId` |
+| `current_label` | `reference/lookups.py` | DailyMed (`label_section`, `label_substance`) | Claim value is the section title; record key `<article_id>#<loinc_code>`. Coverage note `change history not determinable`: the DailyMed extract keeps only the newest SPL version per `setId`. The note is dropped when `label_changes` has history for the interval (section 7) |
+| `label_changes` | `reference/lookups.py` | `label_section_release`, `label_release` (DailyMed), `reg_release`, `reg_record` (`ema_medicines`) | Changes of the moiety family's labels between the two kept DailyMed releases that bracket the period, and EU revision dates. One claim per changed, added or removed section or label; claim value is the change kind (`section_changed`, `section_added`, `section_removed`, `label_added`, `label_removed`, `version_only`, `processing_change`, `eu_revised`); the claim flags `safety_section` (the nearest safety ancestor of the section, stored by the snapshot) and `effective_before_period`; record key `dailymed:<set_id>#<loinc_code>#<title_norm>#<occurrence>` (EU: the product number); the basis note states the change rule. The Python lookup calls the internal function, which returns one jsonb envelope; `_api.envelope_to_result` maps it. Runbook section 5.22 |
 | `trials` | `reference/lookups.py` | `aact.intervention_substance`, `aact.studies` | Status, phase and results flag. **As built:** not filtered to the reporting interval |
 | `faers_counts` | `reference/lookups.py` | FAERS per-quarter tables | Method `computed`. Every claim text ends with `(US public spontaneous reports (FAERS))`. Quarters that overlap the interval are counted whole |
 | `literature` | `reference/literature.py` | `article_mesh`, `articles` | See section 6. **As built:** not filtered to the reporting interval |
@@ -78,6 +79,7 @@ Every row carries its provenance. Claim functions return `claim_row`: `kind` (`c
 | `safety_actions(p_substance_key bigint, p_from date, p_to date)` | claims | `regulatory` | `reg_record`: `fda_enforcement`, `ema_referrals`, `ema_dhpc`, `ema_psusa` |
 | `current_label(p_substance_key bigint)` | claims | `label` (200, 2000) | `label_substance`, `label_section`, `articles` (`dailymed`, `ema_epar`) |
 | `label_section_text(p_article_id text, p_section text)` | claims (the section text as value) | `label` | `label_section`, `article_body.body_text`; `p_section` is a code or a title |
+| `label_changes(p_substance_key bigint, p_from date, p_to date)` (migration 0020) | claims | `label_changes` (200, 2000) | `label_section_release`, `label_release`, `reg_release`, `reg_record` (`ema_medicines`); the complete function is `episteme_api_internal.label_changes` (one jsonb envelope), the public one delegates and caps |
 | `trials(p_substance_key bigint)` | claims | `trials` (200, 1000) | `aact_r<id>.intervention_substance`, `studies`, `_load_state` of the latest release |
 | `faers_counts(p_substance_key bigint, p_from date, p_to date)` | claims | `faers` (500, 5000) | `faers_moiety_quarter`, `faers_quarter_totals`, `faers_moiety_quarter_outcome`, `faers_event_quarter`, `faers_term` |
 | `literature_by_mesh(p_substance_key bigint, p_topic text, p_from_year int DEFAULT NULL, p_to_year int DEFAULT NULL)` | articles | `literature` (50, 500) | `article_mesh`, `mesh_tree`, `articles` |
@@ -202,7 +204,7 @@ The question is the same as in section 6.2: a reviewer asks in their own words, 
 |---|---|---|
 | 2 Worldwide marketing approval status | `approval_status` | Lookup |
 | 3 Actions taken for safety reasons | `safety_actions` | Lookup |
-| 4 Changes to reference safety information | `current_label`, with the history gap | Lookup and gap |
+| 4 Changes to reference safety information | `current_label`, `label_changes` (the interval as `p_from` and `p_to`). Safety-section changes in the interval first, then other US changes in the interval, the US changes effective before the interval (own heading), EU revisions, the current label sections, the basis line and the notes. The order uses the claim flags. The gap note of `current_label` stays only when no two kept releases bracket the interval | Lookup and gap |
 | 7 Clinical trial findings | `trials` (all sponsors; not interval-filtered; a fixed coverage note says so) | Lookup |
 | 9 Other clinical trials and sources | `faers_counts`, under the label `US public spontaneous reports (FAERS)` | Lookup, labelled public |
 | 11 Literature | `literature` (not interval-filtered; a fixed coverage note says so) | Retrieval with citation |
@@ -264,7 +266,7 @@ Two policy constants have no environment key: `CORPUS_EXCLUDED_SOURCES` and `LOO
 - **Single store of PMC text:** move `fts_doc` and the PMC full-text index to the passages, replace the PMC `text` by a view or function, change the corpus and graph readers, then null out `body_text` and REPACK.
 - **Narrower terms by default** in the passage search, if measurement shows that the recall gain is worth the cost.
 - **More passage sources:** Europe PMC manuscripts (JATS), Bookshelf, preprints, DailyMed and EPAR label sections, OpenAlex abstracts.
-- **Label history store** (programme project 2), so section 4 can report changes, not only the current label.
+- **Label history** (built 2026-11-30, runbook section 5.22): section 4 reports US section changes from fingerprints per DailyMed release, with no old text. Later: EU section-level history, when a routine download of EU product information exists (today the EU rows give the revision date only); the manual move of old releases to an archive disk. Not planned: the old wording of a changed section.
 - **Regional ICSR rules** (FDA, EU) and an optional XSD step.
 - **Other document types** after PBRER, one at a time: CSR, PLPS, ICF, DSUR, IB, patient narrative, eCRF, GRD. The owner chooses the order.
 - **Research, later.** Ideas of the uploaded draft such as a fast "System 1" answer mode ("Mode 2") are research items only. This design makes no claim about their performance.
@@ -278,3 +280,5 @@ Two policy constants have no environment key: `CORPUS_EXCLUDED_SOURCES` and `LOO
 | v3 | 2026-11-25 | Section 6.2 as built: question to standard terms (migration 0018, `match_terms`, `suggest_terms`, `search_terms`, the `question_mcp` server); three rows in the 3.2 table |
 | v4 | 2026-11-26 | Section 6.2: the term-model decision (keep MedCPT) with the comparison result |
 | v5 | 2026-11-27 | Section 6.3: passage search with context as built (migration 0019, `pg_textsearch` BM25, cross-encoder re-rank, `search_passages`); section 6.2: the vector-index policy, the pg_turbovec trial and the correction on TurboQuant on PostgreSQL 19; section 12: later phases of the passage search |
+| v6 | 2026-11-30 | Label change history as built: the `label_changes` lookup (migration 0020, `dailymed snapshot`); section 7 row 4; section 12 |
+| v7 | 2026-12-01 | Label change history, final review: `processing_change`, claim flags, section 4 order with the early changes apart |

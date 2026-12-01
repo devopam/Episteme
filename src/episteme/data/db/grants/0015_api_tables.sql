@@ -49,12 +49,13 @@ $$;
 -- ---------------------------------------------------------------------------
 -- The owner's SELECT on episteme: exactly the relations below
 -- ---------------------------------------------------------------------------
--- c_read: every relation that a function body of the API migrations (0015 to 0019) reads
+-- c_read: every relation that a function body of the API migrations (0015 to 0020) reads
 -- (FROM/JOIN episteme.<name>, including the dynamic SQL); a test derives the same list
 -- from the migration. Partitioned tables need the grant on the parent only: a query
 -- through the parent does not check the partitions' privileges, and no function names a
--- partition. code_current is a view (owner's rights, migration 0013), so the grant on the
--- view is enough.
+-- partition (label_section_release, label_release: the partitions that the DailyMed
+-- snapshot creates later need no grant). code_current is a view (owner's rights, migration 0013), so the
+-- grant on the view is enough.
 -- c_faers_acl: the FAERS loader swaps faers_report and the signal tables by generation
 -- and refuses a swap when a signal table's privileges differ from faers_report's
 -- (faers.generation._check_access); the new tables copy the live grants
@@ -70,8 +71,9 @@ DECLARE
         'article_passage', 'articles',
         'code_current', 'faers_event_quarter', 'faers_moiety_quarter',
         'faers_moiety_quarter_outcome', 'faers_quarter_totals', 'faers_term',
-        'label_section', 'label_substance', 'mesh_qualifier', 'mesh_term',
-        'mesh_term_vec', 'mesh_tree', 'reg_record', 'reg_release', 'substance', 'substance_xref'];
+        'label_release', 'label_section', 'label_section_release', 'label_substance',
+        'mesh_qualifier', 'mesh_term', 'mesh_term_vec', 'mesh_tree', 'reg_record',
+        'reg_release', 'substance', 'substance_xref'];
     c_faers_acl constant text[] := ARRAY[
         'faers_report', 'faers_pair_quarter', 'faers_event_quarter', 'faers_quarter_totals',
         'faers_batch_coverage', 'faers_batch_quarter', 'faers_moiety_quarter',

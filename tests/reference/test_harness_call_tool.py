@@ -21,3 +21,12 @@ def test_make_call_tool_resolve_and_date_range_tool(ref_db):
         assert isinstance(got, LookupResult)
     lit = call("literature", {"substance_key": key, "topic": None})
     assert isinstance(lit, LookupResult)
+
+
+def test_make_call_tool_label_changes(ref_db):
+    call = make_call_tool(ref_db, tenant="t", caller="test")
+    key = int(call("resolve_entity", {"text": "metformin"}).claims[0].value)
+    got = call(
+        "label_changes", {"substance_key": key, "from_date": "2025-01-01", "to_date": "2025-12-31"}
+    )
+    assert isinstance(got, LookupResult)

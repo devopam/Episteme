@@ -48,6 +48,7 @@ def test_api_limits_defaults(clean):
         "passages_per_article": (3, 10),
         "max_articles": (20, 100),
         "narrower_max": (50, 200),
+        "label_changes": (200, 2000),
     }
 
 

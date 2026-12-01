@@ -163,6 +163,7 @@ def test_internal_functions_listed():
         "graph_neighbours",
         "search_text",
         "lookup_code",
+        "label_changes",
     }
 
 

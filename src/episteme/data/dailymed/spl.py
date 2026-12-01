@@ -9,7 +9,7 @@ expansion, no external entities, no DTD fetch). It returns:
   zip is the ``setId``.
 - ``doc_type``: the LOINC code of the document (``34391-3`` human Rx label,
   ``34390-5`` human OTC label), ``title`` (markup removed, ``None`` if the label has no
-  title) and ``effective_year``.
+  title) and ``effective_year`` and ``effective_date`` (YYYY-MM-DD or None).
 - ``body_text``: the text of every section of the label, in document order, joined
   with a blank line (``"\\n\\n"``).
 - ``sections``: one dict per section that has a LOINC code and some text:
@@ -33,6 +33,7 @@ other text of the section.
 
 from __future__ import annotations
 
+import datetime
 import re
 from typing import Any
 
@@ -293,6 +294,14 @@ def parse_spl(xml: bytes) -> dict[str, Any]:
     year = None
     if eff is not None and re.match(r"^\d{4}", eff.get("value") or ""):
         year = int(str(eff.get("value"))[:4])
+    effective_date = None
+    if eff is not None:
+        m = re.match(r"^(\d{4})(\d{2})(\d{2})", eff.get("value") or "")
+        if m:
+            try:
+                effective_date = datetime.date(*(int(g) for g in m.groups())).isoformat()
+            except ValueError:
+                effective_date = None
 
     body = _Body()
     entries: list[dict[str, Any]] = []
@@ -317,6 +326,7 @@ def parse_spl(xml: bytes) -> dict[str, Any]:
         "doc_type": doc_type,
         "title": _one_line(title_el) if title_el is not None else None,
         "effective_year": year,
+        "effective_date": effective_date,
         "body_text": body_text,
         "sections": sections,
         "uniis": uniis,

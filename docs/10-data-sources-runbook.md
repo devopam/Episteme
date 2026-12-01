@@ -212,8 +212,9 @@ Migrations live in `src/episteme/data/db/migrations/`. `scripts/data/db/migrate_
 | `0017_api_no_timeouts.sql` | Second performance follow-up of the SQL lookup API: no call may pass the reader timeout. Replaces `episteme_api_internal.literature_by_mesh` and `search_text`; adds the helper `literature_topic_keep`; creates the table `episteme.mesh_qualifier` (the MeSH qualifier names); seeds the result limits `literature_topic_scan`, `literature_topic_chunk`, `time_budget_ms` and `search_work_mem_mb`; sets `search_rank_chars` to 2000 where the row still holds the 0016 seed | Idempotent, one transaction. Light. Apply it to `episteme_test`, then to `episteme`. Run the roles file as superuser after it (section 5.19.1, step 13.2): no other step re-runs it, and the new helper `literature_topic_keep` stays owned by `episteme_sys_admin` until it runs. Then run `python -m episteme.reference.api_settings sync` at once, on each database. Until the sync runs, topic calls fail with `permission denied for table mesh_qualifier`: the grants file adds `mesh_qualifier` to the read list of the API owner. Then run `run_pipeline.sh mesh graph` on `episteme` to fill `mesh_qualifier` (section 5.19.1, step 13.4) |
 | `0018_question_terms.sql` | Question to MeSH terms: the tables `episteme.mesh_term` (MeSH descriptor names and entry terms) and `episteme.mesh_term_vec` (MedCPT vectors, `halfvec(768)`, HNSW index `mesh_term_vec_hnsw_idx`); the helper `term_norm`; the functions `match_terms`, `suggest_terms` and `search_terms`; seeds the result limits `match_ngram_max`, `suggest` and `suggest_ef_search` | Needs the `vector` extension (pgvector 0.8.7) in the database: the file stops with `0018 needs the vector extension` otherwise. Idempotent, one transaction. Light: the tables are empty until `mesh graph` and `mesh embed` fill them. Apply it to `episteme_test`, then to `episteme`. Then run the roles file as superuser, then `api_settings sync` (section 5.20.1) |
 | `0019_passages.sql` | Passage search: the table `episteme.article_passage`; the helpers `abstract_doc`, `descriptor_term_queries`, `descriptor_tsquery` and `bm25_chunks`; the functions `episteme_api.search_passages` and `article_passages`; a new `search_terms` (the `terms used` note has no space before `;` when a descriptor has no name row); seeds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max` | Needs the `pg_textsearch` extension in the preload list and in the database: the file stops with `0019 needs the pg_textsearch extension` otherwise (section 5.21.2). Idempotent, one transaction. Light: the table is empty until `pmc passages` fills it. Apply it alone, not in the loop below, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.21.3). The BM25 indexes are operator steps (section 5.21.5) |
+| `0020_label_history.sql` | Label change history: the partitioned tables `episteme.label_section_release` (section fingerprints per DailyMed release) and `episteme.label_release` (one row per label per release); the helper `episteme_api_internal.dmy_date`; the functions `episteme_api_internal.label_changes` (complete) and `episteme_api.label_changes` (capped); seeds the result limit `label_changes` | Idempotent, one transaction. Light: both tables are empty until the first `dailymed snapshot`. Apply it alone, as `episteme_sys_admin`, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.22.1) |
 
-Because `migrate_database.sh` dies at 0001 and never reaches 0002 to 0018, apply those seventeen directly (0004 with no load running, see the table). Apply 0019 alone, after pg_textsearch is installed (section 5.21). All are idempotent (safe to re-run); applied this way they are **not tracked** in `episteme._migrations` (see the header of each file and docs/08 section 9). Use `episteme_sys_admin`, never `episteme_app`:
+Because `migrate_database.sh` dies at 0001 and never reaches 0002 to 0018, apply those seventeen directly (0004 with no load running, see the table). Apply 0019 alone, after pg_textsearch is installed (section 5.21). Apply 0020 alone (section 5.22). All are idempotent (safe to re-run); applied this way they are **not tracked** in `episteme._migrations` (see the header of each file and docs/08 section 9). Use `episteme_sys_admin`, never `episteme_app`:
 
 ```bash
 PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; for f in 0002_container_and_book_parts 0003_mesh_hierarchy 0004_articles_load_indexes 0005_bulk_index_state 0006_pubmed_graph 0007_pubmed_partition 0008_pmc_bookshelf_default_partition 0009_apollo_pubchem_partitions 0010_regulatory_sources 0011_label_section_ordinal 0012_openalex_partitions 0013_reference_codes 0014_article_text_virtual 0015_api_layer 0016_api_perf 0017_api_no_timeouts 0018_question_terms; do PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -v ON_ERROR_STOP=1 -q -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -f "src/episteme/data/db/migrations/$f.sql" || exit 1; done; echo migrations-applied'
@@ -1493,6 +1494,7 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh dailymed load
 - **Failure names.** `<processed>/_ops/dailymed/failed_inputs.json` holds the count (`failed_inputs`, which the gate reads) and `failed_files`: one `{file, error}` per failure, sorted by file. A label is named by its input key (`<outer zip>__<member path>`), a held or failed bucket by its bucket key (`dailymed_bXX`). Never an absolute path. The scan and each bucket list at most 100 labels; the count stays complete.
 - **Accepted failures: 6 rejected setIds.** The full extract of 2026-11-10 rejected 6 labels with `setId is missing or not a UUID`. The owner decided (2026-11-17) to discard them. They were never loaded, so no row is deleted. Do not retry them and do not fix them by hand. A later run lists them by name in `failed_files`; they are expected there.
 - **Gate.** `dailymed` is gated for `extract` and `load` (section 4.9).
+- **Label history.** After every good load, run `run_pipeline.sh dailymed snapshot` (section 5.22). The extract now keeps the SPL `effective_date` in `book_meta`.
 
 ### 5.9 EMA feeds (`ema`)
 
@@ -2079,7 +2081,7 @@ PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scr
 PGDATABASE=episteme_test .venv/Scripts/python.exe -m episteme.reference.api_settings sync
 ```
 
-   Expect `api_settings sync: <n> sources, 20 limits` (`25 limits` once migration 0019 is applied: it adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`). 0018 adds the families `match_ngram_max` (8, 8), `suggest` (10, 50) and `suggest_ef_search` (200, 200). The sync also applies the reads of the owner role: the grants file adds `mesh_term` and `mesh_term_vec`.
+   Expect `api_settings sync: <n> sources, 20 limits` (`25 limits` once migration 0019 is applied: it adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`; `26 limits` once migration 0020 is applied: it adds `label_changes`). 0018 adds the families `match_ngram_max` (8, 8), `suggest` (10, 50) and `suggest_ef_search` (200, 200). The sync also applies the reads of the owner role: the grants file adds `mesh_term` and `mesh_term_vec`.
 
 #### 5.20.2 Model download (once)
 
@@ -2387,6 +2389,129 @@ Why 10 and 256: the cross-encoder runs at 2.0 pairs/s at 512 tokens, 2.9 at 256 
 - The reader MCPg instance can call `episteme_api.search_passages` and `article_passages` directly. It has no re-rank and no confirmation: the result is in BM25 order.
 - Full context: `article_passages(article_id)` returns the whole article in reading order with the section path of each passage.
 
+### 5.22 Label change history (migration 0020, `dailymed snapshot`, `label_changes`)
+
+PBRER section 4 must name the label sections that changed in the reporting interval. The DailyMed tables keep only the newest label per `setId`. The snapshot step keeps a light history from now on: one fingerprint (a sha256) per label section, per DailyMed release. No section text is kept. Design: `docs/superpowers/specs/2026-11-30-label-history-design.md`. As built: `docs/13-graphrag-design.md` sections 3.2 and 7.
+
+Parts:
+
+- **Tables** (migration 0020): `episteme.label_section_release` (one row per section per release) and `episteme.label_release` (one row per label per release: SPL version, effective date, UNIIs). Both are list-partitioned by release. The partitions are `label_section_release_<yyyymmdd>` and `label_release_<yyyymmdd>`.
+- **Step:** `dailymed snapshot` (`python -m episteme.data.dailymed.snapshot`). It is a heavy stage: it takes the heavy lock.
+- **Functions** (migration 0020): `episteme_api_internal.label_changes` (complete; the Python lookup calls it) and `episteme_api.label_changes(p_substance_key, p_from, p_to)` (public, capped). Helper: `episteme_api_internal.dmy_date`.
+- **Result limit:** family `label_changes`, default 200, maximum 2000 (`EPISTEME_API_LIMIT_LABEL_CHANGES`).
+
+#### 5.22.1 Migration 0020
+
+1. Confirm `server_version` is `19.x` (section 2.2).
+2. Apply `0020_label_history` alone, as `episteme_sys_admin`, the way section 5.21.3 does for 0019. It is not part of the section 2.3 loop. It is idempotent and light.
+3. Run the roles file `grants/0015_api_roles.sql` as superuser. The reader can execute the new public function only after it.
+4. Run `python -m episteme.reference.api_settings sync` on `episteme_test`. Expect `26 limits`: 0020 adds `label_changes`.
+5. Run the same sync on `episteme`. The API owner reads `label_section_release` and `label_release` only after the sync.
+
+#### 5.22.2 The first snapshot
+
+History starts with the first snapshot. Changes before it are not determinable.
+
+Labels that were loaded before this change have no `effective_date` in `book_meta` until a new extract and load rewrites them. Their rows keep `effective_date` NULL. A changed row of such a label has no `effective before the period` flag.
+
+1. Run the DailyMed load first (section 5.8). The snapshot refuses an incomplete load.
+2. Set `EPISTEME_RAW_ROOT` (for example `D:/episteme/01_raw`) and, if needed, `EPISTEME_PROCESSED_ROOT` (default `./02_processed`). The step reads the raw zips and the extract and load records of the processed root.
+3. Run the snapshot through the pipeline wrapper. The wrapper loads `.env`, needs `EPISTEME_ACTOR` and takes the heavy lock. The step finds the release id itself (the rule is in section 5.22.3):
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh dailymed snapshot
+```
+
+4. Give `--release-id YYYY-MM-DD` only when the step stops with `the release date cannot be read from the name; use --release-id` (a zip with no date in its name). Then use the date of the newest raw input that the load used.
+5. The open item "dailymed bad zip" (a DailyMed zip that the extract could not read) can make the first completeness check refuse: the cause names the failed input. Fix it and load again. If the cause is known and accepted, run `PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh dailymed snapshot --force --reason "<why>"`. This writes a `force_override` audit row with the causes in the same transaction. The labels that the failed input holds are missing from this release, and the next release shows them as added.
+6. Expect the last line `done release_id=<date> partition=label_section_release_<yyyymmdd> rows=<n> labels=<n> replaced=False`. `rows` equals the number of DailyMed rows in `label_section`. `labels` equals the number of DailyMed labels.
+7. Check `SELECT release_id, rows, status, is_latest FROM episteme.reg_release WHERE dataset = 'dailymed_sections'`. Expect one row with `loaded` and `is_latest` true.
+8. The step runs `ANALYZE` on the two new partitions after the commit. Run `ANALYZE` by hand only if it prints `WARNING: ANALYZE ... failed`.
+9. Do the same on `episteme` (without `PGDATABASE=episteme_test`).
+
+Size per release: about 0.35 GB for the sections, plus a small label table (about 140,000 rows). These are estimates from the design. Record the real size after the first run.
+
+#### 5.22.3 After every DailyMed load
+
+Run this after every DailyMed load, monthly or daily:
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh dailymed snapshot
+```
+
+The step needs no argument. It does this:
+
+- It connects as the table owner (`episteme_sys_admin`, password key `EPISTEME_SYS_ADMIN_PASSWORD`). `ATTACH PARTITION` and `TRUNCATE` need that role.
+- It takes the release id from the raw zips that the extract reads. A monthly zip `dm_spl_monthly_update_<mon><yyyy>.zip` dates to the last day of that month. A daily zip `dm_spl_daily_update_<mmddyyyy>.zip` dates to its own date. A full release zip `dm_spl_release_*` has no date in its name, so it dates to its file modification time (UTC date), which is the download date. The release id is the newest of these dates. A zip with no date in its name (a weekly update) stops the run: give `--release-id`.
+- It writes the two partitions, the `reg_release` row (`dataset = 'dailymed_sections'`, `status = 'loaded'`, `is_latest` true for the newest only) and a `load_commit` audit row in one transaction.
+- A re-run for the same release id replaces that partition only. When a newer release is kept, a re-run is refused: reports may cite the snapshot that it would replace. `--force --reason` overrides it (audited); the newer release stays `is_latest`.
+- It reads in one `REPEATABLE READ` transaction, in pages of `EPISTEME_DAILYMED_SNAPSHOT_BATCH_LABELS` labels (default 1000).
+- **Locks.** A new release partition is first a standalone table. The step fills it and then attaches it (`ATTACH PARTITION`) at the end of the same transaction. The attach takes `SHARE UPDATE EXCLUSIVE` on the parent table, so `label_changes` calls go on during the whole run. A re-run of an existing release empties its partition (`TRUNCATE`) and fills it again: calls that read that release wait until the commit.
+
+**Refusals.** Each refusal exits 1 and prints the cause. Nothing is written.
+
+| Refusal | What to do |
+|---|---|
+| The release id is older than the newest kept release, and it is not kept | No override. Snapshots are taken in load order. Check the release id |
+| A re-run of a kept release while a newer release is kept | Reports may cite the old snapshot. Re-run it only with a reason: `run_pipeline.sh dailymed snapshot --release-id <date> --force --reason "<why>"` (a `force_override` row) |
+| The last extract or load is incomplete: a failed or held bucket or part, a failed label that is not an accepted discarded setId, a staging shard with no load marker, parts that wait to be retired, or a raw zip newer than the last extract | Fix the cause and load again. Or run `run_pipeline.sh dailymed snapshot --force --reason "<why>"` (audited: a `force_override` row in the same transaction). A partial load shows its missing labels as removed, so use `--force` only with a reason you can defend |
+| A label has no usable `version`, or its `effective_date` is not `YYYY-MM-DD` | Check the label named in the message |
+| A count check fails (rows or UNIIs written differ from the rows read) | The transaction rolls back. Run the step again. Report a repeat |
+
+The 6 setIds that the owner discarded (section 5.8) never count as an incomplete load.
+
+#### 5.22.4 Safety sections
+
+`label_changes` marks a change in a safety section (`safety_section`). A subsection is a safety section when the nearest section that holds it (itself included) has a safety code: a warnings and precautions subsection such as `5.3 Hepatotoxicity` is coded `42229-5`, and it is a safety section because of its parent `43685-7`. The snapshot stores that code in `label_section_release.safety_loinc`. The list is `LABEL_SAFETY_LOINC` in `src/episteme/config.py` (a policy, no environment key):
+
+| Code | Section |
+|---|---|
+| `34066-1` | Boxed warning |
+| `34070-3` | Contraindications |
+| `43685-7` | Warnings and precautions |
+| `34071-1` | Warnings |
+| `42232-9` | Precautions |
+| `34084-4` | Adverse reactions |
+| `34073-7` | Drug interactions |
+| `43684-0` | Use in specific populations |
+
+Confirm each code against the loaded data once. Run this query:
+
+```sql
+SELECT loinc_code, count(*), min(title)
+FROM episteme.label_section
+WHERE article_id LIKE 'dailymed:%'
+  AND loinc_code IN ('34066-1','34070-3','43685-7','34071-1','42232-9','34084-4','34073-7','43684-0')
+GROUP BY 1;
+```
+
+Expect eight rows. A code with no rows means that the list does not match the data. Report it before the first report.
+
+#### 5.22.5 The next DailyMed extract
+
+The sample gate hash of `dailymed` covers the import closure of the extract. `spl.py` and `extract_dailymed.py` changed (the SPL `effective_date`), so the old pass is not valid. The next DailyMed `extract` needs a new `--sample` pass (section 4.9):
+
+```bash
+PGDATABASE_SECONDARY=episteme_test bash scripts/data/run_pipeline.sh dailymed extract --sample
+```
+
+Then run the full extract and load (section 5.8), then the snapshot (section 5.22.3). Labels that this load rewrites get their `effective_date`.
+
+#### 5.22.6 How `label_changes` works
+
+- **Releases.** The base release is the newest kept release on or before `p_from`. The end release is the newest kept release on or before `p_to`. If no kept release is on or before `p_from`, the base is the first kept release and the note is `history starts <date>; changes before it are not determinable`. If no kept release is on or before `p_to`, there is no US comparison and the note is `US: no release on or before <p_to>`. If base and end are the same release, the note is `one release only in the period` and no US rows come back. If the end release is older than `p_to`, the note is `changes after <end> up to <p_to> are not covered` (also with one release). If the newest kept release is older than `p_to`, the note is `history ends <date>`.
+- **Change rule** (stated in every result): `changed = different sha256 of the whitespace-normalised section text, its own heading number left out`. Whitespace runs become one space, the text is trimmed, case and punctuation stay. When the text starts with the section's own heading, the heading's leading number (`5.3`) is not hashed. The hash covers the section's own text: its span without the spans of its child sections. A change in a subsection is reported once, at that subsection.
+- **Section identity:** `(set_id, loinc_code, title_norm, occurrence)`. `title_norm` is the whitespace-normalised title without its leading number (`5.3`), in lower case. The hash leaves out the number of the section's own heading too. A new subsection that renumbers the later ones therefore gives one added row only, not removed and added pairs or changed rows. `occurrence` counts 1, 2, ... among the sections of the label with the same code and `title_norm`, in document order. One inserted section does not move the later ones.
+- **Rows.** One row per changed, added or removed section, and per added or removed label. A label whose SPL version changed with no section text change is reported as `version_only`. A section hash that differs while the SPL version is the same is `processing_change`, with the note `SPL version unchanged: processing change`: the label was not revised, the fingerprint changed (for example after a change of the parser). A row whose new version took effect before `p_from` has the flag `effective before the period`. A label with no `effective_date` has no flag. The row text names the product (the stored label title) and the set id.
+- **Labels per release.** `label_release` keeps which labels and substances each release held, so a label that a later load dropped is reported as removed.
+- **Net changes.** The result states: `net changes between two releases; a change made and undone between them is not visible`.
+- **EU rows.** The lookup reads the EMA medicines releases (`ema_medicines`) that bracket the period. If no EMA release is on or before `p_from`, the base is the first one and the note is `EU history starts <release>`. If no EMA release is on or before `p_to`, there is no EU comparison and the note is `EU: no release on or before <p_to>`. The row text ends with the match: `matched by EPAR` or `matched by name`. Their dates are text in the form `DD/MM/YYYY`. One row per product whose `revision_number` or `last_updated_date` differs between the two releases, or whose `last_updated_date` falls in the period. A product that is new in the end release counts as revised. Each EU row has the note `EU: revision date only; no section-level history`. EU rows are shown also when only one US release lies in the period.
+- **Budget.** The time budget of section 5.19 applies. There is no partial result: a call that runs out of budget gives no rows and a note.
+
+Rollback of one release: as `episteme_sys_admin`, run `DROP TABLE episteme.label_section_release_<yyyymmdd>, episteme.label_release_<yyyymmdd>` and delete the matching `reg_release` row. Do this only for the newest release.
+
+PBRER section 4 lists, in this order: the safety-section changes in the interval, the other US changes in the interval, the US changes effective before the interval (under their own heading), the EU revisions, the current label sections, the basis line and the notes.
+
 ---
 
 ## 8. Ops cadence
@@ -2430,3 +2555,4 @@ Upstream cadence per source is in `docs/12-source-inventory.md`. Suggested rhyth
 | v9 | 2026-11-24 | Migration 0017 (API no timeouts): migration table row, rollout step 13, `ANALYZE` after each index swap (5.19.5), 17 limit families; sections 2.3 (table row and apply loop), 5.19.1 and 5.19.5 updated |
 | v10 | 2026-11-25 | Section 5.20: question to standard terms (migration 0018, model download, `mesh graph` and `mesh embed`, MCP client configuration, acceptance); section 2.3 table row and apply loop to 0018; new keys in 1.2 |
 | v11 | 2026-11-27 | Section 5.21: passage search (migration 0019, pg_textsearch build and install on Windows, BM25 index builds, cross-encoder download, acceptance, settings); section 2.3 table row for 0019; new keys in 1.2 |
+| v12 | 2026-11-30 | Section 5.22: label change history (migration 0020, `dailymed snapshot`, first snapshot, refusals, safety LOINC codes, new `--sample` pass); section 2.3 table row for 0020; section 5.8 pointer |

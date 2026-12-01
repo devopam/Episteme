@@ -1,4 +1,5 @@
 import json
+from datetime import date
 
 from episteme.harness import loop
 from episteme.harness.pbrer import SECTION_SOURCES
@@ -43,6 +44,18 @@ def test_tools_cover_resolve_and_section_lookups():
     for t in loop.TOOLS:
         props = t["function"]["parameters"]["properties"]
         assert "tenant" not in props and "caller" not in props
+
+
+def test_tool_registered_with_schema():
+    tool = next(t["function"] for t in loop.TOOLS if t["function"]["name"] == "label_changes")
+    assert tool["description"] == (
+        "Label changes between two kept releases (US sections, EU revision dates)."
+    )
+    assert list(tool["parameters"]["properties"]) == ["substance_key", "from_date", "to_date"]
+    assert tool["parameters"]["required"] == ["substance_key", "from_date", "to_date"]
+    assert loop._convert(
+        "label_changes", {"substance_key": "7", "from_date": "2025-01-01", "to_date": "2025-12-31"}
+    ) == [7, date(2025, 1, 1), date(2025, 12, 31)]
 
 
 def test_loop_runs_tool_calls_and_returns_answer():

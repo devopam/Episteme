@@ -40,6 +40,7 @@ _PARAMS: dict[str, dict[str, Any]] = {
     "approval_status": {"substance_key": _INT},
     "safety_actions": {"substance_key": _INT, "start": _DATE, "end": _DATE},
     "current_label": {"substance_key": _INT},
+    "label_changes": {"substance_key": _INT, "from_date": _DATE, "to_date": _DATE},
     "trials": {"substance_key": _INT},
     "faers_counts": {"substance_key": _INT, "start": _DATE, "end": _DATE},
     "literature": {
@@ -53,6 +54,7 @@ _DOC = {
     "approval_status": "Marketing authorisation status from FDA and EMA records.",
     "safety_actions": "Recalls, referrals, DHPCs and PSUSA outcomes in a date range.",
     "current_label": "Current US label sections.",
+    "label_changes": "Label changes between two kept releases (US sections, EU revision dates).",
     "trials": "Registered trials of the substance.",
     "faers_counts": "FAERS report counts in a date range.",
     "literature": "Literature records for the substance.",
