@@ -49,6 +49,7 @@ def test_api_limits_defaults(clean):
         "max_articles": (20, 100),
         "narrower_max": (50, 200),
         "label_changes": (200, 2000),
+        "candidate_articles": (500, 5000),
     }
 
 

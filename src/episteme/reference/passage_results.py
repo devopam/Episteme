@@ -17,6 +17,9 @@ Rules (spec 6.3, owner decisions 2026-11-27 and 2026-11-30):
   passages keep their positional order, at most ``passages_per_article`` of them.
 * At most ``max_articles`` articles in all.
 
+Each article carries the ``basis`` of its row (migration 0021: {descriptor UI: ``mesh``,
+``text`` or ``mesh+text``}, the same on every row of one article).
+
 Each passage states the score that placed it (``score``, ``scored_by``: ``cross_encoder``
 or ``bm25``), its ``weight``, its raw ``bm25_score`` and its raw
 ``cross_encoder_score`` (None when it was not scored).
@@ -44,6 +47,7 @@ ARTICLE_KEYS = (
     "year",
     "license",
     "tier",
+    "basis",
 )
 PASSAGE_KEYS = ("section_path", "kind", "text", "ord")
 

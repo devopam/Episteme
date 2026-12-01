@@ -3314,8 +3314,9 @@ $$;
 -- -----------------------------------------------------------------------------
 -- Passage search (migration 0019): article_passage, abstract_doc, descriptor_tsquery,
 -- descriptor_term_queries, bm25_chunks, article_meta, search_passages, article_passages
--- (search_terms above carries the 0019 body). The BM25 indexes need pg_textsearch and are built by the operator
--- (bm25_index); without them search_passages notes 'missing index: <name>'.
+-- (search_terms above carries the 0019 body; search_passages here carries the 0021
+-- body). The BM25 indexes need pg_textsearch and are built by the operator (bm25_index);
+-- without them search_passages notes 'missing index: <name>'.
 -- -----------------------------------------------------------------------------
 -- Passages of an article, in reading order (the `pmc passages` stage fills it from the
 -- JATS XML). section_path: the section titles joined with ' > ' ('Abstract' for the
@@ -3537,9 +3538,9 @@ BEGIN
 END
 $$;
 
--- search_passages: passages on confirmed MeSH descriptors, BM25 order, two strict tiers
--- (spec 6.3; owner decisions Q2 a, Q3). Repeatable, never partial. Returns one jsonb
--- object {rows, notes, provenance}.
+-- search_passages: passages on confirmed MeSH descriptors, articles first, BM25 order,
+-- two strict tiers (spec 2026-12-01 section 2; owner decisions Q2 a, Q3). Repeatable,
+-- never partial. Returns one jsonb object {rows, notes, provenance}.
 --   * Descriptors: p_descriptor_uis NULL, or with no value that is not NULL or empty:
 --     note 'no descriptors given'. More than 20 entries (raw array): note 'at most 20
 --     descriptors per search'. Nothing else then. Per descriptor, in input order (repeats
@@ -3550,63 +3551,77 @@ $$;
 --     limit_for('narrower_max') added in all, input order first; a full cap gives
 --     'capped: narrower descriptors, first <n> added'); note 'narrower added to <UI>:
 --     <UI>, <UI>'. Then the note 'terms used: <UI> <name>; query: <q_i>'.
+--   * Every searched result (at least one descriptor with a query; not a refusal and
+--     not a result without descriptors) has the note 'limit: an article that matches
+--     only in its body text is not found', after the descriptor notes.
 --   * q_any = OR of the q_i. rank_text: the distinct lower-case words (term_norm) of
 --     every term of the searched and the added descriptors; of the words with one
 --     English stem, the first (COLLATE "C"); stop words dropped; space-joined in
 --     COLLATE "C" order. The ranking text lists each word once (repeats count extra).
---   * Full-text tier (articles with rows in article_passage): the first
---     limit_for('passage_scan') passages with text @@ q_any by BM25 score (index
---     article_passage_bm25_idx), ties article_id (COLLATE "C"), ord; a full set gives
---     'capped: first <n> passages by BM25'. A passage's matched_descriptors are the UIs
---     whose q_i it matches. Its article must match every q_i in some passage (Q2 a:
---     article-level AND, passage-level ANY). The first limit_for('bm25_candidates')
---     qualified passages are kept.
---   * Abstract tier: the same on article_body source 'pubmed' with
---     abstract_doc(title, abstract) (index article_body_pubmed_abstract_bm25_idx; a full
---     set gives 'capped: first <n> abstracts by BM25'); the abstract must match every
---     q_i. A record whose PMID or PMCID belongs to an article of the returned full-text
---     tier is not shown again. One row per record: ord 0, section_path
---     'Abstract', kind 'abstract', text the abstract (the title when there is none).
+--   * Candidate articles, per tier: passage_candidates(<tier>, the searched UIs, their
+--     q_i, the added narrower UIs per searched UI, limit_for('candidate_articles'),
+--     the deadline). An article qualifies when each q_i is met by its MeSH indexing or
+--     by its title/abstract text (Q2 a: article-level AND); the newest
+--     limit_for('candidate_articles') are kept. A full cap gives 'capped: <n> newest
+--     articles of full_text' (or 'of abstract'). A text index that passage_candidates
+--     lists as missing gives 'missing index: <name>' (once per name). Limit: an article
+--     that matches only in its body text is not found (the limit note above).
+--   * Full-text tier (PMC candidates): their passages, read through the primary key,
+--     that match q_any (to_tsvector('english', text), outside any index; passage-level
+--     ANY). Score: -(text <@> to_bm25query(rank_text, article_passage_bm25_idx)), with
+--     the corpus statistics of the index and no index scan. A passage's
+--     matched_descriptors are the UIs whose q_i it matches. The first
+--     limit_for('bm25_candidates') by score are kept.
+--   * Abstract tier (PubMed candidates): a record whose PMID or PMCID belongs to an
+--     article of the returned full-text tier is dropped first. Each other record is
+--     scored on abstract_doc(title, abstract) with the statistics of
+--     article_body_pubmed_abstract_bm25_idx (no text filter: a record that qualified by
+--     MeSH only can score 0 and match no descriptor). The first
+--     limit_for('bm25_candidates') by score are kept. One row per record: ord 0,
+--     section_path 'Abstract', kind 'abstract', text the abstract (the title when there
+--     is none).
+--   * basis: on every row, the article's {UI: 'mesh' | 'text' | 'mesh+text'} from
+--     passage_candidates.
 --   * A missing or invalid BM25 index, or no pg_textsearch: note 'missing index:
 --     <name>' and that tier is empty (never a sequential scan).
---   * Index chunks: pg_textsearch plans a BM25 index scan only for a filter of at most
---     64 operands. The filter is the term queries of the searched and added descriptors,
---     in bm25_chunks (absorbed branches dropped, chunks of at most 64 operands); each
---     tier runs one BM25 scan per chunk and keeps the first limit_for('passage_scan') of
---     their union (same order): the same rows as one scan of q_any. A chunk that returns
---     a full set gives the capped note. A term query with more than 64 operands is not
---     searched: note 'not searched: a term of <UI> has more than 64 words' (once per UI).
 --   * Time budget: deadline statement_timestamp() + limit_for('time_budget_ms'),
---     checked before each step (scan, qualification, per tier). A step that would start
---     late: no rows, no capped note, the note 'not run: time budget; search with fewer
---     terms'.
+--     checked before each candidate step and each scoring query (passage_candidates
+--     checks it before each of its route queries). A step that would start late: no
+--     rows in either tier, no capped note, the note 'not run: time budget; search with
+--     fewer terms', and provenance candidate_articles {full_text: 0, abstract: 0} and
+--     year_bands 0 (no counts of partial work).
 --   * rows: the full-text tier then the abstract tier, each by bm25_score descending,
---     then article_id (COLLATE "C"), then ord. bm25_score = -(text <@> query) > 0; the
+--     then article_id (COLLATE "C"), then ord. bm25_score = -(text <@> query); the
 --     scores of the two tiers are never compared.
 --   * provenance: descriptors (searched, input order), added_narrower {UI: [UI, ...]},
 --     query (q_any text), rank_text, indexes, settings (the limits used and
 --     include_narrower), releases (the is_latest reg_release of pmc and pubmed),
---     index_chunks (the number of BM25 scans per tier).
--- The BM25 queries are dynamic SQL with the query values inlined as literals: the
--- pg_textsearch ordered fast path needs constant queries, and its operator and function
--- live in the extension's schema (search_path holds pg_catalog only).
+--     candidate_articles {full_text, abstract} (the qualifying articles kept after the
+--     cap; abstract counts them before the PubMed de-duplication), year_bands (the
+--     abstract year bands read).
+-- The scoring queries are dynamic SQL with the query values and the candidate ids as
+-- literals: the pg_textsearch operator and function live in the extension's schema
+-- (search_path holds pg_catalog only). The candidate rows come from a subquery with
+-- OFFSET 0, so the plan reads them through the primary key and never through a BM25
+-- index scan of the whole table.
 CREATE OR REPLACE FUNCTION episteme_api.search_passages(
     p_descriptor_uis text[], p_include_narrower boolean DEFAULT false)
 RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
--- The text search configuration of the BM25 indexes (text @@ tsquery parses the text with
--- it; pg_textsearch rejects a Boolean index scan when it differs).
+-- The text search configuration of the BM25 indexes and of the passage match.
 SET default_text_search_config = 'pg_catalog.english'
--- Never a sequential scan of the passages or the abstracts: the match goes through the index.
+-- Never a sequential scan of the passages or the abstracts: they are read by key.
 SET enable_seqscan = off
 AS $$
 DECLARE
     c_max_uis   constant int := 20;
     c_pass_idx  constant text := 'episteme.article_passage_bm25_idx';
     c_abs_idx   constant text := 'episteme.article_body_pubmed_abstract_bm25_idx';
+    c_limit_note constant text :=
+        'limit: an article that matches only in its body text is not found';
     v_cands     int := episteme_api_internal.limit_for('bm25_candidates');
-    v_scan      int := episteme_api_internal.limit_for('passage_scan');
+    v_cap       int := episteme_api_internal.limit_for('candidate_articles');
     v_nmax      int := episteme_api_internal.limit_for('narrower_max');
     v_budget    int := episteme_api_internal.limit_for('time_budget_ms');
     v_deadline  timestamptz :=
@@ -3623,6 +3638,7 @@ DECLARE
     v_added     jsonb := '{}'::jsonb;
     v_n_added   int := 0;
     v_full      boolean := false;
+    v_late      boolean := false;
     v_name      text;
     v_q         tsquery;
     v_qc        tsquery;
@@ -3634,6 +3650,13 @@ DECLARE
     v_ext       text;
     v_ft_ok     boolean;
     v_abs_ok    boolean;
+    v_cand      jsonb;
+    v_missing   text;
+    v_c_ids     text[];
+    v_basis     jsonb;
+    v_n_ft      int := 0;
+    v_n_abs     int := 0;
+    v_bands     int := 0;
     v_ids       text[];
     v_ords      int[];
     v_scores    float8[];
@@ -3644,19 +3667,10 @@ DECLARE
     v_src       text;
     v_ft_pmids  text[];
     v_ft_pmcids text[];
-    v_br        tsquery[] := ARRAY[]::tsquery[];
-    v_br_ui     text[] := ARRAY[]::text[];
-    v_chunks    tsquery[] := ARRAY[]::tsquery[];
-    v_big       text[] := ARRAY[]::text[];
-    v_c_ids     text[];
-    v_c_ords    int[];
-    v_c_scores  float8[];
-    v_full_scan boolean;
-    v_r         record;
 BEGIN
     v_settings := pg_catalog.jsonb_build_object(
         'bm25_candidates', v_cands,
-        'passage_scan', v_scan,
+        'candidate_articles', v_cap,
         'passages_per_article', episteme_api_internal.limit_for('passages_per_article'),
         'max_articles', episteme_api_internal.limit_for('max_articles'),
         'narrower_max', v_nmax,
@@ -3706,15 +3720,6 @@ BEGIN
             IF NOT (v_ui = ANY (v_term_uis)) THEN
                 v_term_uis := v_term_uis || v_ui;
             END IF;
-            -- The OR-branches of the BM25 filter: the term queries of the descriptor.
-            FOR v_r IN
-                SELECT d.query
-                  FROM episteme_api_internal.descriptor_term_queries(v_ui) AS d
-                 ORDER BY d.n
-            LOOP
-                v_br := v_br || v_r.query;
-                v_br_ui := v_br_ui || v_ui;
-            END LOOP;
             v_here := ARRAY[]::text[];
             IF v_narrow AND pg_catalog.to_regclass('episteme.mesh_tree') IS NOT NULL THEN
                 SELECT pg_catalog.array_agg(d.ui ORDER BY d.ui) INTO v_children
@@ -3734,14 +3739,6 @@ BEGIN
                     v_qc := episteme_api_internal.descriptor_tsquery(v_child);
                     CONTINUE WHEN v_qc IS NULL;
                     v_q := v_q || v_qc;
-                    FOR v_r IN
-                        SELECT d.query
-                          FROM episteme_api_internal.descriptor_term_queries(v_child) AS d
-                         ORDER BY d.n
-                    LOOP
-                        v_br := v_br || v_r.query;
-                        v_br_ui := v_br_ui || v_child;
-                    END LOOP;
                     v_n_added := v_n_added + 1;
                     v_here := v_here || v_child;
                     IF NOT (v_child = ANY (v_term_uis)) THEN
@@ -3775,6 +3772,8 @@ BEGIN
         IF pg_catalog.cardinality(v_qs) = 0 THEN
             EXIT work;
         END IF;
+        -- The stated limit (spec 3), on every searched result.
+        v_notes := v_notes || c_limit_note;
 
         FOR qn IN 1 .. pg_catalog.cardinality(v_qs) LOOP
             v_q_any := CASE WHEN v_q_any IS NULL THEN v_qs[qn] ELSE v_q_any || v_qs[qn] END;
@@ -3791,27 +3790,6 @@ BEGIN
                                                      x.word)::text AS stem) s
                  WHERE s.stem <> ''
                  GROUP BY s.stem) w;
-
-        -- The BM25 filter runs per chunk of at most 64 operands (bm25_chunks): a larger
-        -- tsquery gets no BM25 index scan. The chunks match what q_any matches, less a
-        -- term query that alone has more than 64 operands (not searched, noted). Each
-        -- chunk gives its first passage_scan rows by the same ranking; the first
-        -- passage_scan of their union are the first passage_scan of the whole filter.
-        FOR v_r IN
-            SELECT c.chunk, c.branch, c.query
-              FROM episteme_api_internal.bm25_chunks(v_br) AS c
-             ORDER BY c.chunk, c.branch
-        LOOP
-            IF v_r.chunk = 0 THEN
-                IF NOT (v_br_ui[v_r.branch] = ANY (v_big)) THEN
-                    v_big := v_big || v_br_ui[v_r.branch];
-                    v_notes := v_notes || pg_catalog.format(
-                        'not searched: a term of %s has more than 64 words', v_br_ui[v_r.branch]);
-                END IF;
-            ELSE
-                v_chunks := v_chunks || v_r.query;
-            END IF;
-        END LOOP;
 
         SELECT pg_catalog.quote_ident(n.nspname) INTO v_ext
           FROM pg_catalog.pg_extension e
@@ -3830,68 +3808,56 @@ BEGIN
             v_notes := v_notes || ('missing index: ' || c_abs_idx);
         END IF;
 
-        -- Full-text tier: scan, then the article-level AND.
+        -- Full-text tier: the candidate articles, then their passages that match q_any.
         IF v_ft_ok THEN
             IF pg_catalog.clock_timestamp() >= v_deadline THEN
-                v_notes := v_notes || 'not run: time budget; search with fewer terms'::text;
-                v_capped := ARRAY[]::text[];
-                v_ft_rows := '[]'::jsonb;
+                v_late := true;
                 EXIT work;
             END IF;
-            v_ids := ARRAY[]::text[];
-            v_ords := ARRAY[]::int[];
-            v_scores := ARRAY[]::float8[];
-            v_full_scan := false;
-            FOR ch IN 1 .. pg_catalog.cardinality(v_chunks) LOOP
-                IF ch > 1 AND pg_catalog.clock_timestamp() >= v_deadline THEN
-                    v_notes := v_notes || 'not run: time budget; search with fewer terms'::text;
-                    v_capped := ARRAY[]::text[];
-                    v_ft_rows := '[]'::jsonb;
+            v_cand := episteme_api_internal.passage_candidates(
+                'full_text', v_q_uis, v_qs, v_added, v_cap, v_deadline);
+            FOR v_missing IN
+                SELECT pg_catalog.jsonb_array_elements_text(v_cand -> 'missing')
+            LOOP
+                IF NOT (('missing index: ' || v_missing) = ANY (v_notes)) THEN
+                    v_notes := v_notes || ('missing index: ' || v_missing);
+                END IF;
+            END LOOP;
+            IF (v_cand ->> 'not_run')::boolean THEN
+                v_late := true;
+                EXIT work;
+            END IF;
+            v_n_ft := pg_catalog.jsonb_array_length(v_cand -> 'articles');
+            IF (v_cand ->> 'capped')::boolean THEN
+                v_capped := v_capped || pg_catalog.format('capped: %s newest articles of full_text', v_cap);
+            END IF;
+            IF v_n_ft > 0 THEN
+                IF pg_catalog.clock_timestamp() >= v_deadline THEN
+                    v_late := true;
                     EXIT work;
                 END IF;
+                SELECT pg_catalog.array_agg(x.e ->> 'article_id'),
+                       pg_catalog.jsonb_object_agg(x.e ->> 'article_id', x.e -> 'basis')
+                  INTO v_c_ids, v_basis
+                  FROM pg_catalog.jsonb_array_elements(v_cand -> 'articles') AS x(e);
                 EXECUTE pg_catalog.format(
                     'SELECT pg_catalog.array_agg(s.article_id ORDER BY s.score DESC, s.article_id COLLATE "C", s.ord),
                             pg_catalog.array_agg(s.ord ORDER BY s.score DESC, s.article_id COLLATE "C", s.ord),
                             pg_catalog.array_agg(s.score ORDER BY s.score DESC, s.article_id COLLATE "C", s.ord)
-                       FROM (SELECT p.article_id, p.ord,
-                                    -(p.text OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L)) AS score
-                               FROM episteme.article_passage p
-                              WHERE p.text @@ %4$L::pg_catalog.tsquery
-                              ORDER BY p.text OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L),
-                                       p.article_id COLLATE "C", p.ord
-                              LIMIT %5$s) s',
-                    v_ext, v_rank, c_pass_idx, v_chunks[ch]::text, v_scan)
-                  INTO v_c_ids, v_c_ords, v_c_scores;
-                IF coalesce(pg_catalog.cardinality(v_c_ids), 0) >= v_scan THEN
-                    v_full_scan := true;
-                END IF;
-                v_ids := v_ids || coalesce(v_c_ids, ARRAY[]::text[]);
-                v_ords := v_ords || coalesce(v_c_ords, ARRAY[]::int[]);
-                v_scores := v_scores || coalesce(v_c_scores, ARRAY[]::float8[]);
-            END LOOP;
-            IF pg_catalog.cardinality(v_chunks) > 1 THEN
-                SELECT pg_catalog.array_agg(s.a ORDER BY s.sc DESC, s.a COLLATE "C", s.o),
-                       pg_catalog.array_agg(s.o ORDER BY s.sc DESC, s.a COLLATE "C", s.o),
-                       pg_catalog.array_agg(s.sc ORDER BY s.sc DESC, s.a COLLATE "C", s.o)
-                  INTO v_ids, v_ords, v_scores
-                  FROM (SELECT u.a, u.o, pg_catalog.max(u.sc) AS sc
-                          FROM unnest(v_ids, v_ords, v_scores) AS u(a, o, sc)
-                         GROUP BY u.a, u.o
-                         ORDER BY pg_catalog.max(u.sc) DESC, u.a COLLATE "C", u.o
-                         LIMIT v_scan) s;
-            END IF;
-            -- A full chunk, or a merged union that the merge LIMIT cut: one scan of q_any
-            -- would have returned a full set.
-            IF v_full_scan OR coalesce(pg_catalog.cardinality(v_ids), 0) >= v_scan THEN
-                v_capped := v_capped || pg_catalog.format('capped: first %s passages by BM25', v_scan);
+                       FROM (SELECT c.article_id, c.ord,
+                                    -(c.text OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L)) AS score
+                               FROM (SELECT p.article_id, p.ord, p.text
+                                       FROM episteme.article_passage p
+                                      WHERE p.article_id = ANY (%4$L::pg_catalog.text[])
+                                     OFFSET 0) c
+                              WHERE pg_catalog.to_tsvector(''english''::pg_catalog.regconfig, c.text)
+                                    @@ %5$L::pg_catalog.tsquery
+                              ORDER BY score DESC, c.article_id COLLATE "C", c.ord
+                              LIMIT %6$s) s',
+                    v_ext, v_rank, c_pass_idx, v_c_ids, v_q_any::text, v_cands)
+                  INTO v_ids, v_ords, v_scores;
             END IF;
             IF coalesce(pg_catalog.cardinality(v_ids), 0) > 0 THEN
-                IF pg_catalog.clock_timestamp() >= v_deadline THEN
-                    v_notes := v_notes || 'not run: time budget; search with fewer terms'::text;
-                    v_capped := ARRAY[]::text[];
-                    v_ft_rows := '[]'::jsonb;
-                    EXIT work;
-                END IF;
                 WITH c AS (
                     SELECT u.article_id, u.ord, u.score
                       FROM unnest(v_ids, v_ords, v_scores) AS u(article_id, ord, score)
@@ -3909,53 +3875,29 @@ BEGIN
                            SELECT pg_catalog.to_tsvector('english'::pg_catalog.regconfig,
                                                          p.text) AS doc
                            OFFSET 0) v
-                ), g AS (
-                    SELECT m.article_id, pg_catalog.array_agg(DISTINCT x.ui) AS covered
-                      FROM m CROSS JOIN LATERAL pg_catalog.unnest(m.matched) AS x(ui)
-                     GROUP BY m.article_id
-                ), ok AS (
-                    SELECT g.article_id
-                      FROM g
-                     WHERE NOT EXISTS (
-                           SELECT 1 FROM unnest(v_q_uis, v_qs) AS q(ui, tq)
-                            WHERE NOT (q.ui = ANY (g.covered))
-                              AND NOT EXISTS (
-                                  -- The article's passages through the primary key (OFFSET 0
-                                  -- keeps the match out of the scan: no BM25 Boolean scan of
-                                  -- every passage that matches q_i).
-                                  SELECT 1
-                                    FROM (SELECT p2.text FROM episteme.article_passage p2
-                                           WHERE p2.article_id = g.article_id
-                                          OFFSET 0) p3
-                                   WHERE pg_catalog.to_tsvector('english'::pg_catalog.regconfig,
-                                                                p3.text) @@ q.tq))
-                ), r AS (
-                    SELECT m.*
-                      FROM m JOIN ok ON ok.article_id = m.article_id
-                     ORDER BY m.score DESC, m.article_id COLLATE "C", m.ord
-                     LIMIT v_cands
                 )
                 SELECT coalesce(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(
-                           'tier', 'full_text', 'article_id', r.article_id, 'source', r.source,
+                           'tier', 'full_text', 'article_id', m.article_id, 'source', m.source,
                            'pmid', am.pmid, 'pmcid', am.pmcid, 'doi', am.doi,
                            'title', bt.title, 'journal', am.journal, 'year', am.year,
-                           'license', am.license, 'ord', r.ord,
-                           'section_path', r.section_path, 'kind', r.kind, 'text', r.text,
-                           'bm25_score', r.score, 'matched_descriptors', pg_catalog.to_jsonb(r.matched),
-                           'source_file', r.source_file)
-                           ORDER BY r.score DESC, r.article_id COLLATE "C", r.ord), '[]'::jsonb)
+                           'license', am.license, 'ord', m.ord,
+                           'section_path', m.section_path, 'kind', m.kind, 'text', m.text,
+                           'bm25_score', m.score, 'matched_descriptors', pg_catalog.to_jsonb(m.matched),
+                           'basis', v_basis -> m.article_id,
+                           'source_file', m.source_file)
+                           ORDER BY m.score DESC, m.article_id COLLATE "C", m.ord), '[]'::jsonb)
                   INTO v_ft_rows
-                  FROM r
-                  LEFT JOIN LATERAL episteme_api_internal.article_meta(r.article_id, r.source) am
+                  FROM m
+                  LEFT JOIN LATERAL episteme_api_internal.article_meta(m.article_id, m.source) am
                     ON true
                   LEFT JOIN LATERAL (
                        SELECT b.title FROM episteme.article_body b
-                        WHERE b.article_id = r.article_id AND b.source = r.source) bt ON true;
+                        WHERE b.article_id = m.article_id AND b.source = m.source) bt ON true;
             END IF;
         END IF;
 
-        -- Abstract tier: scan, then every q_i in the same abstract, without the PubMed
-        -- records of the articles in the returned full-text tier.
+        -- Abstract tier: the candidate records, without the PubMed records of the
+        -- articles in the returned full-text tier, then their abstracts.
         SELECT pg_catalog.array_agg(DISTINCT x.e ->> 'pmid')
                    FILTER (WHERE x.e ->> 'pmid' IS NOT NULL),
                pg_catalog.array_agg(DISTINCT coalesce(x.e ->> 'pmcid',
@@ -3968,60 +3910,56 @@ BEGIN
         v_ft_pmcids := coalesce(v_ft_pmcids, ARRAY[]::text[]);
         IF v_abs_ok THEN
             IF pg_catalog.clock_timestamp() >= v_deadline THEN
-                v_notes := v_notes || 'not run: time budget; search with fewer terms'::text;
-                v_capped := ARRAY[]::text[];
-                v_ft_rows := '[]'::jsonb;
+                v_late := true;
                 EXIT work;
             END IF;
-            v_ids := ARRAY[]::text[];
-            v_scores := ARRAY[]::float8[];
-            v_full_scan := false;
-            FOR ch IN 1 .. pg_catalog.cardinality(v_chunks) LOOP
-                IF ch > 1 AND pg_catalog.clock_timestamp() >= v_deadline THEN
-                    v_notes := v_notes || 'not run: time budget; search with fewer terms'::text;
-                    v_capped := ARRAY[]::text[];
-                    v_ft_rows := '[]'::jsonb;
+            v_cand := episteme_api_internal.passage_candidates(
+                'abstract', v_q_uis, v_qs, v_added, v_cap, v_deadline);
+            FOR v_missing IN
+                SELECT pg_catalog.jsonb_array_elements_text(v_cand -> 'missing')
+            LOOP
+                IF NOT (('missing index: ' || v_missing) = ANY (v_notes)) THEN
+                    v_notes := v_notes || ('missing index: ' || v_missing);
+                END IF;
+            END LOOP;
+            IF (v_cand ->> 'not_run')::boolean THEN
+                v_late := true;
+                EXIT work;
+            END IF;
+            v_n_abs := pg_catalog.jsonb_array_length(v_cand -> 'articles');
+            v_bands := (v_cand ->> 'bands')::int;
+            IF (v_cand ->> 'capped')::boolean THEN
+                v_capped := v_capped || pg_catalog.format('capped: %s newest articles of abstract', v_cap);
+            END IF;
+            -- PubMed de-duplication, before the bm25_candidates cut.
+            SELECT pg_catalog.array_agg(x.e ->> 'article_id'),
+                   pg_catalog.jsonb_object_agg(x.e ->> 'article_id', x.e -> 'basis')
+              INTO v_c_ids, v_basis
+              FROM pg_catalog.jsonb_array_elements(v_cand -> 'articles') AS x(e)
+             WHERE NOT coalesce(coalesce(x.e ->> 'pmid',
+                                         CASE WHEN x.e ->> 'article_id' LIKE 'pmid:%'
+                                              THEN pg_catalog.substr(x.e ->> 'article_id', 6) END)
+                                = ANY (v_ft_pmids), false)
+               AND NOT coalesce(x.e ->> 'pmcid' = ANY (v_ft_pmcids), false);
+            IF coalesce(pg_catalog.cardinality(v_c_ids), 0) > 0 THEN
+                IF pg_catalog.clock_timestamp() >= v_deadline THEN
+                    v_late := true;
                     EXIT work;
                 END IF;
                 EXECUTE pg_catalog.format(
                     'SELECT pg_catalog.array_agg(s.article_id ORDER BY s.score DESC, s.article_id COLLATE "C"),
                             pg_catalog.array_agg(s.score ORDER BY s.score DESC, s.article_id COLLATE "C")
-                       FROM (SELECT b.article_id,
-                                    -(episteme_api_internal.abstract_doc(b.title, b.abstract) OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L)) AS score
-                               FROM episteme.article_body b
-                              WHERE b.source = ''pubmed''
-                                AND episteme_api_internal.abstract_doc(b.title, b.abstract) @@ %4$L::pg_catalog.tsquery
-                              ORDER BY episteme_api_internal.abstract_doc(b.title, b.abstract) OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L),
-                                       b.article_id COLLATE "C"
+                       FROM (SELECT c.article_id,
+                                    -(episteme_api_internal.abstract_doc(c.title, c.abstract) OPERATOR(%1$s.<@>) %1$s.to_bm25query(%2$L, %3$L)) AS score
+                               FROM (SELECT b.article_id, b.title, b.abstract
+                                       FROM episteme.article_body b
+                                      WHERE b.source = ''pubmed''
+                                        AND b.article_id = ANY (%4$L::pg_catalog.text[])
+                                     OFFSET 0) c
+                              ORDER BY score DESC, c.article_id COLLATE "C"
                               LIMIT %5$s) s',
-                    v_ext, v_rank, c_abs_idx, v_chunks[ch]::text, v_scan)
-                  INTO v_c_ids, v_c_scores;
-                IF coalesce(pg_catalog.cardinality(v_c_ids), 0) >= v_scan THEN
-                    v_full_scan := true;
-                END IF;
-                v_ids := v_ids || coalesce(v_c_ids, ARRAY[]::text[]);
-                v_scores := v_scores || coalesce(v_c_scores, ARRAY[]::float8[]);
-            END LOOP;
-            IF pg_catalog.cardinality(v_chunks) > 1 THEN
-                SELECT pg_catalog.array_agg(s.a ORDER BY s.sc DESC, s.a COLLATE "C"),
-                       pg_catalog.array_agg(s.sc ORDER BY s.sc DESC, s.a COLLATE "C")
-                  INTO v_ids, v_scores
-                  FROM (SELECT u.a, pg_catalog.max(u.sc) AS sc
-                          FROM unnest(v_ids, v_scores) AS u(a, sc)
-                         GROUP BY u.a
-                         ORDER BY pg_catalog.max(u.sc) DESC, u.a COLLATE "C"
-                         LIMIT v_scan) s;
-            END IF;
-            IF v_full_scan OR coalesce(pg_catalog.cardinality(v_ids), 0) >= v_scan THEN
-                v_capped := v_capped || pg_catalog.format('capped: first %s abstracts by BM25', v_scan);
-            END IF;
-            IF coalesce(pg_catalog.cardinality(v_ids), 0) > 0 THEN
-                IF pg_catalog.clock_timestamp() >= v_deadline THEN
-                    v_notes := v_notes || 'not run: time budget; search with fewer terms'::text;
-                    v_capped := ARRAY[]::text[];
-                    v_ft_rows := '[]'::jsonb;
-                    EXIT work;
-                END IF;
+                    v_ext, v_rank, c_abs_idx, v_c_ids, v_cands)
+                  INTO v_ids, v_scores;
                 WITH c AS (
                     SELECT u.article_id, u.score
                       FROM unnest(v_ids, v_scores) AS u(article_id, score)
@@ -4047,29 +3985,33 @@ BEGIN
                       FROM m
                       LEFT JOIN LATERAL episteme_api_internal.article_meta(m.article_id, 'pubmed') am
                         ON true
-                     WHERE pg_catalog.cardinality(m.matched) = pg_catalog.cardinality(v_q_uis)
-                ), k AS (
-                    SELECT r.*
-                      FROM r
-                     WHERE NOT coalesce(r.pmid = ANY (v_ft_pmids), false)
-                       AND NOT coalesce(r.pmcid = ANY (v_ft_pmcids), false)
-                     ORDER BY r.score DESC, r.article_id COLLATE "C"
-                     LIMIT v_cands
                 )
                 SELECT coalesce(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(
-                           'tier', 'abstract', 'article_id', k.article_id, 'source', 'pubmed',
-                           'pmid', k.pmid, 'pmcid', k.pmcid, 'doi', k.doi,
-                           'title', k.title, 'journal', k.journal, 'year', k.year,
-                           'license', k.license, 'ord', 0,
-                           'section_path', 'Abstract', 'kind', 'abstract', 'text', k.text,
-                           'bm25_score', k.score, 'matched_descriptors', pg_catalog.to_jsonb(k.matched),
-                           'source_file', k.source_file)
-                           ORDER BY k.score DESC, k.article_id COLLATE "C"), '[]'::jsonb)
+                           'tier', 'abstract', 'article_id', r.article_id, 'source', 'pubmed',
+                           'pmid', r.pmid, 'pmcid', r.pmcid, 'doi', r.doi,
+                           'title', r.title, 'journal', r.journal, 'year', r.year,
+                           'license', r.license, 'ord', 0,
+                           'section_path', 'Abstract', 'kind', 'abstract', 'text', r.text,
+                           'bm25_score', r.score, 'matched_descriptors', pg_catalog.to_jsonb(r.matched),
+                           'basis', v_basis -> r.article_id,
+                           'source_file', r.source_file)
+                           ORDER BY r.score DESC, r.article_id COLLATE "C"), '[]'::jsonb)
                   INTO v_abs_rows
-                  FROM k;
+                  FROM r;
             END IF;
         END IF;
     END work;
+
+    -- A step that would start late: no rows, no capped note, no partial counts.
+    IF v_late THEN
+        v_notes := v_notes || 'not run: time budget; search with fewer terms'::text;
+        v_capped := ARRAY[]::text[];
+        v_ft_rows := '[]'::jsonb;
+        v_abs_rows := '[]'::jsonb;
+        v_n_ft := 0;
+        v_n_abs := 0;
+        v_bands := 0;
+    END IF;
 
     RETURN pg_catalog.jsonb_build_object(
         'rows', v_ft_rows || v_abs_rows,
@@ -4081,7 +4023,9 @@ BEGIN
             'rank_text', v_rank,
             'indexes', pg_catalog.jsonb_build_object('full_text', c_pass_idx,
                                                      'abstract', c_abs_idx),
-            'index_chunks', pg_catalog.cardinality(v_chunks),
+            'candidate_articles', pg_catalog.jsonb_build_object('full_text', v_n_ft,
+                                                                'abstract', v_n_abs),
+            'year_bands', v_bands,
             'settings', v_settings,
             'releases', v_releases));
 END
@@ -4694,6 +4638,356 @@ BEGIN
         v_out := jsonb_set(v_out, '{matched}', to_jsonb(v_limit));
     END IF;
     RETURN v_out;
+END
+$$;
+
+-- Passage search, articles first (migration 0021): passage_candidates. Its text routes
+-- read the operator indexes article_body_pmc_fts_idx, article_body_pubmed_fts_idx and
+-- article_body_pubmed_year_idx (fts_index); without them the route is not run.
+-- -----------------------------------------------------------------------------
+-- passage_candidates: the qualifying articles of one tier of search_passages (spec 2,
+-- 2b). Returns {articles, capped, not_run, missing, bands}.
+--   * p_tier 'full_text' (PMC articles with at least one article_passage row) or
+--     'abstract' (PubMed records); anything else is an error.
+--   * p_q_uis[i] is searched descriptor i, p_qs[i] its tsquery (already OR-extended with
+--     the added narrower descriptors), p_groups {UI: [UI, narrower UI, ...]} (a UI with
+--     no entry: the UI alone).
+--   * Per descriptor i, S_i = MeSH-route set UNION text-route set; an article qualifies
+--     when it is in every S_i (article-level AND, before the cap; no LIMIT on any S_i).
+--     basis {UI: 'mesh' | 'text' | 'mesh+text'}, one key per searched descriptor.
+--   * Rarest descriptor first: with more than one descriptor, the descriptors are
+--     ordered by the count of article_mesh rows of their group UIs (an index-only
+--     estimate), ties in input order. The first descriptor's two routes read its full
+--     set (in the band); the two routes of each further descriptor only probe the
+--     running intersection S by key (articles.id, article_body.article_id), with the
+--     same band predicate. An empty S ends the band. The order changes the work, not
+--     the result.
+--   * full_text: MeSH route articles.pmid IN article_mesh rows of the group UIs; text
+--     route fts_doc(...) @@ p_qs[i] on article_body source 'pmc' (index
+--     article_body_pmc_fts_idx). No year bands (bands = 0).
+--   * abstract: MeSH route articles source 'pubmed' with mesh && the 'name' terms of the
+--     group UIs; text route fts_doc(...) @@ p_qs[i] on article_body source 'pubmed'
+--     (indexes article_body_pubmed_fts_idx and article_body_pubmed_year_idx). Year bands
+--     newest first, Y = the current year: year >= Y (future years included); [Y-1, Y);
+--     then width 2^(k-2) below the previous band; a band whose lower bound would be
+--     < 1000 is year < <its upper bound> (the last ranged band); then year IS NULL. The
+--     loaders store year 0 for a record without a year: year 0 is in the last ranged
+--     band and the IS NULL band is empty in production. The walk stops after the first
+--     band in which the running total of qualifying records reaches p_cap. The MeSH
+--     route bands on articles.year, the text route on article_body.year. The loaders
+--     write the same year to both; enrich_from_lite updates articles.year only.
+--   * articles: the newest p_cap qualifying articles (year DESC NULLS LAST, article_id
+--     COLLATE "C"), with source, pmid and pmcid (article_meta) and year as stored.
+--     capped: more than p_cap qualifying articles were collected, or exactly p_cap
+--     and the walk stopped before the last band (older records may qualify; never an
+--     under-report). An article already collected in a newer band is not added again
+--     (its two year columns can differ: the newest band wins). This anti-join runs on
+--     the qualifying ids of the band, after the AND.
+--   * A missing or invalid text index: its name in missing, the text route not run.
+--   * p_deadline: checked before each estimate query and each route query; late:
+--     not_run true, articles empty, capped false.
+-- The abstract band queries are dynamic SQL with the band bounds and the query values as
+-- literals (partition pruning on the year partitions, the year index on the band). The
+-- running intersection S is the parameter $1.
+CREATE OR REPLACE FUNCTION episteme_api_internal.passage_candidates(
+    p_tier text, p_q_uis text[], p_qs tsquery[], p_groups jsonb, p_cap int,
+    p_deadline timestamptz)
+RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+SET default_text_search_config = 'pg_catalog.english'
+-- Never a sequential scan: every route goes through an index.
+SET enable_seqscan = off
+AS $$
+DECLARE
+    c_pmc_idx   constant text := 'episteme.article_body_pmc_fts_idx';
+    c_pub_idx   constant text := 'episteme.article_body_pubmed_fts_idx';
+    c_year_idx  constant text := 'episteme.article_body_pubmed_year_idx';
+    v_n         int := coalesce(pg_catalog.cardinality(p_q_uis), 0);
+    v_src       text;
+    v_missing   text[] := ARRAY[]::text[];
+    v_text_ok   boolean;
+    v_index     text;
+    v_q         tsquery;
+    v_bands     int := 0;
+    v_grp       text[];
+    v_grps      text[] := ARRAY[]::text[];
+    v_names     text[] := ARRAY[]::text[];
+    v_est       bigint[] := ARRAY[]::bigint[];
+    v_cnt       bigint;
+    v_ord       int[];
+    v_i         int;
+    v_s         text[];
+    v_in_a      text;
+    v_in_b      text;
+    v_y         int;
+    v_k         int := 0;
+    v_lo        int;
+    v_hi        int;
+    v_ranged    boolean := true;
+    v_last      boolean := false;
+    v_band_a    text;
+    v_band_b    text;
+    v_r_ids     text[];
+    v_r_years   int[];
+    v_d_ids     text[];
+    v_h_ids     text[];
+    v_h_k       int[];
+    v_h_via     text[];
+    v_h_years   int[];
+    v_b_ids     text[];
+    v_b_years   int[];
+    v_b_basis   jsonb[];
+    v_q_ids     text[] := ARRAY[]::text[];
+    v_q_years   int[] := ARRAY[]::int[];
+    v_q_basis   jsonb[] := ARRAY[]::jsonb[];
+    v_out       jsonb;
+BEGIN
+    IF p_tier IS NULL OR p_tier NOT IN ('full_text', 'abstract') THEN
+        RAISE EXCEPTION 'passage_candidates: unknown tier %', p_tier;
+    END IF;
+    IF v_n <> coalesce(pg_catalog.cardinality(p_qs), 0) THEN
+        RAISE EXCEPTION 'passage_candidates: % descriptors and % queries',
+            v_n, coalesce(pg_catalog.cardinality(p_qs), 0);
+    END IF;
+    IF p_cap IS NULL OR p_cap < 1 THEN
+        RAISE EXCEPTION 'passage_candidates: cap must be at least 1, not %', p_cap;
+    END IF;
+    v_src := CASE WHEN p_tier = 'full_text' THEN 'pmc' ELSE 'pubmed' END;
+
+    -- The text indexes of the tier: missing or invalid, the text route is not run.
+    FOR v_idx IN 1 .. CASE WHEN p_tier = 'full_text' THEN 1 ELSE 2 END LOOP
+        v_index := CASE WHEN p_tier = 'full_text' THEN c_pmc_idx
+                        WHEN v_idx = 1 THEN c_pub_idx ELSE c_year_idx END;
+        IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_index i
+                        WHERE i.indexrelid = pg_catalog.to_regclass(v_index)
+                          AND i.indisvalid) THEN
+            v_missing := v_missing || v_index;
+        END IF;
+    END LOOP;
+    v_text_ok := pg_catalog.cardinality(v_missing) = 0;
+
+    -- The group of each descriptor: its p_groups entry, the descriptor itself included.
+    FOR v_j IN 1 .. v_n LOOP
+        v_grp := ARRAY(SELECT pg_catalog.jsonb_array_elements_text(
+                                  coalesce(p_groups -> p_q_uis[v_j], '[]'::jsonb)));
+        IF NOT (p_q_uis[v_j] = ANY (v_grp)) THEN
+            v_grp := pg_catalog.array_prepend(p_q_uis[v_j], v_grp);
+        END IF;
+        v_grps := v_grps || v_grp::text;
+        IF p_tier = 'abstract' THEN
+            v_names := v_names || ARRAY(
+                SELECT DISTINCT t.term FROM episteme.mesh_term t
+                 WHERE t.descriptor_ui = ANY (v_grp) AND t.term_kind = 'name')::text;
+        END IF;
+    END LOOP;
+
+    -- Rarest descriptor first: the article_mesh rows of its group (index only), ties in
+    -- input order. One descriptor: no estimate.
+    v_ord := ARRAY[1];
+    IF v_n > 1 THEN
+        FOR v_j IN 1 .. v_n LOOP
+            IF pg_catalog.clock_timestamp() >= p_deadline THEN
+                RETURN pg_catalog.jsonb_build_object(
+                    'articles', '[]'::jsonb, 'capped', false, 'not_run', true,
+                    'missing', pg_catalog.to_jsonb(v_missing), 'bands', v_bands);
+            END IF;
+            v_grp := v_grps[v_j]::text[];
+            SELECT pg_catalog.count(*) INTO v_cnt
+              FROM episteme.article_mesh m
+             WHERE m.descriptor_ui = ANY (v_grp);
+            v_est := v_est || v_cnt;
+        END LOOP;
+        v_ord := ARRAY(SELECT o.k::int
+                         FROM pg_catalog.unnest(v_est) WITH ORDINALITY AS o(cnt, k)
+                        ORDER BY o.cnt, o.k);
+    END IF;
+
+    v_y := extract(year FROM current_date)::int;
+    <<walk>>
+    LOOP
+        EXIT walk WHEN v_n = 0;
+        -- The band (abstract tier); full_text runs once, without a band.
+        IF p_tier = 'abstract' THEN
+            v_k := v_k + 1;
+            IF v_k = 1 THEN
+                v_lo := v_y;
+                v_band_a := pg_catalog.format('a.year >= %s', v_lo);
+            ELSIF v_ranged THEN
+                v_hi := v_lo;
+                v_lo := v_hi - (2 ^ (v_k - 2))::int;
+                IF v_lo < 1000 THEN
+                    v_ranged := false;
+                    v_band_a := pg_catalog.format('a.year < %s', v_hi);
+                ELSE
+                    v_band_a := pg_catalog.format('a.year >= %s AND a.year < %s', v_lo, v_hi);
+                END IF;
+            ELSE
+                v_last := true;
+                v_band_a := 'a.year IS NULL';
+            END IF;
+            v_band_b := pg_catalog.replace(v_band_a, 'a.year', 'b.year');
+            v_bands := v_k;
+        ELSE
+            v_last := true;
+        END IF;
+
+        v_h_ids := ARRAY[]::text[];
+        v_h_k := ARRAY[]::int[];
+        v_h_via := ARRAY[]::text[];
+        v_h_years := ARRAY[]::int[];
+        v_s := NULL;
+        FOR v_j IN 1 .. v_n LOOP
+            -- Descriptor v_i: the first (rarest) reads its full set; a further one probes
+            -- the running intersection v_s by key.
+            v_i := v_ord[v_j];
+            v_in_a := CASE WHEN v_j = 1 THEN '' ELSE ' AND a.id = ANY ($1)' END;
+            v_in_b := CASE WHEN v_j = 1 THEN '' ELSE ' AND b.article_id = ANY ($1)' END;
+            v_d_ids := ARRAY[]::text[];
+
+            -- MeSH route.
+            IF pg_catalog.clock_timestamp() >= p_deadline THEN
+                RETURN pg_catalog.jsonb_build_object(
+                    'articles', '[]'::jsonb, 'capped', false, 'not_run', true,
+                    'missing', pg_catalog.to_jsonb(v_missing), 'bands', v_bands);
+            END IF;
+            IF p_tier = 'full_text' AND v_j = 1 THEN
+                v_grp := v_grps[v_i]::text[];
+                SELECT coalesce(pg_catalog.array_agg(a.id), ARRAY[]::text[]),
+                       coalesce(pg_catalog.array_agg(a.year), ARRAY[]::int[])
+                  INTO v_r_ids, v_r_years
+                  FROM episteme.articles a
+                 WHERE a.source = 'pmc'
+                   AND a.pmid IN (SELECT m.pmid FROM episteme.article_mesh m
+                                   WHERE m.descriptor_ui = ANY (v_grp))
+                   AND EXISTS (SELECT 1 FROM episteme.article_passage p WHERE p.article_id = a.id);
+            ELSIF p_tier = 'full_text' THEN
+                v_grp := v_grps[v_i]::text[];
+                SELECT coalesce(pg_catalog.array_agg(a.id), ARRAY[]::text[]),
+                       coalesce(pg_catalog.array_agg(a.year), ARRAY[]::int[])
+                  INTO v_r_ids, v_r_years
+                  FROM episteme.articles a
+                 WHERE a.source = 'pmc'
+                   AND a.id = ANY (v_s)
+                   AND EXISTS (SELECT 1 FROM episteme.article_mesh m
+                                WHERE m.pmid = a.pmid AND m.descriptor_ui = ANY (v_grp));
+            ELSIF v_names[v_i] <> '{}' THEN
+                EXECUTE pg_catalog.format(
+                    'SELECT coalesce(pg_catalog.array_agg(a.id), ARRAY[]::text[]),
+                            coalesce(pg_catalog.array_agg(a.year), ARRAY[]::int[])
+                       FROM episteme.articles a
+                      WHERE a.source = ''pubmed'' AND %s%s
+                        AND a.mesh && %L::text[]',
+                    v_band_a, v_in_a, v_names[v_i])
+                  INTO v_r_ids, v_r_years
+                  USING v_s;
+            ELSE
+                v_r_ids := ARRAY[]::text[];
+                v_r_years := ARRAY[]::int[];
+            END IF;
+            v_d_ids := v_d_ids || v_r_ids;
+            v_h_ids := v_h_ids || v_r_ids;
+            v_h_years := v_h_years || v_r_years;
+            v_h_k := v_h_k || pg_catalog.array_fill(v_i, ARRAY[pg_catalog.cardinality(v_r_ids)]);
+            v_h_via := v_h_via || pg_catalog.array_fill('mesh'::text,
+                                                         ARRAY[pg_catalog.cardinality(v_r_ids)]);
+
+            -- Text route.
+            IF v_text_ok THEN
+                v_q := p_qs[v_i];
+                IF pg_catalog.clock_timestamp() >= p_deadline THEN
+                    RETURN pg_catalog.jsonb_build_object(
+                        'articles', '[]'::jsonb, 'capped', false, 'not_run', true,
+                        'missing', pg_catalog.to_jsonb(v_missing), 'bands', v_bands);
+                END IF;
+                IF p_tier = 'full_text' AND v_j = 1 THEN
+                    SELECT coalesce(pg_catalog.array_agg(b.article_id), ARRAY[]::text[]),
+                           coalesce(pg_catalog.array_agg(b.year), ARRAY[]::int[])
+                      INTO v_r_ids, v_r_years
+                      FROM episteme.article_body b
+                     WHERE b.source = 'pmc'
+                       AND episteme_api_internal.fts_doc(b.source, b.title, b.abstract, b.body_text, b.text_override) @@ v_q
+                       AND EXISTS (SELECT 1 FROM episteme.article_passage p WHERE p.article_id = b.article_id);
+                ELSIF p_tier = 'full_text' THEN
+                    SELECT coalesce(pg_catalog.array_agg(b.article_id), ARRAY[]::text[]),
+                           coalesce(pg_catalog.array_agg(b.year), ARRAY[]::int[])
+                      INTO v_r_ids, v_r_years
+                      FROM episteme.article_body b
+                     WHERE b.source = 'pmc'
+                       AND b.article_id = ANY (v_s)
+                       AND episteme_api_internal.fts_doc(b.source, b.title, b.abstract, b.body_text, b.text_override) @@ v_q;
+                ELSE
+                    EXECUTE pg_catalog.format(
+                        'SELECT coalesce(pg_catalog.array_agg(b.article_id), ARRAY[]::text[]),
+                                coalesce(pg_catalog.array_agg(b.year), ARRAY[]::int[])
+                           FROM episteme.article_body b
+                          WHERE b.source = ''pubmed'' AND %s%s
+                            AND episteme_api_internal.fts_doc(b.source, b.title, b.abstract, b.body_text, b.text_override) @@ %L::pg_catalog.tsquery',
+                        v_band_b, v_in_b, v_q::text)
+                      INTO v_r_ids, v_r_years
+                      USING v_s;
+                END IF;
+                v_d_ids := v_d_ids || v_r_ids;
+                v_h_ids := v_h_ids || v_r_ids;
+                v_h_years := v_h_years || v_r_years;
+                v_h_k := v_h_k || pg_catalog.array_fill(v_i, ARRAY[pg_catalog.cardinality(v_r_ids)]);
+                v_h_via := v_h_via || pg_catalog.array_fill('text'::text,
+                                                             ARRAY[pg_catalog.cardinality(v_r_ids)]);
+            END IF;
+            -- The running intersection: the articles of S that descriptor v_i has. Empty:
+            -- no article of this band qualifies.
+            v_s := ARRAY(SELECT DISTINCT d.id FROM pg_catalog.unnest(v_d_ids) AS d(id));
+            EXIT WHEN pg_catalog.cardinality(v_s) = 0;
+        END LOOP;
+
+        -- The article-level AND: every descriptor by either route. Then the anti-join: an
+        -- article already collected in a newer band is not added again.
+        v_b_ids := ARRAY[]::text[];
+        v_b_years := ARRAY[]::int[];
+        v_b_basis := ARRAY[]::jsonb[];
+        IF pg_catalog.cardinality(v_s) > 0 THEN
+            SELECT coalesce(pg_catalog.array_agg(q.article_id), ARRAY[]::text[]),
+                   coalesce(pg_catalog.array_agg(q.yr), ARRAY[]::int[]),
+                   coalesce(pg_catalog.array_agg(q.basis), ARRAY[]::jsonb[])
+              INTO v_b_ids, v_b_years, v_b_basis
+              FROM (SELECT h.article_id, pg_catalog.max(h.yr) AS yr,
+                           pg_catalog.jsonb_object_agg(p_q_uis[h.k], h.how) AS basis
+                      FROM (SELECT u.article_id, u.k, pg_catalog.max(u.yr) AS yr,
+                                   CASE WHEN pg_catalog.bool_or(u.via = 'mesh')
+                                             AND pg_catalog.bool_or(u.via = 'text') THEN 'mesh+text'
+                                        WHEN pg_catalog.bool_or(u.via = 'mesh') THEN 'mesh'
+                                        ELSE 'text' END AS how
+                              FROM unnest(v_h_ids, v_h_k, v_h_via, v_h_years) AS u(article_id, k, via, yr)
+                             GROUP BY u.article_id, u.k) h
+                     GROUP BY h.article_id
+                    HAVING pg_catalog.count(*) = v_n) q
+             WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(v_q_ids) AS e(article_id)
+                                WHERE e.article_id = q.article_id);
+        END IF;
+        v_q_ids := v_q_ids || v_b_ids;
+        v_q_years := v_q_years || v_b_years;
+        v_q_basis := v_q_basis || v_b_basis;
+
+        EXIT walk WHEN v_last OR pg_catalog.cardinality(v_q_ids) >= p_cap;
+    END LOOP;
+
+    SELECT coalesce(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(
+               'article_id', s.article_id, 'source', v_src, 'pmid', am.pmid,
+               'pmcid', am.pmcid, 'year', s.yr, 'basis', s.basis)
+               ORDER BY s.yr DESC NULLS LAST, s.article_id COLLATE "C"), '[]'::jsonb)
+      INTO v_out
+      FROM (SELECT u.article_id, u.yr, u.basis
+              FROM unnest(v_q_ids, v_q_years, v_q_basis) AS u(article_id, yr, basis)
+             ORDER BY u.yr DESC NULLS LAST, u.article_id COLLATE "C"
+             LIMIT p_cap) s
+      LEFT JOIN LATERAL episteme_api_internal.article_meta(s.article_id, v_src) am ON true;
+    RETURN pg_catalog.jsonb_build_object(
+        'articles', v_out,
+        'capped', pg_catalog.cardinality(v_q_ids) > p_cap
+                  OR (pg_catalog.cardinality(v_q_ids) = p_cap AND NOT v_last),
+        'not_run', false,
+        'missing', pg_catalog.to_jsonb(v_missing),
+        'bands', v_bands);
 END
 $$;
 
