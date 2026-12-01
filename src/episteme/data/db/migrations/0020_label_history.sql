@@ -11,8 +11,8 @@
 --
 -- label_section_release holds one row per DailyMed label section per kept DailyMed
 -- release: a sha256 of the section's own text (its span minus the spans of the sections
--- inside it), whitespace runs made one space, trimmed; case and punctuation kept. No text
--- is stored. The `dailymed snapshot` stage (python -m episteme.data.dailymed.snapshot)
+-- inside it), whitespace runs made one space, trimmed; case and punctuation kept; the
+-- leading number of its own heading (5.3) left out. No text is stored. The `dailymed snapshot` stage (python -m episteme.data.dailymed.snapshot)
 -- writes one partition per release, label_section_release_<yyyymmdd>, and the
 -- reg_release row (dataset 'dailymed_sections'), in one transaction with its audit row.
 -- A re-run for the same release replaces that partition only. Only DailyMed labels
@@ -120,7 +120,8 @@ $$;
 --     not revised; the fingerprint changed, e.g. after a parser or normalise change), with
 --     the row note and the note (once) 'SPL version unchanged: processing change'. Change
 --     rule (in provenance and in each row's confidence_basis): 'changed = different
---     sha256 of the whitespace-normalised section text'. safety_section: the section's
+--     sha256 of the whitespace-normalised section text, its own heading number left
+--     out'. safety_section: the section's
 --     stored safety_loinc is not NULL (the nearest safety ancestor, itself included, by
 --     the snapshot; the end release row, the base row for a removed section; false for a
 --     label-level row). c_safety (equal to config.LABEL_SAFETY_LOINC; a test compares
@@ -163,7 +164,7 @@ DECLARE
     c_dataset   constant text := 'dailymed_sections';
     c_eu        constant text := 'ema_medicines';
     c_rule      constant text :=
-        'changed = different sha256 of the whitespace-normalised section text';
+        'changed = different sha256 of the whitespace-normalised section text, its own heading number left out';
     c_safety    constant text[] := ARRAY['34066-1', '34070-3', '43685-7', '34071-1',
                                          '42232-9', '34084-4', '34073-7', '43684-0'];
     c_early     constant text := 'effective before the period';

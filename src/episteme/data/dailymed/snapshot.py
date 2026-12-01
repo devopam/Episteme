@@ -100,7 +100,10 @@ DATASET = "dailymed_sections"
 PARENT_TABLE = "label_section_release"
 LABEL_TABLE = "label_release"
 LABEL_COLUMNS = ("release_id", "set_id", "spl_version", "effective_date", "uniis")
-CHANGE_RULE = "changed = different sha256 of the whitespace-normalised section text"
+CHANGE_RULE = (
+    "changed = different sha256 of the whitespace-normalised section text, "
+    "its own heading number left out"
+)
 FAILED_INPUTS_FILE = "failed_inputs.json"
 COLUMNS = (
     "release_id",

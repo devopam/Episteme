@@ -4283,7 +4283,7 @@ DECLARE
     c_dataset   constant text := 'dailymed_sections';
     c_eu        constant text := 'ema_medicines';
     c_rule      constant text :=
-        'changed = different sha256 of the whitespace-normalised section text';
+        'changed = different sha256 of the whitespace-normalised section text, its own heading number left out';
     c_safety    constant text[] := ARRAY['34066-1', '34070-3', '43685-7', '34071-1',
                                          '42232-9', '34084-4', '34073-7', '43684-0'];
     c_early     constant text := 'effective before the period';
