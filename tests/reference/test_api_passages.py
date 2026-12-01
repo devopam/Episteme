@@ -1209,7 +1209,92 @@ def test_candidates_rarest_first_same_result(seeded):
             assert broad["not_run"] is False and broad["missing"] == []
 
 
+def test_candidates_probe_chunk_one_same_result(seeded):
+    """Migration 0022: with probe_chunk 1 every probe runs one id per statement. The result
+    (articles, basis, capped, bands) equals the result with the default chunk, on both
+    tiers and in both descriptor orders. A past deadline still gives not_run."""
+    y = _year_now(seeded)
+    _add_pubmed(seeded, "701", y, "Brontavex was given.", ["Quellaric Disease"])
+    _add_pubmed(seeded, "702", y, "No drug was given.", ["Quellaric Disease"])
+    _add_pubmed(seeded, "703", y - 3, "Quellaric disease and brontavex.", None)
+    _add_pubmed(seeded, "704", y - 1, "Quellaric disease seen.", ["Quellaric Disease", "Brontavex"])
+    _add_pubmed(seeded, "705", y - 6, "Brontavex alone.", None)
+    _add_pubmed(seeded, "706", y - 6, "Quellaric disease, brontavex later.", None)
+    _add_pmc(seeded, "PMC701", "9701", y, "Brontavex was given.", [_P])
+    _add_pmc(seeded, "PMC702", "9702", y, "No drug was given.", [_P])
+    _add_pmc(seeded, "PMC703", "9703", y - 2, "Quellaric disease seen.", [_P, _Q])
+    _add_pmc(seeded, "PMC704", None, y - 4, "Quellaric disease with brontavex.")
+    _add_pmc(seeded, "PMC705", None, y - 5, "Quellaric disease, brontavex later.")
+    calls = [
+        (tier, uis, cap)
+        for tier in ("abstract", "full_text")
+        for uis in ((_P, _Q), (_Q, _P))
+        for cap in (10, 2)
+    ]
+    want = {c: _cands(seeded, c[0], list(c[1]), cap=c[2]) for c in calls}
+    assert len(_cand_ids(want[("abstract", (_P, _Q), 10)])) == 4
+    assert len(_cand_ids(want[("full_text", (_P, _Q), 10)])) == 4
+    _set_limit(seeded, "probe_chunk", 1)
+    try:
+        for c in calls:
+            assert _cands(seeded, c[0], list(c[1]), cap=c[2]) == want[c], c
+        for tier in ("abstract", "full_text"):
+            late = _cands(seeded, tier, [_P, _Q], secs=-1.0)
+            assert late["not_run"] is True, tier
+            assert late["articles"] == [] and late["capped"] is False, tier
+    finally:
+        api_settings.sync(seeded)
+
+
 def test_candidates_bad_tier_raises(seeded):
     with pytest.raises(psycopg.errors.RaiseException):
         _cands(seeded, "openalex", [_P])
     seeded.rollback()
+
+
+def _probe_template() -> str:
+    """The format() template of the abstract text-route probe of passage_candidates
+    (migration 0022), as the SQL string value."""
+    text = (MIGRATIONS / "0022_passages_probe_fence.sql").read_text("utf-8")
+    # The regex expects the exact layout of the 0022 probe format() call; the guard of
+    # the probe shape is the structural test in test_migration_0022.
+    m = re.search(
+        r"v_sql := pg_catalog\.format\(\s*'((?:[^']|'')*)',\s*v_band_b, v_in_b, v_q::text\)",
+        text,
+    )
+    assert m, "no probe template"
+    return m.group(1).replace("''", "'")
+
+
+def test_candidates_probe_reads_by_primary_key(seeded):
+    """Migration 0022: the abstract text-route probe, built as passage_candidates builds
+    it (band and ids as fixed literals), reads the candidate rows through
+    article_body_pubmed_pkey, never through article_body_pubmed_fts_idx, and gives the
+    records of the ids that match the query. The regression guard is the structural test
+    (test_migration_0022::test_probes_read_candidates_behind_a_fence): on this small
+    fixture an unfenced probe can also choose the primary key."""
+    ids = ["pmid:11", "pmid:13"]
+    in_b = " AND b.article_id = ANY ('{" + ",".join(ids) + "}'::pg_catalog.text[])"
+    with seeded.cursor() as cur:
+        # Real statistics: the band holds every fixture record (all of 2019), so the year
+        # index alone is not the cheap path.
+        cur.execute("ANALYZE episteme.article_body_pubmed")
+        cur.execute("SET LOCAL enable_seqscan = off")
+        cur.execute("SET LOCAL default_text_search_config = 'pg_catalog.english'")
+        cur.execute("SELECT episteme_api_internal.descriptor_tsquery(%s)::text", (_B,))
+        (q,) = cur.fetchone()
+        cur.execute(
+            "SELECT format(%s, %s::text, %s::text, %s::text)",
+            (_probe_template(), "b.year >= 2019 AND b.year < 2023", in_b, q),
+        )
+        (probe_sql,) = cur.fetchone()
+        cur.execute("EXPLAIN " + probe_sql)
+        plan = "\n".join(r[0] for r in cur.fetchall())
+        cur.execute(probe_sql)
+        (got_ids, got_years) = cur.fetchone()
+    seeded.rollback()
+    assert "article_body_pubmed_pkey" in plan, plan
+    assert "article_body_pubmed_fts_idx" not in plan, plan
+    assert "Seq Scan" not in plan, plan
+    # Of the two ids, only pmid:11 names flurbinex.
+    assert got_ids == ["pmid:11"] and got_years == [2019]

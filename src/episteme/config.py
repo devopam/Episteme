@@ -417,6 +417,10 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     # Not a row cap: search_passages scores the passages (or abstracts) of at most this
     # many qualifying articles per tier, the newest first.
     "candidate_articles": (500, 5000),
+    # Not a row cap: passage_candidates tests the text of a further descriptor on at most
+    # this many candidate ids per statement, with a deadline check between the chunks
+    # (migration 0022).
+    "probe_chunk": (2000, 20000),
 }
 _API_LIMIT_PREFIX = "EPISTEME_API_LIMIT_"
 
