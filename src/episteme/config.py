@@ -266,6 +266,36 @@ DEFAULT_DAILYMED_KINDS = DAILYMED_KINDS
 # The DailyMed extract refuses a run that would withdraw more than this share of the labels
 # it knew (a missing release part would otherwise retire them); --force --reason overrides.
 DEFAULT_DAILYMED_MAX_WITHDRAWN_SHARE = 0.1
+# Labels per read page of the `dailymed snapshot` stage (label_section_release): the
+# bodies and sections of one page are in memory at a time.
+DEFAULT_DAILYMED_SNAPSHOT_BATCH_LABELS = 1_000
+# DailyMed labels whose setId is not a UUID, rejected by the extract of 2026-11-10 and
+# discarded by owner decision (2026-11-17; runbook section 5.8). They are never loaded, so
+# they are in no release: the `dailymed snapshot` completeness check accepts their failed
+# markers (message "setId is missing or not a UUID: '<value>'"), and no other failure.
+# A policy, not a tunable: no environment key.
+DAILYMED_DISCARDED_SET_IDS: tuple[str, ...] = (
+    "adb54fe50fcc4a01afc64aa3d3db45bb",
+    "le72300d9-89b4-48c7-98a5-ea5d7772305e",
+    "l51b031a0-bc40-4159-a434-d48c3eadd2ca",
+    "l32a4888a-b07d-4dcc-9c41-1fde50c50419",
+    "lf69f100f-c766-490f-9143-5e8e0c8cb7c9",
+    "bed3c03f4-2829-423f-a595-dc09c9cc0e40",
+)
+# Safety sections of a US label (LOINC section codes): label_changes flags a change in one
+# of them (safety_section). Boxed warning, contraindications, warnings and precautions,
+# warnings, precautions, adverse reactions, drug interactions, use in specific populations.
+# A policy, not a tunable: no environment key.
+LABEL_SAFETY_LOINC: tuple[str, ...] = (
+    "34066-1",
+    "34070-3",
+    "43685-7",
+    "34071-1",
+    "42232-9",
+    "34084-4",
+    "34073-7",
+    "43684-0",
+)
 # EPAR PDFs. A document with more pages, or more bytes, than these is failed and counted,
 # not read: pypdf holds a large file's objects in memory (target: under 2 GB with one worker).
 DEFAULT_EPAR_MAX_PAGES = 2000
@@ -382,6 +412,8 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     # Not a row cap: narrower MeSH descriptors that search_passages adds in all when
     # include_narrower is set.
     "narrower_max": (50, 200),
+    # Rows returned by label_changes (default, cap): the label change history (migration 0020).
+    "label_changes": (200, 2000),
     # Not a row cap: search_passages scores the passages (or abstracts) of at most this
     # many qualifying articles per tier, the newest first.
     "candidate_articles": (500, 5000),
@@ -708,6 +740,8 @@ class Settings:
     # Largest share of known labels one DailyMed extract may withdraw
     # (EPISTEME_DAILYMED_MAX_WITHDRAWN_SHARE).
     dailymed_max_withdrawn_share: float = DEFAULT_DAILYMED_MAX_WITHDRAWN_SHARE
+    # Labels per read page of the dailymed snapshot (EPISTEME_DAILYMED_SNAPSHOT_BATCH_LABELS).
+    dailymed_snapshot_batch_labels: int = DEFAULT_DAILYMED_SNAPSHOT_BATCH_LABELS
     # EPAR PDF caps and extract limits (EPISTEME_EPAR_MAX_PAGES, EPISTEME_EPAR_MAX_BYTES,
     # EPISTEME_EPAR_MAX_WITHDRAWN_SHARE, EPISTEME_EPAR_BUCKET_IDS).
     epar_max_pages: int = DEFAULT_EPAR_MAX_PAGES
@@ -1015,6 +1049,9 @@ def get_settings() -> Settings:
         dailymed_kinds=_dailymed_kinds(),
         dailymed_max_withdrawn_share=_get_non_negative_float_or_default(
             "EPISTEME_DAILYMED_MAX_WITHDRAWN_SHARE", DEFAULT_DAILYMED_MAX_WITHDRAWN_SHARE
+        ),
+        dailymed_snapshot_batch_labels=_get_positive_int_or_default(
+            "EPISTEME_DAILYMED_SNAPSHOT_BATCH_LABELS", DEFAULT_DAILYMED_SNAPSHOT_BATCH_LABELS
         ),
         epar_max_pages=_get_positive_int_or_default(
             "EPISTEME_EPAR_MAX_PAGES", DEFAULT_EPAR_MAX_PAGES

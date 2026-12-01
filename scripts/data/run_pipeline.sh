@@ -16,7 +16,7 @@ fi
 [ -n "$PY" ] || die "python not found (set PYTHON=/path/to/python)"
 
 usage() {
-    echo "usage: $0 <source> <all|download|extract|load|graph|materialize|enrich|serialize|embed|passages> [--dry-run] [--force] [--reason REASON] [--max-files N] [--bulk] [--no-wait] [--skip-unit NAME --reason REASON] [--sample] [--skip-gate --reason REASON] [--allow-partial --reason REASON] [--zip PATH]" >&2
+    echo "usage: $0 <source> <all|download|extract|load|graph|materialize|enrich|serialize|embed|passages|snapshot> [--dry-run] [--force] [--reason REASON] [--max-files N] [--bulk] [--no-wait] [--skip-unit NAME --reason REASON] [--sample] [--skip-gate --reason REASON] [--allow-partial --reason REASON] [--zip PATH]" >&2
     echo "       $0 corpus materialize   # alias: writes the same 03_corpus shard as 'pmc materialize'" >&2
     exit 2
 }
@@ -267,7 +267,7 @@ if [ "$SOURCE" != "corpus" ] && [ "$SOURCE" != "openfda_faers" ] && [ -z "${WRAP
 fi
 
 case "$STAGE" in
-    all|download|extract|load|graph|materialize|enrich|serialize|embed|passages) ;;
+    all|download|extract|load|graph|materialize|enrich|serialize|embed|passages|snapshot) ;;
     *) usage ;;
 esac
 
@@ -281,7 +281,7 @@ fi
 # `all` is in the list too: it runs a write stage, so the review wants the
 # combination refused outright, not run download-only and silently partial.
 case "$STAGE" in
-    extract|load|graph|enrich|materialize|serialize|embed|passages|all)
+    extract|load|graph|enrich|materialize|serialize|embed|passages|snapshot|all)
         [ "${EPISTEME_DRY_RUN:-0}" != "1" ] \
             || die "$SOURCE $STAGE writes the DB — --dry-run is supported on 'download' only" 3 ;;
 esac
@@ -328,6 +328,11 @@ if [ "$SOURCE" != "pmc" ] && [ "$SOURCE" != "corpus" ]; then
             ;;
         passages)
             die "passages is wired for pmc only" 3
+            ;;
+        snapshot)
+            [ "$SOURCE" = "dailymed" ] || die "snapshot is wired for dailymed only" 3
+            snapw="$HERE/$SRC_DIR/snapshot_$SOURCE.sh"
+            [ -f "$snapw" ] || die "wrapper not found: $snapw (not yet implemented?)" 3
             ;;
         serialize)
             _is_structured "$SOURCE" || die "$SOURCE $STAGE is not in SP4 — SP2 (literature) territory" 3
@@ -542,6 +547,7 @@ _lock_kind() {
     case "$1" in
         download) echo download ;;
         extract|serialize|load|graph|enrich|materialize|embed|passages) echo heavy ;;
+        snapshot) echo heavy ;;
     esac
 }
 LOCK_KIND=""     # the lock this run holds now (acquired or re-entered)
@@ -797,6 +803,11 @@ fi
 passages_args=()
 [ -n "$MAX_FILES" ] && passages_args+=(--max-files "$MAX_FILES")
 [ "$FORCE" = "1" ] && passages_args+=(--force)
+# dailymed snapshot: --force --reason R overrides its incomplete-load refusal (audited);
+# --release-id YYYY-MM-DD rides the passthrough list.
+snapshot_args=()
+[ "$FORCE" = "1" ] && snapshot_args+=(--force --reason "$REASON")
+snapshot_args+=("${passthrough[@]+"${passthrough[@]}"}")
 
 # --skip-unit NAME ... --reason R: forwarded to the one named stage only
 # (extract, serialize or load; the validation above rejects every other use).
@@ -861,6 +872,7 @@ idmapw="${idmapw:-}"
 litw="${litw:-}"
 structw="${structw:-}"
 embedw="${embedw:-}"
+snapw="${snapw:-}"
 
 # Best-effort: a down/unreachable DB must not silently skip the run_start
 # bracket. extract's own audit already degrades to a file-only mirror when
@@ -1037,6 +1049,8 @@ else
         # mesh only (validated above); not part of `all`. The trial is --limit N, which
         # reaches the wrapper through the passthrough list.
         embed)    run_stage embed bash "$embedw" "${passthrough[@]+"${passthrough[@]}"}" ;;
+        # dailymed only (validated above); not part of `all`: run it after `dailymed load`.
+        snapshot) run_stage snapshot bash "$snapw" "${snapshot_args[@]+"${snapshot_args[@]}"}" ;;
         enrich)
             if [ "$SOURCE" = "europepmc_lite" ]; then
                 run_stage enrich bash "$HERE/europepmc/lite_metadata/enrich_europepmc_lite.sh" "${load_args[@]}"
