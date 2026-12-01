@@ -2452,6 +2452,129 @@ PGDATABASE=episteme python -m episteme.data.db.fts_index build --partition artic
 |---|---|---|
 | `EPISTEME_API_LIMIT_CANDIDATE_ARTICLES` | `500,5000` | Qualifying articles that the search keeps for each tier, newest first (`<default>,<max>`; `api_settings sync`) |
 
+### 5.22 Label change history (migration 0020, `dailymed snapshot`, `label_changes`)
+
+PBRER section 4 must name the label sections that changed in the reporting interval. The DailyMed tables keep only the newest label per `setId`. The snapshot step keeps a light history from now on: one fingerprint (a sha256) per label section, per DailyMed release. No section text is kept. Design: `docs/superpowers/specs/2026-11-30-label-history-design.md`. As built: `docs/13-graphrag-design.md` sections 3.2 and 7.
+
+Parts:
+
+- **Tables** (migration 0020): `episteme.label_section_release` (one row per section per release) and `episteme.label_release` (one row per label per release: SPL version, effective date, UNIIs). Both are list-partitioned by release. The partitions are `label_section_release_<yyyymmdd>` and `label_release_<yyyymmdd>`.
+- **Step:** `dailymed snapshot` (`python -m episteme.data.dailymed.snapshot`). It is a heavy stage: it takes the heavy lock.
+- **Functions** (migration 0020): `episteme_api_internal.label_changes` (complete; the Python lookup calls it) and `episteme_api.label_changes(p_substance_key, p_from, p_to)` (public, capped). Helper: `episteme_api_internal.dmy_date`.
+- **Result limit:** family `label_changes`, default 200, maximum 2000 (`EPISTEME_API_LIMIT_LABEL_CHANGES`).
+
+#### 5.22.1 Migration 0020
+
+1. Confirm `server_version` is `19.x` (section 2.2).
+2. Apply `0020_label_history` alone, as `episteme_sys_admin`, the way section 5.21.3 does for 0019. It is not part of the section 2.3 loop. It is idempotent and light.
+3. Run the roles file `grants/0015_api_roles.sql` as superuser. The reader can execute the new public function only after it.
+4. Run `python -m episteme.reference.api_settings sync` on `episteme_test`. Expect `26 limits`: 0020 adds `label_changes`.
+5. Run the same sync on `episteme`. The API owner reads `label_section_release` and `label_release` only after the sync.
+
+#### 5.22.2 The first snapshot
+
+History starts with the first snapshot. Changes before it are not determinable.
+
+Labels that were loaded before this change have no `effective_date` in `book_meta` until a new extract and load rewrites them. Their rows keep `effective_date` NULL. A changed row of such a label has no `effective before the period` flag.
+
+1. Run the DailyMed load first (section 5.8). The snapshot refuses an incomplete load.
+2. Set `EPISTEME_RAW_ROOT` (for example `D:/episteme/01_raw`) and, if needed, `EPISTEME_PROCESSED_ROOT` (default `./02_processed`). The step reads the raw zips and the extract and load records of the processed root.
+3. Run the snapshot through the pipeline wrapper. The wrapper loads `.env`, needs `EPISTEME_ACTOR` and takes the heavy lock. The step finds the release id itself (the rule is in section 5.22.3):
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh dailymed snapshot
+```
+
+4. Give `--release-id YYYY-MM-DD` only when the step stops with `the release date cannot be read from the name; use --release-id` (a zip with no date in its name). Then use the date of the newest raw input that the load used.
+5. The open item "dailymed bad zip" (a DailyMed zip that the extract could not read) can make the first completeness check refuse: the cause names the failed input. Fix it and load again. If the cause is known and accepted, run `PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh dailymed snapshot --force --reason "<why>"`. This writes a `force_override` audit row with the causes in the same transaction. The labels that the failed input holds are missing from this release, and the next release shows them as added.
+6. Expect the last line `done release_id=<date> partition=label_section_release_<yyyymmdd> rows=<n> labels=<n> replaced=False`. `rows` equals the number of DailyMed rows in `label_section`. `labels` equals the number of DailyMed labels.
+7. Check `SELECT release_id, rows, status, is_latest FROM episteme.reg_release WHERE dataset = 'dailymed_sections'`. Expect one row with `loaded` and `is_latest` true.
+8. The step runs `ANALYZE` on the two new partitions after the commit. Run `ANALYZE` by hand only if it prints `WARNING: ANALYZE ... failed`.
+9. Do the same on `episteme` (without `PGDATABASE=episteme_test`).
+
+Size per release: the first snapshot on `episteme` (release `2026-11-10`, run 2026-12-01) wrote 3,206,725 section rows for 139,037 labels. `label_section_release_20261110` is 1,081 MB with its indexes (the design estimated 0.35 GB). `label_release_20261110` is 43 MB (140,626 rows). The run took 5 minutes. Plan about 1.1 GB per release.
+
+#### 5.22.3 After every DailyMed load
+
+Run this after every DailyMed load, monthly or daily:
+
+```bash
+PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh dailymed snapshot
+```
+
+The step needs no argument. It does this:
+
+- It connects as the table owner (`episteme_sys_admin`, password key `EPISTEME_SYS_ADMIN_PASSWORD`). `ATTACH PARTITION` and `TRUNCATE` need that role.
+- It takes the release id from the raw zips that the extract reads. A monthly zip `dm_spl_monthly_update_<mon><yyyy>.zip` dates to the last day of that month. A daily zip `dm_spl_daily_update_<mmddyyyy>.zip` dates to its own date. A full release zip `dm_spl_release_*` has no date in its name, so it dates to its file modification time (UTC date), which is the download date. The release id is the newest of these dates. A zip with no date in its name (a weekly update) stops the run: give `--release-id`.
+- It writes the two partitions, the `reg_release` row (`dataset = 'dailymed_sections'`, `status = 'loaded'`, `is_latest` true for the newest only) and a `load_commit` audit row in one transaction.
+- A re-run for the same release id replaces that partition only. When a newer release is kept, a re-run is refused: reports may cite the snapshot that it would replace. `--force --reason` overrides it (audited); the newer release stays `is_latest`.
+- It reads in one `REPEATABLE READ` transaction, in pages of `EPISTEME_DAILYMED_SNAPSHOT_BATCH_LABELS` labels (default 1000).
+- **Locks.** A new release partition is first a standalone table. The step fills it and then attaches it (`ATTACH PARTITION`) at the end of the same transaction. The attach takes `SHARE UPDATE EXCLUSIVE` on the parent table, so `label_changes` calls go on during the whole run. A re-run of an existing release empties its partition (`TRUNCATE`) and fills it again: calls that read that release wait until the commit.
+
+**Refusals.** Each refusal exits 1 and prints the cause. Nothing is written.
+
+| Refusal | What to do |
+|---|---|
+| The release id is older than the newest kept release, and it is not kept | No override. Snapshots are taken in load order. Check the release id |
+| A re-run of a kept release while a newer release is kept | Reports may cite the old snapshot. Re-run it only with a reason: `run_pipeline.sh dailymed snapshot --release-id <date> --force --reason "<why>"` (a `force_override` row) |
+| The last extract or load is incomplete: a failed or held bucket or part, a failed label that is not an accepted discarded setId, a staging shard with no load marker, parts that wait to be retired, or a raw zip newer than the last extract | Fix the cause and load again. Or run `run_pipeline.sh dailymed snapshot --force --reason "<why>"` (audited: a `force_override` row in the same transaction). A partial load shows its missing labels as removed, so use `--force` only with a reason you can defend |
+| A label has no usable `version`, or its `effective_date` is not `YYYY-MM-DD` | Check the label named in the message |
+| A count check fails (rows or UNIIs written differ from the rows read) | The transaction rolls back. Run the step again. Report a repeat |
+
+The 6 setIds that the owner discarded (section 5.8) never count as an incomplete load.
+
+#### 5.22.4 Safety sections
+
+`label_changes` marks a change in a safety section (`safety_section`). A subsection is a safety section when the nearest section that holds it (itself included) has a safety code: a warnings and precautions subsection such as `5.3 Hepatotoxicity` is coded `42229-5`, and it is a safety section because of its parent `43685-7`. The snapshot stores that code in `label_section_release.safety_loinc`. The list is `LABEL_SAFETY_LOINC` in `src/episteme/config.py` (a policy, no environment key):
+
+| Code | Section |
+|---|---|
+| `34066-1` | Boxed warning |
+| `34070-3` | Contraindications |
+| `43685-7` | Warnings and precautions |
+| `34071-1` | Warnings |
+| `42232-9` | Precautions |
+| `34084-4` | Adverse reactions |
+| `34073-7` | Drug interactions |
+| `43684-0` | Use in specific populations |
+
+Confirm each code against the loaded data once. Run this query:
+
+```sql
+SELECT loinc_code, count(*), min(title)
+FROM episteme.label_section
+WHERE article_id LIKE 'dailymed:%'
+  AND loinc_code IN ('34066-1','34070-3','43685-7','34071-1','42232-9','34084-4','34073-7','43684-0')
+GROUP BY 1;
+```
+
+Expect eight rows. A code with no rows means that the list does not match the data. Report it before the first report.
+
+#### 5.22.5 The next DailyMed extract
+
+The sample gate hash of `dailymed` covers the import closure of the extract. `spl.py` and `extract_dailymed.py` changed (the SPL `effective_date`), so the old pass is not valid. The next DailyMed `extract` needs a new `--sample` pass (section 4.9):
+
+```bash
+PGDATABASE_SECONDARY=episteme_test bash scripts/data/run_pipeline.sh dailymed extract --sample
+```
+
+Then run the full extract and load (section 5.8), then the snapshot (section 5.22.3). Labels that this load rewrites get their `effective_date`.
+
+#### 5.22.6 How `label_changes` works
+
+- **Releases.** The base release is the newest kept release on or before `p_from`. The end release is the newest kept release on or before `p_to`. If no kept release is on or before `p_from`, the base is the first kept release and the note is `history starts <date>; changes before it are not determinable`. If no kept release is on or before `p_to`, there is no US comparison and the note is `US: no release on or before <p_to>`. If base and end are the same release, the note is `one release only in the period` and no US rows come back. If the end release is older than `p_to`, the note is `changes after <end> up to <p_to> are not covered` (also with one release). If the newest kept release is older than `p_to`, the note is `history ends <date>`.
+- **Change rule** (stated in every result): `changed = different sha256 of the whitespace-normalised section text, its own heading number left out`. Whitespace runs become one space, the text is trimmed, case and punctuation stay. When the text starts with the section's own heading, the heading's leading number (`5.3`) is not hashed. The hash covers the section's own text: its span without the spans of its child sections. A change in a subsection is reported once, at that subsection.
+- **Section identity:** `(set_id, loinc_code, title_norm, occurrence)`. `title_norm` is the whitespace-normalised title without its leading number (`5.3`), in lower case. The hash leaves out the number of the section's own heading too. A new subsection that renumbers the later ones therefore gives one added row only, not removed and added pairs or changed rows. `occurrence` counts 1, 2, ... among the sections of the label with the same code and `title_norm`, in document order. One inserted section does not move the later ones.
+- **Rows.** One row per changed, added or removed section, and per added or removed label. A label whose SPL version changed with no section text change is reported as `version_only`. A section hash that differs while the SPL version is the same is `processing_change`, with the note `SPL version unchanged: processing change`: the label was not revised, the fingerprint changed (for example after a change of the parser). A row whose new version took effect before `p_from` has the flag `effective before the period`. A label with no `effective_date` has no flag. The row text names the product (the stored label title) and the set id.
+- **Labels per release.** `label_release` keeps which labels and substances each release held, so a label that a later load dropped is reported as removed.
+- **Net changes.** The result states: `net changes between two releases; a change made and undone between them is not visible`.
+- **EU rows.** The lookup reads the EMA medicines releases (`ema_medicines`) that bracket the period. If no EMA release is on or before `p_from`, the base is the first one and the note is `EU history starts <release>`. If no EMA release is on or before `p_to`, there is no EU comparison and the note is `EU: no release on or before <p_to>`. The row text ends with the match: `matched by EPAR` or `matched by name`. Their dates are text in the form `DD/MM/YYYY`. One row per product whose `revision_number` or `last_updated_date` differs between the two releases, or whose `last_updated_date` falls in the period. A product that is new in the end release counts as revised. Each EU row has the note `EU: revision date only; no section-level history`. EU rows are shown also when only one US release lies in the period.
+- **Budget.** The time budget of section 5.19 applies. There is no partial result: a call that runs out of budget gives no rows and a note.
+
+Rollback of one release: as `episteme_sys_admin`, run `DROP TABLE episteme.label_section_release_<yyyymmdd>, episteme.label_release_<yyyymmdd>` and delete the matching `reg_release` row. Do this only for the newest release.
+
+PBRER section 4 lists, in this order: the safety-section changes in the interval, the other US changes in the interval, the US changes effective before the interval (under their own heading), the EU revisions, the current label sections, the basis line and the notes.
+
 ---
 
 ## 8. Ops cadence
