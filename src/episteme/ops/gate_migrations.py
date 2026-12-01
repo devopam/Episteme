@@ -10,7 +10,10 @@ A marker is ``table:<schema>.<name>``, ``column:<schema>.<table>.<column>``,
 ``index:<schema>.<name>``, ``virtual:<schema>.<table>.<column>`` (the column is a
 VIRTUAL generated column, ``pg_attribute.attgenerated = 'v'``) or
 ``function:<schema>.<name>(<argument types>)`` (``to_regprocedure`` finds that exact
-signature, so another overload of the name does not count). Every migration
+signature, so another overload of the name does not count) or
+``function_body:<schema>.<name>(<argument types>):<text>`` (that function exists and its
+body, ``pg_proc.prosrc``, contains ``<text>``: it tells a migration that only replaces a
+function body from the one before it). Every migration
 file needs an entry (a test enforces it). Note: the 0004 indexes are dropped on
 purpose during a bulk load, so 0004 can show as missing while a load is in
 progress.
@@ -108,11 +111,11 @@ MIGRATION_MARKERS: dict[str, list[str]] = {
         "function:episteme_api_internal.passage_candidates"
         "(text, text[], tsquery[], jsonb, integer, timestamp with time zone)",
     ],
-    # 0022 replaces the body of the 0021 function and adds no object: no marker kind
-    # can tell 0022 from 0021, so it has the same marker.
+    # 0022 replaces the body of the 0021 function: its marker reads the body.
     "0022_passages_probe_fence.sql": [
-        "function:episteme_api_internal.passage_candidates"
-        "(text, text[], tsquery[], jsonb, integer, timestamp with time zone)",
+        "function_body:episteme_api_internal.passage_candidates"
+        "(text, text[], tsquery[], jsonb, integer, timestamp with time zone)"
+        ":limit_for('probe_chunk')",
     ],
 }
 
@@ -155,6 +158,15 @@ def _present(cur: Any, marker: str) -> bool:
         if "(" not in ref:
             raise ValueError(f"function marker needs argument types: {marker}")
         cur.execute("SELECT to_regprocedure(%s) IS NOT NULL", (ref,))
+    elif kind == "function_body":
+        signature, sep, text = ref.partition("):")
+        if not sep or "(" not in signature or not text:
+            raise ValueError(f"function_body marker needs <signature>:<text>: {marker}")
+        cur.execute(
+            "SELECT coalesce((SELECT pg_catalog.strpos(p.prosrc, %s) > 0 FROM pg_catalog.pg_proc p "
+            "WHERE p.oid = pg_catalog.to_regprocedure(%s)), false)",
+            (text, signature + ")"),
+        )
     else:
         raise ValueError(f"unknown migration marker: {marker}")
     return bool(cur.fetchone()[0])

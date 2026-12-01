@@ -50,6 +50,7 @@ def test_api_limits_defaults(clean):
         "narrower_max": (50, 200),
         "label_changes": (200, 2000),
         "candidate_articles": (500, 5000),
+        "probe_chunk": (2000, 20000),
     }
 
 

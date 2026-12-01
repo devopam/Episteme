@@ -1209,6 +1209,43 @@ def test_candidates_rarest_first_same_result(seeded):
             assert broad["not_run"] is False and broad["missing"] == []
 
 
+def test_candidates_probe_chunk_one_same_result(seeded):
+    """Migration 0022: with probe_chunk 1 every probe runs one id per statement. The result
+    (articles, basis, capped, bands) equals the result with the default chunk, on both
+    tiers and in both descriptor orders. A past deadline still gives not_run."""
+    y = _year_now(seeded)
+    _add_pubmed(seeded, "701", y, "Brontavex was given.", ["Quellaric Disease"])
+    _add_pubmed(seeded, "702", y, "No drug was given.", ["Quellaric Disease"])
+    _add_pubmed(seeded, "703", y - 3, "Quellaric disease and brontavex.", None)
+    _add_pubmed(seeded, "704", y - 1, "Quellaric disease seen.", ["Quellaric Disease", "Brontavex"])
+    _add_pubmed(seeded, "705", y - 6, "Brontavex alone.", None)
+    _add_pubmed(seeded, "706", y - 6, "Quellaric disease, brontavex later.", None)
+    _add_pmc(seeded, "PMC701", "9701", y, "Brontavex was given.", [_P])
+    _add_pmc(seeded, "PMC702", "9702", y, "No drug was given.", [_P])
+    _add_pmc(seeded, "PMC703", "9703", y - 2, "Quellaric disease seen.", [_P, _Q])
+    _add_pmc(seeded, "PMC704", None, y - 4, "Quellaric disease with brontavex.")
+    _add_pmc(seeded, "PMC705", None, y - 5, "Quellaric disease, brontavex later.")
+    calls = [
+        (tier, uis, cap)
+        for tier in ("abstract", "full_text")
+        for uis in ([_P, _Q], [_Q, _P])
+        for cap in (10, 2)
+    ]
+    want = {c: _cands(seeded, c[0], c[1], cap=c[2]) for c in calls}
+    assert len(_cand_ids(want[("abstract", [_P, _Q], 10)])) == 4
+    assert len(_cand_ids(want[("full_text", [_P, _Q], 10)])) == 4
+    _set_limit(seeded, "probe_chunk", 1)
+    try:
+        for c in calls:
+            assert _cands(seeded, c[0], c[1], cap=c[2]) == want[c], c
+        for tier in ("abstract", "full_text"):
+            late = _cands(seeded, tier, [_P, _Q], secs=-1.0)
+            assert late["not_run"] is True, tier
+            assert late["articles"] == [] and late["capped"] is False, tier
+    finally:
+        api_settings.sync(seeded)
+
+
 def test_candidates_bad_tier_raises(seeded):
     with pytest.raises(psycopg.errors.RaiseException):
         _cands(seeded, "openalex", [_P])
@@ -1219,8 +1256,10 @@ def _probe_template() -> str:
     """The format() template of the abstract text-route probe of passage_candidates
     (migration 0022), as the SQL string value."""
     text = (MIGRATIONS / "0022_passages_probe_fence.sql").read_text("utf-8")
+    # The regex expects the exact layout of the 0022 probe format() call; the guard of
+    # the probe shape is the structural test in test_migration_0022.
     m = re.search(
-        r"EXECUTE pg_catalog\.format\(\s*'((?:[^']|'')*)',\s*v_band_b, v_in_b, v_q::text\)",
+        r"v_sql := pg_catalog\.format\(\s*'((?:[^']|'')*)',\s*v_band_b, v_in_b, v_q::text\)",
         text,
     )
     assert m, "no probe template"

@@ -1,7 +1,8 @@
-"""Migration 0022 (passage search, probe fence): a new body of passage_candidates. Each
-text-route probe reads the candidate rows by primary key in a subquery fenced with
-OFFSET 0 and tests fts_doc outside the fence. Text checks (non-pg) and an idempotent
-apply after 0021 (pg: episteme_test only, needs the pg_textsearch extension)."""
+"""Migration 0022 (passage search, probe fence): the probe_chunk limit family and a new
+body of passage_candidates. Each text-route probe reads the candidate rows by primary
+key in a subquery fenced with OFFSET 0, in chunks of probe_chunk ids with a deadline
+check before each chunk, and tests fts_doc outside the fence. Text checks (non-pg) and
+an idempotent apply after 0021 (pg: episteme_test only, needs pg_textsearch)."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from episteme import config
 from episteme.ops import gate_migrations
 
 _DB_DIR = Path(__file__).resolve().parents[2] / "src/episteme/data/db"
@@ -33,6 +35,16 @@ _FTS_S = (
 _FENCE_COLUMNS = (
     "SELECT b.article_id, b.year, b.source, b.title, b.abstract,",
     "b.body_text, b.text_override",
+)
+# The variables 0022 adds to the DECLARE block of passage_candidates.
+_NEW_VARS = (
+    "    v_pchunk    int := "
+    "pg_catalog.greatest(episteme_api_internal.limit_for('probe_chunk'), 1);\n"
+    "    v_off       int;\n"
+    "    v_chunk     text[];\n"
+    "    v_sql       text;\n"
+    "    v_c_ids     text[];\n"
+    "    v_c_years   int[];\n"
 )
 # The text route of passage_candidates: from its comment to the hit bookkeeping.
 _TEXT_ROUTE = re.compile(
@@ -59,10 +71,16 @@ def _text_route(body: str) -> str:
     return m.group(0)
 
 
+def _probe_branch(body: str) -> str:
+    """The probe branch of the text route: a further descriptor, both tiers."""
+    route = _text_route(body)
+    return route[route.index("                ELSE\n                    -- Probe") :]
+
+
 def _probes(body: str) -> list[str]:
     """Each text-route statement that restricts article_body to the running intersection:
-    the static full-text one (b.article_id = ANY (v_s)) and every dynamic one that takes
-    v_in_b (b.article_id = ANY ($1))."""
+    the dynamic abstract one that takes v_in_b (b.article_id = ANY ($1)) and the static
+    full-text one (b.article_id = ANY (v_chunk))."""
     route = _code(_text_route(body))
     statements = re.findall(r"(?:SELECT|EXECUTE).*?;", route, re.S)
     out = [s for s in statements if "b.article_id = ANY" in s or "v_in_b" in s]
@@ -90,18 +108,41 @@ def test_0022_replaces_only_passage_candidates():
     assert list(_functions(_MIGRATION)) == [_HELPER]
     for word in ("DROP ", "ALTER ", "CREATE TABLE", "CREATE INDEX", "TRUNCATE", "DELETE "):
         assert word not in code, word
-    assert "INSERT INTO" not in code
+    assert re.findall(r"INSERT INTO [\w.]+", code) == [
+        "INSERT INTO episteme_api_internal.result_limit"
+    ]
+
+
+def test_0022_seeded_limit_equals_config():
+    text = _MIGRATION.read_text(encoding="utf-8")
+    block = re.search(
+        r"INSERT INTO episteme_api_internal\.result_limit.*?VALUES(.*?)ON CONFLICT", text, re.S
+    )
+    assert block, "0022 must seed result_limit"
+    seeded = {
+        m.group(1): (int(m.group(2)), int(m.group(3)))
+        for m in re.finditer(r"\('(\w+)',\s*(\d+),\s*(\d+)\)", block.group(1))
+    }
+    assert seeded == {"probe_chunk": (2000, 20000)}
+    assert config.API_RESULT_LIMITS["probe_chunk"] == (2000, 20000)
+    assert "ON CONFLICT (family) DO NOTHING" in text
+    # The seed comes before the function that reads it.
+    assert text.index("VALUES ('probe_chunk'") < text.index("CREATE OR REPLACE FUNCTION")
 
 
 def test_0022_header_states_why():
     text = _MIGRATION.read_text(encoding="utf-8")
     header = text.split("BEGIN;", 1)[0]
-    for piece in ("OFFSET 0", "104,766", "99,146", "18.6 s", "6,986", "4.1 s"):
+    for piece in ("OFFSET 0", "104,766", "99,146", "18.6 s", "6,986", "4.1 s", "probe_chunk"):
         assert piece in header, piece
-    # The comment block of the function says it too.
+    assert "28 limits" in header
+    # The comment block of the function says it too, with the known limit.
     comment = text[text.index("-- passage_candidates: the qualifying") :]
     comment = comment[: comment.index("CREATE OR REPLACE FUNCTION")]
     assert "OFFSET 0" in comment and "18.6 s" in comment and "4.1 s" in comment
+    assert "Known limit" in comment and "to_tsvector" in comment
+    assert "limit_for('probe_chunk')" in comment and "stored tsvector column" in comment
+    assert "each route query and each probe\n--     chunk" in comment
 
 
 def test_0022_signature_and_settings_as_0021():
@@ -111,10 +152,12 @@ def test_0022_signature_and_settings_as_0021():
 
 
 def test_0022_changes_only_the_text_route():
-    """Outside the text route, the 0022 body equals the 0021 body."""
+    """Outside the text route and the new variables, the 0022 body equals the 0021 body."""
     new = _body(_functions(_MIGRATION)[_HELPER])
     old = _body(_functions(_PREVIOUS)[_HELPER])
-    assert _TEXT_ROUTE.sub("<text route>", new) == _TEXT_ROUTE.sub("<text route>", old)
+    assert new.count(_NEW_VARS) == 1
+    new_rest = _TEXT_ROUTE.sub("<text route>", new.replace(_NEW_VARS, ""))
+    assert new_rest == _TEXT_ROUTE.sub("<text route>", old)
     assert _text_route(new) != _text_route(old)
 
 
@@ -145,12 +188,48 @@ def test_probes_read_candidates_behind_a_fence():
         # The result columns come from the fenced rows.
         assert "pg_catalog.array_agg(s.article_id)" in probe[:start]
         assert "pg_catalog.array_agg(s.year)" in probe[:start]
-    full_text, abstract = probes
-    assert "WHERE b.source = 'pmc'\n" in full_text and "AND b.article_id = ANY (v_s)" in full_text
+    abstract, full_text = probes
+    assert "WHERE b.source = 'pmc'\n" in full_text
+    assert "AND b.article_id = ANY (v_chunk)" in full_text
     assert f"{_FTS_S} @@ v_q;" in full_text
     assert "WHERE b.source = ''pubmed'' AND %s%s\n" in abstract
     assert f"{_FTS_S} @@ %L::pg_catalog.tsquery'" in abstract
-    assert "v_band_b, v_in_b, v_q::text)" in abstract and "USING v_s;" in abstract
+    assert "v_band_b, v_in_b, v_q::text);" in abstract
+    # No probe reads the whole running intersection in one statement.
+    route = _code(_text_route(_body(_functions(_MIGRATION)[_HELPER])))
+    assert "ANY (v_s)" not in route and "USING v_s" not in route
+
+
+def test_probes_run_in_chunks_with_deadline_checks():
+    """The probe of a further descriptor runs on chunks of v_pchunk ids of S; the deadline
+    is checked before each chunk (a late chunk: the not_run result); the chunk results
+    are joined into v_r_ids and v_r_years."""
+    body = _body(_functions(_MIGRATION)[_HELPER])
+    assert _NEW_VARS in body
+    branch = _code(_probe_branch(body))
+    loop = branch[branch.index("WHILE v_off < pg_catalog.cardinality(v_s) LOOP") :]
+    loop = loop[: loop.index("END LOOP;")]
+    assert branch.index("v_off := 0;") < branch.index("WHILE v_off")
+    assert "v_r_ids := ARRAY[]::text[];" in branch and "v_r_years := ARRAY[]::int[];" in branch
+    late = (
+        "IF pg_catalog.clock_timestamp() >= p_deadline THEN\n"
+        "                            RETURN pg_catalog.jsonb_build_object(\n"
+        "                                'articles', '[]'::jsonb, 'capped', false, "
+        "'not_run', true,\n"
+        "                                'missing', pg_catalog.to_jsonb(v_missing), "
+        "'bands', v_bands);"
+    )
+    assert loop.count(late) == 1
+    check = loop.index(late)
+    assert check < loop.index("v_chunk := v_s[v_off + 1 : v_off + v_pchunk];")
+    assert check < loop.index("SELECT coalesce(pg_catalog.array_agg(s.article_id)")
+    assert check < loop.index("EXECUTE v_sql INTO v_c_ids, v_c_years USING v_chunk;")
+    assert "INTO v_c_ids, v_c_years\n" in loop
+    assert "v_r_ids := v_r_ids || v_c_ids;" in loop
+    assert "v_r_years := v_r_years || v_c_years;" in loop
+    assert loop.rstrip().endswith("v_off := v_off + v_pchunk;")
+    # The abstract statement is built once per descriptor, before the chunks.
+    assert branch.index("v_sql := pg_catalog.format(") < branch.index("WHILE v_off")
 
 
 def test_first_descriptor_text_route_reads_the_index():
@@ -159,14 +238,14 @@ def test_first_descriptor_text_route_reads_the_index():
     body = _body(_functions(_MIGRATION)[_HELPER])
     route = _text_route(body)
     assert route.count(f"{_FTS_B} @@") == 2
-    assert "OFFSET 0" not in route.split("ELSIF p_tier = 'full_text' THEN", 1)[0]
+    assert "OFFSET 0" not in route.split("ELSIF v_j = 1 THEN", 1)[0]
     a = route.index("ELSIF v_j = 1 THEN")
     full_set = route[a : route.index("                ELSE\n", a)]
     assert "WHERE b.source = ''pubmed'' AND %s\n" in full_set
     assert f"AND {_FTS_B} @@ %L::pg_catalog.tsquery'" in full_set
     assert "v_band_b, v_q::text)" in full_set
     assert "ANY" not in full_set and "OFFSET" not in full_set and "USING" not in full_set
-    pmc = route[: route.index("ELSIF p_tier = 'full_text' THEN")]
+    pmc = route[: route.index("ELSIF v_j = 1 THEN")]
     assert "IF p_tier = 'full_text' AND v_j = 1 THEN" in pmc
     assert f"AND {_FTS_B} @@ v_q\n" in pmc
     # Probes only for a further descriptor.
@@ -186,11 +265,13 @@ def test_passage_candidates_only_limit_is_the_cap():
 
 
 def test_0022_gate_marker():
-    """0022 adds no object: it has the 0021 function marker (no marker kind tells the
-    two apart)."""
-    assert gate_migrations.MIGRATION_MARKERS["0022_passages_probe_fence.sql"] == [
-        f"function:{_SIGNATURE}"
-    ]
+    """0022 replaces a function body: its marker reads the body for a text that only the
+    0022 body has."""
+    marker = f"function_body:{_SIGNATURE}:limit_for('probe_chunk')"
+    assert gate_migrations.MIGRATION_MARKERS["0022_passages_probe_fence.sql"] == [marker]
+    text = marker.rsplit("):", 1)[1]
+    assert text in _body(_functions(_MIGRATION)[_HELPER])
+    assert text not in _body(_functions(_PREVIOUS)[_HELPER])
 
 
 # ---------------------------------------------------------------------------
@@ -215,7 +296,14 @@ def test_0022_idempotent(pg_conn):
             (_SIGNATURE,),
         )
         (src, settings) = cur.fetchone()
+        cur.execute(
+            "SELECT default_limit, max_limit FROM episteme_api_internal.result_limit "
+            "WHERE family = 'probe_chunk'"
+        )
+        limit = cur.fetchone()
     pg_conn.commit()
+    assert limit == config.API_RESULT_LIMITS["probe_chunk"]
     assert src.count("OFFSET 0) s") == 2
+    assert "limit_for('probe_chunk')" in src
     assert "enable_seqscan=off" in settings
     assert "search_path=pg_catalog, pg_temp" in settings

@@ -345,7 +345,8 @@ def test_every_migration_file_has_markers():
     for markers in gate_migrations.MIGRATION_MARKERS.values():
         assert 1 <= len(markers) <= 3
         assert all(
-            m.split(":")[0] in ("table", "column", "index", "virtual", "function") for m in markers
+            m.split(":")[0] in ("table", "column", "index", "virtual", "function", "function_body")
+            for m in markers
         )
 
 
@@ -361,6 +362,10 @@ class _MarkerCur:
         return False
 
     def execute(self, sql, params=None):
+        if "prosrc" in sql:
+            text, signature = params
+            self._ans = f"function_body:{signature}:{text}" in self.present
+            return
         kind = (
             "table"
             if "to_regclass" in sql
@@ -462,6 +467,55 @@ def test_function_marker_query():
     assert params == ("episteme_api_internal.year_windows(int, int, int, int)",)
     with pytest.raises(ValueError):
         gate_migrations._present(_Cur(), "function:episteme_api_internal.year_windows")
+
+
+_PC = (
+    "episteme_api_internal.passage_candidates"
+    "(text, text[], tsquery[], jsonb, integer, timestamp with time zone)"
+)
+
+
+def test_function_body_marker_tells_0022_from_0021():
+    """0022 only replaces the body of the 0021 function: its marker reads the body. A
+    database with the 0021 body has the 0021 marker and misses the 0022 one."""
+    marker = f"function_body:{_PC}:limit_for('probe_chunk')"
+    assert gate_migrations.MIGRATION_MARKERS["0021_passages_articles_first.sql"] == [
+        f"function:{_PC}"
+    ]
+    assert gate_migrations.MIGRATION_MARKERS["0022_passages_probe_fence.sql"] == [marker]
+    names = ["0021_passages_articles_first.sql", "0022_passages_probe_fence.sql"]
+    conn = _MarkerConn({f"function:{_PC}"})
+    assert gate_migrations.missing_markers(conn, names) == {
+        "0022_passages_probe_fence.sql": [marker]
+    }
+    conn.present |= {marker}
+    assert gate_migrations.missing_markers(conn, names) == {}
+
+
+def test_function_body_marker_query():
+    """The signature (up to its closing parenthesis) goes to to_regprocedure, the text
+    after it to strpos on pg_proc.prosrc; a missing function counts as missing."""
+    seen = []
+
+    class _Cur:
+        def execute(self, sql, params=None):
+            seen.append((sql, params))
+
+        def fetchone(self):
+            return (False,)
+
+    assert not gate_migrations._present(_Cur(), f"function_body:{_PC}:OFFSET 0) s")
+    sql, params = seen[0]
+    assert "pg_catalog.to_regprocedure" in sql and "p.prosrc" in sql
+    assert "coalesce(" in sql
+    assert params == ("OFFSET 0) s", _PC)
+    for bad in (
+        "function_body:episteme_api_internal.passage_candidates",
+        f"function_body:{_PC}",
+        f"function_body:{_PC}:",
+    ):
+        with pytest.raises(ValueError):
+            gate_migrations._present(_Cur(), bad)
 
 
 @pytest.mark.pg
