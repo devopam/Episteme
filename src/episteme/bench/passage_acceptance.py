@@ -16,6 +16,7 @@ Outputs in ``--out``:
 A call that the reader cancels (statement timeout) is recorded as ``cancelled`` and the run
 goes on. ``results.json`` also has ``cancelled``, ``not_run``, ``latency_ms`` and ``gate``.
 Both files are written again after every question.
+The exit code is 0 only when the gate passes and no question failed the repeat check.
 Needs the reader database and the local cross-encoder cache (run on the local machine).
 
 Usage::
@@ -170,6 +171,7 @@ def run(
     rows: list[dict[str, Any]] = []
     summary = _summarize(rows)
     sheet = ["# Passage search acceptance sheet", ""]
+    _write(out_dir, summary, sheet)
     for q in selected:
         first, total_ms = _call(service, q)
         stats = first.get("stats") or {}
@@ -235,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         f"{summary['not_reranked']} not reranked, out={out_dir}"
     )
     print(f"passage_acceptance: gate {summary['gate']}")
-    return 0 if summary["repeat_failures"] == 0 else 1
+    return 0 if summary["gate"]["pass"] and summary["repeat_failures"] == 0 else 1
 
 
 if __name__ == "__main__":

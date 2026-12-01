@@ -216,3 +216,34 @@ def test_files_written_after_each_question(tmp_path: Path) -> None:
     data = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
     assert len(data["questions"]) == 1
     assert "Does metformin" in (tmp_path / "sheet.md").read_text(encoding="utf-8")
+
+
+def test_limit_zero_writes_header_files(tmp_path: Path) -> None:
+    out = pa.run(FakeService(), QUESTIONS, tmp_path, limit=0)
+    assert out["questions"] == []
+    assert json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))["questions"] == []
+    assert (tmp_path / "sheet.md").read_text(encoding="utf-8").startswith("# Passage search")
+
+
+def _run_main(monkeypatch, tmp_path: Path, service: FakeService) -> int:
+    from episteme.reference import question_mcp
+
+    class FakeDB:
+        def __init__(self, conninfo) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    acceptance = tmp_path / "acc.json"
+    acceptance.write_text(json.dumps(QUESTIONS[:1]), encoding="utf-8")
+    monkeypatch.setattr(question_mcp, "reader_conninfo", lambda settings: "x")
+    monkeypatch.setattr(question_mcp, "ReaderDB", FakeDB)
+    monkeypatch.setattr(question_mcp, "QuestionService", lambda db, log: service)
+    return pa.main(["--acceptance", str(acceptance), "--out", str(tmp_path / "out")])
+
+
+def test_main_exit_code_follows_gate(monkeypatch, tmp_path: Path, capsys) -> None:
+    assert _run_main(monkeypatch, tmp_path, FakeService()) == 0
+    assert "gate {" in capsys.readouterr().out
+    assert _run_main(monkeypatch, tmp_path, CancelService({1})) == 1
