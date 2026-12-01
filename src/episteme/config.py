@@ -381,6 +381,9 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     # Not a row cap: narrower MeSH descriptors that search_passages adds in all when
     # include_narrower is set.
     "narrower_max": (50, 200),
+    # Not a row cap: search_passages scores the passages (or abstracts) of at most this
+    # many qualifying articles per tier, the newest first.
+    "candidate_articles": (500, 5000),
 }
 _API_LIMIT_PREFIX = "EPISTEME_API_LIMIT_"
 

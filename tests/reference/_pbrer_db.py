@@ -33,6 +33,7 @@ _MIGRATION_FILES = (
     "0017_api_no_timeouts.sql",
     "0018_question_terms.sql",
     "0019_passages.sql",
+    "0021_passages_articles_first.sql",
 )
 
 

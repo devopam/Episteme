@@ -49,7 +49,7 @@ $$;
 -- ---------------------------------------------------------------------------
 -- The owner's SELECT on episteme: exactly the relations below
 -- ---------------------------------------------------------------------------
--- c_read: every relation that a function body of the API migrations (0015 to 0019) reads
+-- c_read: every relation that a function body of the API migrations (0015 to 0021) reads
 -- (FROM/JOIN episteme.<name>, including the dynamic SQL); a test derives the same list
 -- from the migration. Partitioned tables need the grant on the parent only: a query
 -- through the parent does not check the partitions' privileges, and no function names a

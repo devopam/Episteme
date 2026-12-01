@@ -99,6 +99,10 @@ MIGRATION_MARKERS: dict[str, list[str]] = {
         "table:episteme.article_passage",
         "function:episteme_api.search_passages(text[], boolean)",
     ],
+    "0021_passages_articles_first.sql": [
+        "function:episteme_api_internal.passage_candidates"
+        "(text, text[], tsquery[], jsonb, integer, timestamp with time zone)",
+    ],
 }
 
 DEFERRED_MIGRATIONS: dict[str, str] = {
