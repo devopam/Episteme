@@ -1228,16 +1228,16 @@ def test_candidates_probe_chunk_one_same_result(seeded):
     calls = [
         (tier, uis, cap)
         for tier in ("abstract", "full_text")
-        for uis in ([_P, _Q], [_Q, _P])
+        for uis in ((_P, _Q), (_Q, _P))
         for cap in (10, 2)
     ]
-    want = {c: _cands(seeded, c[0], c[1], cap=c[2]) for c in calls}
-    assert len(_cand_ids(want[("abstract", [_P, _Q], 10)])) == 4
-    assert len(_cand_ids(want[("full_text", [_P, _Q], 10)])) == 4
+    want = {c: _cands(seeded, c[0], list(c[1]), cap=c[2]) for c in calls}
+    assert len(_cand_ids(want[("abstract", (_P, _Q), 10)])) == 4
+    assert len(_cand_ids(want[("full_text", (_P, _Q), 10)])) == 4
     _set_limit(seeded, "probe_chunk", 1)
     try:
         for c in calls:
-            assert _cands(seeded, c[0], c[1], cap=c[2]) == want[c], c
+            assert _cands(seeded, c[0], list(c[1]), cap=c[2]) == want[c], c
         for tier in ("abstract", "full_text"):
             late = _cands(seeded, tier, [_P, _Q], secs=-1.0)
             assert late["not_run"] is True, tier
