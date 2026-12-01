@@ -149,10 +149,11 @@ def test_passage_candidates_order_bands_and_deadline():
 
 
 def test_passage_candidates_is_in_schema_sql():
-    new = _functions(_MIGRATION)
+    """schema.sql carries passage_candidates once. 0022 replaces its body: schema.sql
+    carries the 0022 body (checked in test_migration_0022)."""
+    later = _functions(_MIGRATIONS / "0022_passages_probe_fence.sql")
+    assert _HELPER in later
     schema_text = (_DB_DIR / "schema.sql").read_text(encoding="utf-8")
-    schema = _functions(_DB_DIR / "schema.sql")
-    assert schema.get(_HELPER) == new[_HELPER]
     assert schema_text.count(f"CREATE OR REPLACE FUNCTION {_HELPER}(") == 1
 
 

@@ -1213,3 +1213,47 @@ def test_candidates_bad_tier_raises(seeded):
     with pytest.raises(psycopg.errors.RaiseException):
         _cands(seeded, "openalex", [_P])
     seeded.rollback()
+
+
+def _probe_template() -> str:
+    """The format() template of the abstract text-route probe of passage_candidates
+    (migration 0022), as the SQL string value."""
+    text = (MIGRATIONS / "0022_passages_probe_fence.sql").read_text("utf-8")
+    m = re.search(
+        r"EXECUTE pg_catalog\.format\(\s*'((?:[^']|'')*)',\s*v_band_b, v_in_b, v_q::text\)",
+        text,
+    )
+    assert m, "no probe template"
+    return m.group(1).replace("''", "'")
+
+
+def test_candidates_probe_reads_by_primary_key(seeded):
+    """Migration 0022: the abstract text-route probe, built as passage_candidates builds
+    it (band and ids as fixed literals), reads the candidate rows through
+    article_body_pubmed_pkey, never through article_body_pubmed_fts_idx, and gives the
+    records of the ids that match the query."""
+    ids = ["pmid:11", "pmid:13"]
+    in_b = " AND b.article_id = ANY ('{" + ",".join(ids) + "}'::pg_catalog.text[])"
+    with seeded.cursor() as cur:
+        # Real statistics: the band holds every fixture record (all of 2019), so the year
+        # index alone is not the cheap path.
+        cur.execute("ANALYZE episteme.article_body_pubmed")
+        cur.execute("SET LOCAL enable_seqscan = off")
+        cur.execute("SET LOCAL default_text_search_config = 'pg_catalog.english'")
+        cur.execute("SELECT episteme_api_internal.descriptor_tsquery(%s)::text", (_B,))
+        (q,) = cur.fetchone()
+        cur.execute(
+            "SELECT format(%s, %s::text, %s::text, %s::text)",
+            (_probe_template(), "b.year >= 2019 AND b.year < 2023", in_b, q),
+        )
+        (probe_sql,) = cur.fetchone()
+        cur.execute("EXPLAIN " + probe_sql)
+        plan = "\n".join(r[0] for r in cur.fetchall())
+        cur.execute(probe_sql)
+        (got_ids, got_years) = cur.fetchone()
+    seeded.rollback()
+    assert "article_body_pubmed_pkey" in plan, plan
+    assert "article_body_pubmed_fts_idx" not in plan, plan
+    assert "Seq Scan" not in plan, plan
+    # Of the two ids, only pmid:11 names flurbinex.
+    assert got_ids == ["pmid:11"] and got_years == [2019]

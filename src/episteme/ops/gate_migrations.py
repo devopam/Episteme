@@ -108,6 +108,12 @@ MIGRATION_MARKERS: dict[str, list[str]] = {
         "function:episteme_api_internal.passage_candidates"
         "(text, text[], tsquery[], jsonb, integer, timestamp with time zone)",
     ],
+    # 0022 replaces the body of the 0021 function and adds no object: no marker kind
+    # can tell 0022 from 0021, so it has the same marker.
+    "0022_passages_probe_fence.sql": [
+        "function:episteme_api_internal.passage_candidates"
+        "(text, text[], tsquery[], jsonb, integer, timestamp with time zone)",
+    ],
 }
 
 DEFERRED_MIGRATIONS: dict[str, str] = {

@@ -4641,9 +4641,10 @@ BEGIN
 END
 $$;
 
--- Passage search, articles first (migration 0021): passage_candidates. Its text routes
--- read the operator indexes article_body_pmc_fts_idx, article_body_pubmed_fts_idx and
--- article_body_pubmed_year_idx (fts_index); without them the route is not run.
+-- Passage search, articles first (migration 0021; the body of 0022): passage_candidates.
+-- Its text routes read the operator indexes article_body_pmc_fts_idx,
+-- article_body_pubmed_fts_idx and article_body_pubmed_year_idx (fts_index); without them
+-- the route is not run.
 -- -----------------------------------------------------------------------------
 -- passage_candidates: the qualifying articles of one tier of search_passages (spec 2,
 -- 2b). Returns {articles, capped, not_run, missing, bands}.
@@ -4689,6 +4690,10 @@ $$;
 -- The abstract band queries are dynamic SQL with the band bounds and the query values as
 -- literals (partition pruning on the year partitions, the year index on the band). The
 -- running intersection S is the parameter $1.
+-- A text-route probe (a further descriptor: article_id = ANY S) reads the rows of S by
+-- primary key in a subquery fenced with OFFSET 0 and tests fts_doc(...) @@ q outside
+-- the fence. Why (migration 0022, episteme 2026-12-01): unfenced, the planner read the
+-- GIN index (104,766 rows, 99,146 heap blocks, 18.6 s); fenced: 6,986 blocks, 4.1 s.
 CREATE OR REPLACE FUNCTION episteme_api_internal.passage_candidates(
     p_tier text, p_q_uis text[], p_qs tsquery[], p_groups jsonb, p_cap int,
     p_deadline timestamptz)
@@ -4909,20 +4914,38 @@ BEGIN
                        AND episteme_api_internal.fts_doc(b.source, b.title, b.abstract, b.body_text, b.text_override) @@ v_q
                        AND EXISTS (SELECT 1 FROM episteme.article_passage p WHERE p.article_id = b.article_id);
                 ELSIF p_tier = 'full_text' THEN
-                    SELECT coalesce(pg_catalog.array_agg(b.article_id), ARRAY[]::text[]),
-                           coalesce(pg_catalog.array_agg(b.year), ARRAY[]::int[])
+                    -- Probe: the rows of S by primary key (fence), then the text test.
+                    SELECT coalesce(pg_catalog.array_agg(s.article_id), ARRAY[]::text[]),
+                           coalesce(pg_catalog.array_agg(s.year), ARRAY[]::int[])
                       INTO v_r_ids, v_r_years
-                      FROM episteme.article_body b
-                     WHERE b.source = 'pmc'
-                       AND b.article_id = ANY (v_s)
-                       AND episteme_api_internal.fts_doc(b.source, b.title, b.abstract, b.body_text, b.text_override) @@ v_q;
-                ELSE
+                      FROM (SELECT b.article_id, b.year, b.source, b.title, b.abstract,
+                                   b.body_text, b.text_override
+                              FROM episteme.article_body b
+                             WHERE b.source = 'pmc'
+                               AND b.article_id = ANY (v_s)
+                            OFFSET 0) s
+                     WHERE episteme_api_internal.fts_doc(s.source, s.title, s.abstract, s.body_text, s.text_override) @@ v_q;
+                ELSIF v_j = 1 THEN
                     EXECUTE pg_catalog.format(
                         'SELECT coalesce(pg_catalog.array_agg(b.article_id), ARRAY[]::text[]),
                                 coalesce(pg_catalog.array_agg(b.year), ARRAY[]::int[])
                            FROM episteme.article_body b
-                          WHERE b.source = ''pubmed'' AND %s%s
+                          WHERE b.source = ''pubmed'' AND %s
                             AND episteme_api_internal.fts_doc(b.source, b.title, b.abstract, b.body_text, b.text_override) @@ %L::pg_catalog.tsquery',
+                        v_band_b, v_q::text)
+                      INTO v_r_ids, v_r_years;
+                ELSE
+                    -- Probe: the rows of S in the band by primary key (fence), then the
+                    -- text test.
+                    EXECUTE pg_catalog.format(
+                        'SELECT coalesce(pg_catalog.array_agg(s.article_id), ARRAY[]::text[]),
+                                coalesce(pg_catalog.array_agg(s.year), ARRAY[]::int[])
+                           FROM (SELECT b.article_id, b.year, b.source, b.title, b.abstract,
+                                        b.body_text, b.text_override
+                                   FROM episteme.article_body b
+                                  WHERE b.source = ''pubmed'' AND %s%s
+                                 OFFSET 0) s
+                          WHERE episteme_api_internal.fts_doc(s.source, s.title, s.abstract, s.body_text, s.text_override) @@ %L::pg_catalog.tsquery',
                         v_band_b, v_in_b, v_q::text)
                       INTO v_r_ids, v_r_years
                       USING v_s;
