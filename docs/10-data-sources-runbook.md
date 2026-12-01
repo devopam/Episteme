@@ -2369,6 +2369,9 @@ The acceptance above ran on 308k passages. Before `search_passages` goes live on
 - 41 of 41 identical on repeat.
 - Call time: p90 under 15 s and maximum under 30 s.
 - `EXPLAIN` of the candidate step uses `article_mesh`, the MeSH GIN on `articles`, the FTS GIN indexes, the year index and the primary key of `article_passage`. It shows no `Seq Scan on article_passage`.
+- `EXPLAIN (ANALYZE, BUFFERS)` of the candidate step at full scale, not only in the capped "newest 500" shape. Each call is under the time budget (`time_budget_ms`). Run these as `episteme_sys_admin` on `episteme`:
+  - The full-text tier for myocardial infarction (D009203), without and with the narrower descriptors: `episteme_api_internal.passage_candidates('full_text', ARRAY['D009203'], ARRAY[episteme_api_internal.descriptor_tsquery('D009203')], '{}'::jsonb, 500, clock_timestamp() + interval '30 s')`. For "with narrower", put the narrower UIs in `p_groups` and the OR-extended query in `p_qs`; take both from the `added_narrower` and `query` of a `search_passages(ARRAY['D009203'], true)` provenance.
+  - The abstract tier for acute kidney injury and vancomycin (D058186, D014640): `passage_candidates('abstract', ARRAY['D058186', 'D014640'], <their descriptor_tsquery values>, '{}'::jsonb, 500, clock_timestamp() + interval '30 s')`. Run it also with the descriptors in the other order. The result must be the same.
 
 `search_passages` goes live only when this gate passes.
 
@@ -2411,16 +2414,18 @@ Why: the whole-table BM25 scan of 0019 is too slow on 36 million passages (secti
 4. The full-text tier reads PMC articles that have rows in `article_passage`. The abstract tier reads PubMed records in year bands, newest first, and stops after the band in which the cap is reached.
 5. Each row has `basis`: for each searched descriptor, `mesh`, `text` or `mesh+text`.
 6. The provenance has `candidate_articles` (`full_text` and `abstract`: the qualifying articles kept after the cap) and `year_bands` (the abstract bands read). It no longer has `index_chunks`. `settings` has `candidate_articles` and no `passage_scan`.
+7. The candidate step starts with the rarest descriptor (the most selective one: the fewest `article_mesh` rows). It reads the full set of that descriptor only. For each other descriptor it checks only the articles that are still in the result, by key. The order of the descriptors does not change the result.
 
 **Stated limits.**
 
-- An article that matches only in its body text, with no MeSH indexing and no title or abstract match, is not found.
+- An article that matches only in its body text, with no MeSH indexing and no title or abstract match, is not found. Each searched result states this in the note `limit: an article that matches only in its body text is not found`. A refusal or a search with no searchable descriptor does not have this note.
 - `capped` of the candidate step can report a cap when exactly `candidate_articles` articles qualify. It never misses a cap.
-- The abstract tier bands the MeSH route on `articles.year` and the text route on `article_body.year`. The loaders write the same year. A record with two different years is found once (the newest band wins). It can be missed in an AND of one MeSH descriptor and one text descriptor.
+- The abstract tier bands the MeSH route on `articles.year` and the text route on `article_body.year`. The PubMed loader writes the same year to both columns. `enrich_from_lite` updates `articles.year` (by PMCID) and never `article_body.year`, so the two years can differ. Samples on `episteme` (2026-12-01): PubMed 0.1% (39,323 rows) and PMC 2% (18,693 rows) had 0 rows with two different years, 0 rows with year 0 and 0 rows with a NULL year. A record with two different years is found once (the newest band wins). It can be missed in an AND of one MeSH descriptor and one text descriptor.
+- A record without a year has year 0 (the loader sentinel). Year 0 is in the last ranged band (`year < <bound>`). The `year IS NULL` band is empty in production.
 - The abstract tier scores every qualifying PubMed record, also a record found by MeSH only. Its BM25 score can be 0, and `matched_descriptors` can be empty.
 - `provenance.candidate_articles.abstract` counts the records before the PubMed de-duplication against the full-text articles.
 - A missing or invalid index gives the note `missing index: <schema.name>`. That route does not run. There is no scan as a fallback.
-- The time budget is as before. A step that would start late gives no rows and the note `not run: time budget; search with fewer terms`.
+- The time budget is as before. A step that would start late gives no rows and the note `not run: time budget; search with fewer terms`. Then `provenance.candidate_articles` is `{full_text: 0, abstract: 0}` and `year_bands` is 0.
 
 **Order of steps, on `episteme_test` and then on `episteme`.** Run one heavy job at a time. Do not overlap these steps with other heavy jobs. One example is the label-history migration 0020 with the first DailyMed snapshot (PR #128): run them before or after, never at the same time.
 
@@ -2432,7 +2437,7 @@ PGDATABASE=episteme_test python -m episteme.data.db.fts_index build --partition 
 PGDATABASE=episteme python -m episteme.data.db.fts_index build --partition article_body_pubmed --kind year --yes
 ```
 
-   The index is `episteme.article_body_pubmed_year_idx`. Run `ANALYZE episteme.article_body_pubmed` after the build. Add `--data-dir` as in section 5.21.5 if the tool asks for it.
+   The index is `episteme.article_body_pubmed_year_idx`. Run `ANALYZE episteme.article_body_pubmed` after the build. Add `--data-dir` as in section 5.21.5 if the tool asks for it. The free-space check for `--kind year` needs 2 x the btree estimate (`reltuples` x 40 bytes), not 2 x the table size. If the partition was never analyzed (`reltuples` < 0), the check uses the table-size rule: run `ANALYZE` first.
 3. Check that `episteme.article_body_pmc_fts_idx` and `episteme.article_body_pubmed_fts_idx` exist and are valid (`status` of `fts_index`). Build any that is missing with `--kind fts`.
 4. Apply `0021_passages_articles_first` alone, like 0019 (section 5.21.3), as `episteme_sys_admin`.
 5. Run the roles file as superuser.
