@@ -213,8 +213,9 @@ Migrations live in `src/episteme/data/db/migrations/`. `scripts/data/db/migrate_
 | `0018_question_terms.sql` | Question to MeSH terms: the tables `episteme.mesh_term` (MeSH descriptor names and entry terms) and `episteme.mesh_term_vec` (MedCPT vectors, `halfvec(768)`, HNSW index `mesh_term_vec_hnsw_idx`); the helper `term_norm`; the functions `match_terms`, `suggest_terms` and `search_terms`; seeds the result limits `match_ngram_max`, `suggest` and `suggest_ef_search` | Needs the `vector` extension (pgvector 0.8.7) in the database: the file stops with `0018 needs the vector extension` otherwise. Idempotent, one transaction. Light: the tables are empty until `mesh graph` and `mesh embed` fill them. Apply it to `episteme_test`, then to `episteme`. Then run the roles file as superuser, then `api_settings sync` (section 5.20.1) |
 | `0019_passages.sql` | Passage search: the table `episteme.article_passage`; the helpers `abstract_doc`, `descriptor_term_queries`, `descriptor_tsquery` and `bm25_chunks`; the functions `episteme_api.search_passages` and `article_passages`; a new `search_terms` (the `terms used` note has no space before `;` when a descriptor has no name row); seeds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max` | Needs the `pg_textsearch` extension in the preload list and in the database: the file stops with `0019 needs the pg_textsearch extension` otherwise (section 5.21.2). Idempotent, one transaction. Light: the table is empty until `pmc passages` fills it. Apply it alone, not in the loop below, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.21.3). The BM25 indexes are operator steps (section 5.21.5) |
 | `0020_label_history.sql` | Label change history: the partitioned tables `episteme.label_section_release` (section fingerprints per DailyMed release) and `episteme.label_release` (one row per label per release); the helper `episteme_api_internal.dmy_date`; the functions `episteme_api_internal.label_changes` (complete) and `episteme_api.label_changes` (capped); seeds the result limit `label_changes` | Idempotent, one transaction. Light: both tables are empty until the first `dailymed snapshot`. Apply it alone, as `episteme_sys_admin`, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.22.1) |
+| `0021_passages_articles_first.sql` | Passage search, articles first: seeds the limit family `candidate_articles` (500, 5000); the helper `episteme_api_internal.passage_candidates` (the qualifying articles of one tier: MeSH route or text route for each descriptor, AND across descriptors, newest first, capped; PubMed in year bands); a new body of `episteme_api.search_passages` (it scores only the passages and abstracts of those articles; each row gains `basis`). `bm25_chunks` and the `passage_scan` family stay, unused by `search_passages` | Needs 0019 and `pg_textsearch`. Idempotent, one transaction. Light. Apply it alone, like 0019, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.21.10). The text indexes are operator steps: `article_body_pmc_fts_idx`, `article_body_pubmed_fts_idx` and `article_body_pubmed_year_idx` (section 5.21.10). Do not apply it while another heavy job runs |
 
-Because `migrate_database.sh` dies at 0001 and never reaches 0002 to 0018, apply those seventeen directly (0004 with no load running, see the table). Apply 0019 alone, after pg_textsearch is installed (section 5.21). Apply 0020 alone (section 5.22). All are idempotent (safe to re-run); applied this way they are **not tracked** in `episteme._migrations` (see the header of each file and docs/08 section 9). Use `episteme_sys_admin`, never `episteme_app`:
+Because `migrate_database.sh` dies at 0001 and never reaches 0002 to 0018, apply those seventeen directly (0004 with no load running, see the table). Apply 0019 alone, after pg_textsearch is installed (section 5.21). Apply 0020 alone (section 5.22) and 0021 alone after it (section 5.21.10). All are idempotent (safe to re-run); applied this way they are **not tracked** in `episteme._migrations` (see the header of each file and docs/08 section 9). Use `episteme_sys_admin`, never `episteme_app`:
 
 ```bash
 PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scripts/data/_lib/common.sh; load_dotenv 2>/dev/null; for f in 0002_container_and_book_parts 0003_mesh_hierarchy 0004_articles_load_indexes 0005_bulk_index_state 0006_pubmed_graph 0007_pubmed_partition 0008_pmc_bookshelf_default_partition 0009_apollo_pubchem_partitions 0010_regulatory_sources 0011_label_section_ordinal 0012_openalex_partitions 0013_reference_codes 0014_article_text_virtual 0015_api_layer 0016_api_perf 0017_api_no_timeouts 0018_question_terms; do PGPASSWORD="$EPISTEME_SYS_ADMIN_PASSWORD" "${PSQL:-psql}" -X -v ON_ERROR_STOP=1 -q -h "$PGHOST" -p "$PGPORT" -U episteme_sys_admin -d "$PGDATABASE" -f "src/episteme/data/db/migrations/$f.sql" || exit 1; done; echo migrations-applied'
@@ -2081,7 +2082,7 @@ PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scr
 PGDATABASE=episteme_test .venv/Scripts/python.exe -m episteme.reference.api_settings sync
 ```
 
-   Expect `api_settings sync: <n> sources, 20 limits` (`25 limits` once migration 0019 is applied: it adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`; `26 limits` once migration 0020 is applied: it adds `label_changes`). 0018 adds the families `match_ngram_max` (8, 8), `suggest` (10, 50) and `suggest_ef_search` (200, 200). The sync also applies the reads of the owner role: the grants file adds `mesh_term` and `mesh_term_vec`.
+   Expect `api_settings sync: <n> sources, 20 limits` (`25 limits` once migration 0019 is applied: it adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`; `26 limits` once migration 0020 is applied: it adds `label_changes`; `27 limits` once migration 0021 is applied: it adds `candidate_articles`). 0018 adds the families `match_ngram_max` (8, 8), `suggest` (10, 50) and `suggest_ef_search` (200, 200). The sync also applies the reads of the owner role: the grants file adds `mesh_term` and `mesh_term_vec`.
 
 #### 5.20.2 Model download (once)
 
@@ -2207,13 +2208,13 @@ PGDATABASE=episteme .venv/Scripts/python.exe scripts/ops/question_terms_acceptan
 
 ### 5.21 Passage search (migration 0019, pg_textsearch, `search_passages`)
 
-A reviewer asks for the passages of full-text articles that answer a question. The feature uses the MeSH terms that the person confirmed (section 5.20). It reads the passages of PMC articles (`episteme.article_passage`) and the abstracts of PubMed records. BM25 (extension `pg_textsearch`) finds the candidates. The MedCPT cross-encoder re-ranks the top candidates. Design: `docs/superpowers/specs/2026-11-26-passage-search-design.md`. As built: `docs/13-graphrag-design.md` section 6.3.
+A reviewer asks for the passages of full-text articles that answer a question. The feature uses the MeSH terms that the person confirmed (section 5.20). It reads the passages of PMC articles (`episteme.article_passage`) and the abstracts of PubMed records. Since migration 0021, the candidate step picks the qualifying articles (section 5.21.10), and BM25 (extension `pg_textsearch`) only scores their passages. The MedCPT cross-encoder re-ranks the top candidates. Design: `docs/superpowers/specs/2026-11-26-passage-search-design.md`. As built: `docs/13-graphrag-design.md` section 6.3.
 
 Parts:
 
 - **Table** (migration 0019): `episteme.article_passage`, filled by `pmc passages` (section 5.1).
-- **Functions** (migration 0019, schema `episteme_api`): `search_passages(p_descriptor_uis, p_include_narrower)` and `article_passages(p_article_id)`. Helpers in `episteme_api_internal`: `abstract_doc`, `descriptor_term_queries`, `descriptor_tsquery`, `bm25_chunks`. Migration 0019 also replaces `search_terms` (same rows; the `terms used` note has no space before the `;` when a descriptor has no name row).
-- **Indexes** (operator step, not in the migration): `article_passage_bm25_idx` and `article_body_pubmed_abstract_bm25_idx`, built by `python -m episteme.data.db.bm25_index`.
+- **Functions** (migration 0019, schema `episteme_api`): `search_passages(p_descriptor_uis, p_include_narrower)` and `article_passages(p_article_id)`. Helpers in `episteme_api_internal`: `abstract_doc`, `descriptor_term_queries`, `descriptor_tsquery`, `bm25_chunks`. Migration 0021 replaces the body of `search_passages` (articles first, section 5.21.10) and adds the helper `passage_candidates`; `search_passages` no longer calls `bm25_chunks`. Migration 0019 also replaces `search_terms` (same rows; the `terms used` note has no space before the `;` when a descriptor has no name row).
+- **Indexes** (operator step, not in the migration): `article_passage_bm25_idx` and `article_body_pubmed_abstract_bm25_idx`, built by `python -m episteme.data.db.bm25_index`. Since 0021 the search also reads the text indexes `article_body_pmc_fts_idx`, `article_body_pubmed_fts_idx` and `article_body_pubmed_year_idx`, built by `python -m episteme.data.db.fts_index` (section 5.21.10).
 - **MCP tool:** `search_passages(confirmation_id, include_narrower, max_articles)` in `question_mcp` (section 5.20.4). It uses the terms that the person confirmed with `search_confirmed`. It starts no new confirmation.
 
 #### 5.21.1 Build pg_textsearch on Windows (once)
@@ -2256,7 +2257,7 @@ Report the two build faults to the upstream project later. Do not post them from
 
 Confirm `server_version` is `19.x` first (section 2.2). Apply `0019_passages` alone, as `episteme_sys_admin`, the way section 5.20.1 step 1 does for 0018. It is not part of the section 2.3 loop. The file stops with `0019 needs the pg_textsearch extension` when the extension is absent. It is idempotent and light: the table is empty until `pmc passages` fills it.
 
-Then run the roles file as superuser and `api_settings sync` (section 5.19.1) on each database (`episteme_test` and `episteme`). Expect `25 limits`: 0019 adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`.
+Then run the roles file as superuser and `api_settings sync` (section 5.19.1) on each database (`episteme_test` and `episteme`). Expect `25 limits` (27 after 0020 and 0021, section 5.21.10): 0019 adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`.
 
 - Run `api_settings sync` after every rebuild of a `pubmed` partition. A rebuilt partition loses its column grants.
 - A rebuilt `pubmed` partition also loses `article_body_pubmed_abstract_bm25_idx`. After the rebuild, run `python -m episteme.data.db.bm25_index build --target pubmed_abstracts` (section 5.21.5).
@@ -2294,7 +2295,7 @@ PGDATABASE=episteme_test python -m episteme.data.db.bm25_index build --target pu
 - A build that stops leaves an INVALID index. `status` shows it. Drop it, then build again.
 - Run `ANALYZE` on the table after a build.
 
-**Plan check (once per tier, after the build).** Run `EXPLAIN (ANALYZE, BUFFERS)` on one chunk query of each tier, as `episteme_sys_admin`. `<ext>` is the schema of the extension (`public`). Take `<chunk>` and `<rank text>` from a real call (the provenance of `search_passages` names the query text). Use `<passage_scan>` from `api_settings` (default 2000).
+**Plan check (valid for 0019 only; 0021 does not search the BM25 indexes, so the gate EXPLAIN of section 5.21.7 replaces it).** Run `EXPLAIN (ANALYZE, BUFFERS)` on one chunk query of each tier, as `episteme_sys_admin`. `<ext>` is the schema of the extension (`public`). Take `<chunk>` and `<rank text>` from a real call (the provenance of `search_passages` names the query text). Use `<passage_scan>` from `api_settings` (default 2000).
 
 Passage tier:
 
@@ -2333,7 +2334,7 @@ A good plan shows:
 
 Sizes and times from the acceptance set on `episteme_test` (307,708 passages; 129,523 PubMed abstracts): passage index 77 MB in 38 s; abstract index 57 MB in 33 s. The trial on 728,563 PubMed title and abstracts: BM25 331 MB in 200 s, against 304 MB in 160 s for the GIN index. Estimates for the full build: passage index 6 to 10 GB; PubMed abstract index about 18 GB (40 million rows).
 
-A BM25 index path is off for a `tsquery` with more than 64 exact operands (pg_textsearch limit, `TP_BOOLEAN_MAX_EXACT_OPERANDS`). The planner then reads the whole table (33 s on 308k passages). `search_passages` splits the query into chunks of at most 64 operands (`bm25_chunks`). The result is the same.
+**For 0019 only:** a BM25 index path is off for a `tsquery` with more than 64 exact operands (pg_textsearch limit, `TP_BOOLEAN_MAX_EXACT_OPERANDS`). The planner then reads the whole table (33 s on 308k passages). `search_passages` splits the query into chunks of at most 64 operands (`bm25_chunks`). The result is the same. Migration 0021 does not call `bm25_chunks` (section 5.21.10).
 
 #### 5.21.6 Cross-encoder download (once)
 
@@ -2360,7 +2361,21 @@ Result of 2026-11-27, on the seeded set (48 descriptors; 7,537 PMC articles with
 - Spot check: Stevens-Johnson syndrome and toxic epidermal necrolysis after allopurinol, and drug-induced liver injury: the top passages are on topic, with section paths. One raw table passage ranked third for "MI with ibuprofen". Open owner question: do table passages get a lower weight?
 - Sheet: `D:/episteme/_runlogs/stage36-passage-accept/full/sheet.md`.
 
-The acceptance above ran on 308k passages. Before `search_passages` goes live on `episteme` (25 to 38 million passages and 40 million abstracts), repeat it at full scale: whole-call latency under the 30 s reader timeout, the rate of `capped:` notes, and the `EXPLAIN` check of section 5.21.5. This gate is in the drift log (`docs/project-incubation-baseline.md`, entry 2026-11-26).
+The acceptance above ran on 308k passages. Before `search_passages` goes live on `episteme` (25 to 38 million passages and 40 million abstracts), repeat it at full scale: whole-call latency under the 30 s reader timeout, the rate of `capped:` notes, and the gate `EXPLAIN` of the candidate step below (no `Seq Scan on article_passage`). This gate is in the drift log (`docs/project-incubation-baseline.md`, entry 2026-11-26).
+
+**Full-scale acceptance of 2026-12-01 (failed).** On `episteme` (35.9 million passages) the 41-question run failed the gate: 5 of 41 questions `not run`, 4 repeat failures, SQL median 12.3 s, call maximum 77 s. Run logs: `D:/episteme/_runlogs/stage38-passage-accept-prod/`. Probes: `D:/episteme/_runlogs/stage39-meshfirst/`. Section 5.21.10 describes the redesign.
+
+**Gate for the articles-first search (spec section 5).** Run the same 41 questions on `episteme` after the steps of section 5.21.10. All of these must hold:
+
+- 0 questions `not run`.
+- 41 of 41 identical on repeat.
+- Call time: p90 under 15 s and maximum under 30 s.
+- `EXPLAIN` of the candidate step uses `article_mesh`, the MeSH GIN on `articles`, the FTS GIN indexes, the year index and the primary key of `article_passage`. It shows no `Seq Scan on article_passage`.
+- `EXPLAIN (ANALYZE, BUFFERS)` of the candidate step at full scale, not only in the capped "newest 500" shape. Each call is under the time budget (`time_budget_ms`). Run these as `episteme_sys_admin` on `episteme`:
+  - The full-text tier for myocardial infarction (D009203), without and with the narrower descriptors: `episteme_api_internal.passage_candidates('full_text', ARRAY['D009203'], ARRAY[episteme_api_internal.descriptor_tsquery('D009203')], '{}'::jsonb, 500, clock_timestamp() + interval '30 s')`. For "with narrower", put the narrower UIs in `p_groups` and the OR-extended query in `p_qs`; take both from the `added_narrower` and `query` of a `search_passages(ARRAY['D009203'], true)` provenance.
+  - The abstract tier for acute kidney injury and vancomycin (D058186, D014640): `passage_candidates('abstract', ARRAY['D058186', 'D014640'], <their descriptor_tsquery values>, '{}'::jsonb, 500, clock_timestamp() + interval '30 s')`. Run it also with the descriptors in the other order. The result must be the same.
+
+`search_passages` goes live only when this gate passes.
 
 #### 5.21.8 Settings
 
@@ -2388,6 +2403,54 @@ Why 10 and 256: the cross-encoder runs at 2.0 pairs/s at 512 tokens, 2.9 at 256 
 - Each result states the descriptors, the query text, the data release, the index names, the cross-encoder model and revision, the settings and the notes. The same terms on the same data give the same result.
 - The reader MCPg instance can call `episteme_api.search_passages` and `article_passages` directly. It has no re-rank and no confirmation: the result is in BM25 order.
 - Full context: `article_passages(article_id)` returns the whole article in reading order with the section path of each passage.
+
+#### 5.21.10 Articles first (migration 0021)
+
+Why: the whole-table BM25 scan of 0019 is too slow on 36 million passages (section 5.21.7). Since 0021, `search_passages` first finds the qualifying articles, then scores only their passages. Design: `docs/superpowers/specs/2026-12-01-passage-search-mesh-first-design.md`.
+
+**How the search runs.**
+
+1. For each confirmed descriptor, an article is found by its MeSH indexing or by a match of the descriptor query in its title and abstract. The article must be found for every descriptor (AND across descriptors, before the cap).
+2. The newest `candidate_articles` articles of each tier are kept (default 500, maximum 5000). Newest means `year` descending, then `article_id`.
+3. A full cap gives the note `capped: <n> newest articles of full_text` or `capped: <n> newest articles of abstract`.
+4. The full-text tier reads PMC articles that have rows in `article_passage`. The abstract tier reads PubMed records in year bands, newest first, and stops after the band in which the cap is reached.
+5. Each row has `basis`: for each searched descriptor, `mesh`, `text` or `mesh+text`.
+6. The provenance has `candidate_articles` (`full_text` and `abstract`: the qualifying articles kept after the cap) and `year_bands` (the abstract bands read). It no longer has `index_chunks`. `settings` has `candidate_articles` and no `passage_scan`.
+7. The candidate step starts with the rarest descriptor (the most selective one: the fewest `article_mesh` rows). It reads the full set of that descriptor only. For each other descriptor it checks only the articles that are still in the result, by key. The order of the descriptors does not change the result.
+
+**Stated limits.**
+
+- An article that matches only in its body text, with no MeSH indexing and no title or abstract match, is not found. Each searched result states this in the note `limit: an article that matches only in its body text is not found`. A refusal or a search with no searchable descriptor does not have this note.
+- `capped` of the candidate step can report a cap when exactly `candidate_articles` articles qualify. It never misses a cap.
+- The abstract tier bands the MeSH route on `articles.year` and the text route on `article_body.year`. The PubMed loader writes the same year to both columns. `enrich_from_lite` updates `articles.year` (by PMCID) and never `article_body.year`, so the two years can differ. Samples on `episteme` (2026-12-01): PubMed 0.1% (39,323 rows) and PMC 2% (18,693 rows) had 0 rows with two different years, 0 rows with year 0 and 0 rows with a NULL year. A record with two different years is found once (the newest band wins). It can be missed in an AND of one MeSH descriptor and one text descriptor.
+- A record without a year has year 0 (the loader sentinel). Year 0 is in the last ranged band (`year < <bound>`). The `year IS NULL` band is empty in production.
+- The abstract tier scores every qualifying PubMed record, also a record found by MeSH only. Its BM25 score can be 0, and `matched_descriptors` can be empty.
+- `provenance.candidate_articles.abstract` counts the records before the PubMed de-duplication against the full-text articles.
+- A missing or invalid index gives the note `missing index: <schema.name>`. That route does not run. There is no scan as a fallback.
+- The time budget is as before. A step that would start late gives no rows and the note `not run: time budget; search with fewer terms`. Then `provenance.candidate_articles` is `{full_text: 0, abstract: 0}` and `year_bands` is 0.
+
+**Order of steps, on `episteme_test` and then on `episteme`.** Run one heavy job at a time. Do not overlap these steps with other heavy jobs. One example is the label-history migration 0020 with the first DailyMed snapshot (PR #128): run them before or after, never at the same time.
+
+1. Confirm `server_version` is `19.x` (section 2.2). On `episteme_test`, apply 0019 first if a `pg` test run wiped it.
+2. Build the year index. It is a new operator step (`CREATE INDEX CONCURRENTLY`). Without `--yes`, the tool prints the plan only.
+
+```bash
+PGDATABASE=episteme_test python -m episteme.data.db.fts_index build --partition article_body_pubmed --kind year --yes
+PGDATABASE=episteme python -m episteme.data.db.fts_index build --partition article_body_pubmed --kind year --yes
+```
+
+   The index is `episteme.article_body_pubmed_year_idx`. Run `ANALYZE episteme.article_body_pubmed` after the build. Add `--data-dir` as in section 5.21.5 if the tool asks for it. The free-space check for `--kind year` needs 2 x the btree estimate (`reltuples` x 40 bytes), not 2 x the table size. If the partition was never analyzed (`reltuples` < 0), the check uses the table-size rule: run `ANALYZE` first.
+3. Check that `episteme.article_body_pmc_fts_idx` and `episteme.article_body_pubmed_fts_idx` exist and are valid (`status` of `fts_index`). Build any that is missing with `--kind fts`.
+4. Apply `0021_passages_articles_first` alone, like 0019 (section 5.21.3), as `episteme_sys_admin`.
+5. Run the roles file as superuser.
+6. Run `python -m episteme.reference.api_settings sync`. Expect `27 limits` (0020 adds `label_changes`). `schema.sql` does not seed `result_limit`; the sync writes the family `candidate_articles` there.
+7. Run the acceptance of section 5.21.7 on `episteme`. Read the gate there.
+
+`bm25_chunks` and the `passage_scan` family stay in the database. `search_passages` does not use them. Their tests stay.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `EPISTEME_API_LIMIT_CANDIDATE_ARTICLES` | `500,5000` | Qualifying articles that the search keeps for each tier, newest first (`<default>,<max>`; `api_settings sync`) |
 
 ### 5.22 Label change history (migration 0020, `dailymed snapshot`, `label_changes`)
 
@@ -2429,7 +2492,7 @@ PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh dailymed snapshot
 8. The step runs `ANALYZE` on the two new partitions after the commit. Run `ANALYZE` by hand only if it prints `WARNING: ANALYZE ... failed`.
 9. Do the same on `episteme` (without `PGDATABASE=episteme_test`).
 
-Size per release: about 0.35 GB for the sections, plus a small label table (about 140,000 rows). These are estimates from the design. Record the real size after the first run.
+Size per release: the first snapshot on `episteme` (release `2026-11-10`, run 2026-12-01) wrote 3,206,725 section rows for 139,037 labels. `label_section_release_20261110` is 1,081 MB with its indexes (the design estimated 0.35 GB). `label_release_20261110` is 43 MB (140,626 rows). The run took 5 minutes. Plan about 1.1 GB per release.
 
 #### 5.22.3 After every DailyMed load
 
@@ -2556,3 +2619,4 @@ Upstream cadence per source is in `docs/12-source-inventory.md`. Suggested rhyth
 | v10 | 2026-11-25 | Section 5.20: question to standard terms (migration 0018, model download, `mesh graph` and `mesh embed`, MCP client configuration, acceptance); section 2.3 table row and apply loop to 0018; new keys in 1.2 |
 | v11 | 2026-11-27 | Section 5.21: passage search (migration 0019, pg_textsearch build and install on Windows, BM25 index builds, cross-encoder download, acceptance, settings); section 2.3 table row for 0019; new keys in 1.2 |
 | v12 | 2026-11-30 | Section 5.22: label change history (migration 0020, `dailymed snapshot`, first snapshot, refusals, safety LOINC codes, new `--sample` pass); section 2.3 table row for 0020; section 5.8 pointer |
+| v13 | 2026-12-01 | Section 5.21.10: passage search articles first (migration 0021, year index, order of steps, stated limits); section 5.21.7: failed full-scale acceptance and the new gate; section 2.3 table row for 0021 |

@@ -58,6 +58,7 @@ def test_order_results_tiers():
         "year",
         "license",
         "tier",
+        "basis",
         "passages",
         "read_more",
     }
@@ -237,3 +238,23 @@ def test_weighted_order_is_repeatable_and_input_order_free():
 def test_order_results_refuses_a_bad_weight(bad):
     with pytest.raises(ValueError, match="table_weight"):
         order_results([], None, passages_per_article=3, max_articles=10, table_weight=bad)
+
+
+def test_order_results_copies_basis_onto_the_article():
+    """Migration 0021: each row carries its article's basis; the article keeps it."""
+    basis = {"D9000001": "mesh", "D9000002": "text"}
+    rows = [
+        _row("PMC1", 1, 2.0, basis=basis),
+        _row("PMC1", 2, 1.0, basis=basis),
+        _row("PUB2", 0, 3.0, tier="abstract", basis={"D9000001": "mesh+text"}),
+    ]
+    out = order_results(rows, None, passages_per_article=3, max_articles=10)
+    assert [a["basis"] for a in out] == [basis, {"D9000001": "mesh+text"}]
+    assert all("basis" not in p for a in out for p in a["passages"])
+    # A row without basis (a 0019 database): the article has basis None.
+    assert (
+        order_results([_row("PMC3", 0, 1.0)], None, passages_per_article=3, max_articles=10)[0][
+            "basis"
+        ]
+        is None
+    )

@@ -41,7 +41,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Robin
-        uses: antongulin/robin@0c210937a32b2d1dc369fcccbc0c83736234150b # v2.13.0
+        uses: antongulin/robin@a31f9735129fc4945d216aa6dd6b68a98209820a # v2.13.5
         with:
           github-token: ${{ github.token }}
           llm-api-key: ${{ secrets.LLM_API_KEY }}

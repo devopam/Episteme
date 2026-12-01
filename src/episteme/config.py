@@ -401,8 +401,9 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     # Not a row cap: search_passages keeps this many BM25 candidates per tier (passages
     # of full-text articles; PubMed abstracts) for the re-rank.
     "bm25_candidates": (200, 1000),
-    # Not a row cap: search_passages reads at most this many passages (or abstracts) per
-    # tier by BM25 score before the every-descriptor check.
+    # Not a row cap: search_passages (0019 body) read at most this many passages (or
+    # abstracts) per tier by BM25 score. Unused by search_passages since 0021 (it scores
+    # the candidate articles only); the family stays in the database.
     "passage_scan": (2000, 10000),
     # Passages shown per article by the search_passages tool (question_mcp).
     "passages_per_article": (3, 10),
@@ -413,6 +414,9 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     "narrower_max": (50, 200),
     # Rows returned by label_changes (default, cap): the label change history (migration 0020).
     "label_changes": (200, 2000),
+    # Not a row cap: search_passages scores the passages (or abstracts) of at most this
+    # many qualifying articles per tier, the newest first.
+    "candidate_articles": (500, 5000),
 }
 _API_LIMIT_PREFIX = "EPISTEME_API_LIMIT_"
 

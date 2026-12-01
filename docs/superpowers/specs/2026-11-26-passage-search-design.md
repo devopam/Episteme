@@ -97,6 +97,8 @@ BM25 implementations considered for A's first stage:
 
 ### 6.3 Query
 
+> **Superseded in part (2026-12-01):** steps 1 to 3 below are replaced by the articles-first step of `docs/superpowers/specs/2026-12-01-passage-search-mesh-first-design.md` (migration 0021).
+
 New SQL function `episteme_api.search_passages(descriptor_uis text[], question text, ...)`, SECURITY DEFINER in the 0015 pattern, under `time_budget_ms`:
 
 1. **Terms → query.** For each confirmed descriptor, the same `tsquery` that `search_terms` builds (OR of `websearch_to_tsquery` of every term). **Decision (owner, 2026-11-26, Q2 a):** the **article** must match every descriptor, in any of its passages or its abstract; its passages are candidates when they match **any** descriptor. The full query text goes into the note `terms used: ...; query: ...`, exactly as today.
