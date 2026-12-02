@@ -4,11 +4,12 @@
 so the caps, the size limit and the evidence ids are the same: ``resolve_entity`` with the
 entry's substance, then each other expected tool with the first substance key it gives
 and the entry's period. The required facts are the first items of the tool result (what
-the model sees) that have a value, at most ``max_facts`` distinct evidence ids per tool.
-Each fact holds the tool, its evidence id (without a ``#<n>`` suffix), the value and the
-full text of that evidence; the entry gets the ``substance_key`` used. A fact is carried
-only by a statement that cites that id (``score.fact_carried``). ``facts_as_of`` is the
-build date.
+the model sees) that have a value, at most ``max_facts`` distinct values per tool (ruling
+R17: one fact per (tool, value)). Each fact holds the tool, the value, and the id
+(without a ``#<n>`` suffix) and full text of the first evidence item with that value, as
+an example; the entry gets the ``substance_key`` used. A fact is carried by a statement
+that holds the value and cites any evidence item of the same tool that states it
+(``score.fact_carried``). ``facts_as_of`` is the build date.
 Read-only: the tools call only the public ``episteme_api.*`` functions.
 
 The command ``build-facts`` writes the set again on purpose; facts never change silently.
@@ -89,14 +90,13 @@ def _facts_for(
         out = getattr(tools, tool)(key, **kwargs)
         seen: set[str] = set()
         for item in out.get("items") or []:
-            value = item.get("value")
-            eid = fact_id(item["id"])
-            if value is None or not str(value).strip() or eid in seen:
+            value = str(item.get("value") or "").strip()
+            if not value or value in seen:
                 continue
-            seen.add(eid)
+            seen.add(value)
             evidence = tools.store.get(item["id"])
             text = evidence.text if evidence is not None else str(item.get("text") or "")
-            facts.append({"tool": tool, "id": eid, "value": str(value), "text": text})
+            facts.append({"tool": tool, "id": fact_id(item["id"]), "value": value, "text": text})
             if len(seen) >= max_facts:
                 break
     return facts

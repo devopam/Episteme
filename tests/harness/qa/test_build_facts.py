@@ -105,8 +105,8 @@ def test_build_facts_fills_from_reader():
     faers = out[1]
     assert faers["facts_as_of"] == "2026-12-02"
     assert faers["substance_key"] == 7
-    # The first 3 evidence ids, in result order, with the value and the full evidence
-    # text. Two records with the same value are two facts (bound to their ids).
+    # The first 3 distinct values, in result order (ruling R17), each with the id and the
+    # full text of its first record as an example. q:3 repeats the value 95: no new fact.
     assert faers["required_facts"] == [
         {
             "tool": "faers_counts",
@@ -122,9 +122,9 @@ def test_build_facts_fills_from_reader():
         },
         {
             "tool": "faers_counts",
-            "id": "faers_counts:q:3",
-            "value": "95",
-            "text": "2024Q2 again: 95 reports",
+            "id": "faers_counts:q:4",
+            "value": "80",
+            "text": "2024Q3: 80 reports name metformin as suspect",
         },
     ]
     assert out[2]["required_facts"] == [
@@ -151,20 +151,23 @@ def test_build_facts_max_facts_and_unknown_substance():
     assert none[1]["substance_key"] is None
 
 
-def test_build_facts_dedups_by_evidence_id_without_suffix():
-    # Two claims with the same record key: the store gives the second the id ``...#2``.
+def test_build_facts_dedups_by_value_and_strips_the_id_suffix():
+    # Two claims with the same record key: the store gives the second the id ``...#2``;
+    # the example id has no suffix. The same value again (" 95 ") gives no new fact.
     rows = {
         "resolve_entity": ROWS["resolve_entity"],
         "faers_counts": [
             claim("2024Q1: 120 reports", "120", "q:1", group=1),
             claim("2024Q1 again: 121 reports", "121", "q:1", group=2),
             claim("2024Q2: 95 reports", "95", "q:2", group=3),
+            claim("2024Q2 again: 95 reports", " 95 ", "q:3", group=4),
         ],
     }
     out = build_facts(ENTRIES, FakeReader(rows), TODAY, settings=_settings())
     facts = out[1]["required_facts"]
     assert [(f["id"], f["value"]) for f in facts] == [
         ("faers_counts:q:1", "120"),
+        ("faers_counts:q:1", "121"),
         ("faers_counts:q:2", "95"),
     ]
 

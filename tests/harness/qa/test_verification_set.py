@@ -55,7 +55,7 @@ def test_verification_set_shape():
     assert all(e["expected_tools"] == ["translate_question", "search_passages"] for e in lit)
 
     # Drug facts: each substance once; each lookup tool at least twice; the period in the
-    # question text and in ``period``; no facts until build-facts runs.
+    # question text and in ``period``; the facts in the shape build-facts writes.
     drug = [e for e in entries if e["kind"] == "drug_fact"]
     assert {e["substance"] for e in drug} == SUBSTANCES - LABEL_GAP_SUBSTANCES
     assert len(drug) == len(SUBSTANCES - LABEL_GAP_SUBSTANCES)
@@ -69,7 +69,7 @@ def test_verification_set_shape():
         assert p["to"] in e["question"], e["id"]
         if any(t in PERIOD_ARGS for t in e["expected_tools"]):
             assert p["from"] in e["question"], e["id"]
-        assert e["required_facts"] == []
+        _check_facts(e)
 
     # Gap questions: each names the prefix its answer must show.
     gaps = [e for e in entries if e["kind"] == "gap"]
@@ -84,6 +84,40 @@ def test_verification_set_shape():
     for e in gaps:
         for d in re.findall(r"\d{4}-\d{2}-\d{2}", e["question"]):
             assert d in (e["period"]["from"], e["period"]["to"]), e["id"]
+
+
+def _check_facts(e):
+    """The required facts as build-facts writes them (none before it runs): {tool, id,
+    value, text}; a lookup tool of the entry; an id with no ``#<n>``; one fact per
+    (tool, value) (ruling R17); ``facts_as_of`` an ISO date."""
+    facts = e["required_facts"]
+    assert isinstance(facts, list), e["id"]
+    for f in facts:
+        assert set(f) == {"tool", "id", "value", "text"}, e["id"]
+        assert f["tool"] in e["expected_tools"] and f["tool"] != "resolve_entity", e["id"]
+        assert all(isinstance(f[k], str) and f[k].strip() for k in ("id", "value")), e["id"]
+        assert isinstance(f["text"], str), e["id"]
+        assert f["id"].startswith(f"{f['tool']}:") and not re.search(r"#\d+$", f["id"]), e["id"]
+    pairs = [(f["tool"], f["value"]) for f in facts]
+    assert len(set(pairs)) == len(pairs), e["id"]
+    if facts:
+        assert date.fromisoformat(e["facts_as_of"]).isoformat() == e["facts_as_of"], e["id"]
+        assert isinstance(e.get("substance_key"), int), e["id"]
+
+
+def test_fact_shape_check_accepts_built_facts():
+    built = {
+        "id": "drug-x",
+        "expected_tools": ["resolve_entity", "faers_counts"],
+        "required_facts": [
+            {"tool": "faers_counts", "id": "faers_counts:q:1", "value": "120", "text": "Q1: 120"},
+            {"tool": "faers_counts", "id": "faers_counts:q:1", "value": "121", "text": "Q1: 121"},
+        ],
+        "facts_as_of": "2026-12-02",
+        "substance_key": 7,
+    }
+    _check_facts(built)
+    _check_facts({**built, "required_facts": [], "facts_as_of": None})
 
 
 def test_set_file_is_in_dump_format():
