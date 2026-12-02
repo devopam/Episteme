@@ -2453,7 +2453,8 @@ PGDATABASE=episteme python -m episteme.data.db.fts_index build --partition artic
    Then apply `0023_passage_time_budget` alone, after 0022, as `episteme_sys_admin`. Where 0022 is already applied, apply only 0023, then do steps 6 and 7 again. The file stops with `0023 needs 0022` when 0022 is missing. The sync writes the family `passage_time_budget_ms`.
 6. Run the roles file as superuser.
 7. Run `python -m episteme.reference.api_settings sync`. Expect `29 limits` (0021 adds `candidate_articles`; 0022 adds `probe_chunk`; 0023 adds `passage_time_budget_ms`). `schema.sql` does not seed `result_limit`; the sync writes the families `candidate_articles`, `probe_chunk` and `passage_time_budget_ms` there.
-8. Run the acceptance of section 5.21.7 on `episteme`. Read the gate there.
+8. Restart the MCP server (`question_mcp`). It reads `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` (120 s) once at start, so a running server keeps the old timeout.
+9. Run the acceptance of section 5.21.7 on `episteme`. Read the gate there.
 
 `bm25_chunks` and the `passage_scan` family stay in the database. `search_passages` does not use them. Their tests stay.
 
@@ -2464,7 +2465,7 @@ The pg test `test_0021_idempotent` applies the 0021 bodies again in `episteme_te
 | `EPISTEME_API_LIMIT_CANDIDATE_ARTICLES` | `500,5000` | Qualifying articles that the search keeps for each tier, newest first (`<default>,<max>`; `api_settings sync`) |
 | `EPISTEME_API_LIMIT_PROBE_CHUNK` | `2000,20000` | Candidate articles that one text check of a further descriptor reads in one statement; the time budget is checked before each chunk (migration 0022; `<default>,<max>`; `api_settings sync`) |
 | `EPISTEME_API_LIMIT_PASSAGE_TIME_BUDGET_MS` | `110000,110000` | Time (ms) that `search_passages` may spend; passage search only. A step that would start after it gives the `not run` result (migration 0023 seeds 45000; the owner decision of 2026-12-02 raised it to 110000, and `api_settings sync` applies the new value with no migration: it replaces `result_limit`; `<default>,<max>`; `api_settings sync`) |
-| `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` | `120` | `statement_timeout` (seconds) of the passage search call only. `question_mcp` runs that call in one transaction with `SET LOCAL statement_timeout`; the other calls keep the reader role's 30 s. 0 to 3600; 0 = no limit. Another value falls back to 120 (owner decision 2026-12-02) |
+| `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` | `120` | `statement_timeout` (seconds) of the passage search call only. `question_mcp` runs that call in one transaction with `SET LOCAL statement_timeout`; the other calls keep the reader role's 30 s. 0 to 3600; 0 = no limit. Another value falls back to 120 (owner decision 2026-12-02). It is a process setting: restart the MCP server (`question_mcp`) after a change |
 
 ### 5.22 Label change history (migration 0020, `dailymed snapshot`, `label_changes`)
 
