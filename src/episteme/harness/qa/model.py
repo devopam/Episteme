@@ -1,0 +1,60 @@
+"""Model adapter and server check for the question-answering harness."""
+
+from __future__ import annotations
+
+import json
+import urllib.request
+from collections.abc import Callable
+from typing import Any
+
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
+
+from episteme.config import Settings
+
+# Fixed sampling: same question, same model, same answer.
+TEMPERATURE = 0.0
+SEED = 7
+MODEL_SETTINGS: dict[str, Any] = {"temperature": TEMPERATURE, "seed": SEED}
+
+# A local server needs no key, but the client library needs a non-empty one.
+_API_KEY = "none"
+_CHECK_TIMEOUT_S = 10.0
+
+
+class ServerNotReady(Exception):
+    """The model server is down, or it does not serve the configured model."""
+
+
+def build_model(settings: Settings) -> OpenAIChatModel:
+    """The chat model for the local server named in ``settings``."""
+    provider = OpenAIProvider(base_url=settings.harness_base_url, api_key=_API_KEY)
+    return OpenAIChatModel(
+        settings.harness_model,
+        provider=provider,
+        settings={**MODEL_SETTINGS, "timeout": float(settings.harness_request_timeout_s)},
+    )
+
+
+def _http_get(url: str, timeout: float) -> dict:
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(f"base URL must start with http:// or https://: {url}")
+    with urllib.request.urlopen(url, timeout=timeout) as resp:  # nosec B310 - scheme checked
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def check_server(settings: Settings, get: Callable[[str, float], dict] = _http_get) -> None:
+    """Raise ``ServerNotReady`` (one line) unless the server lists the configured model."""
+    base = settings.harness_base_url.rstrip("/")
+    try:
+        payload = get(f"{base}/models", _CHECK_TIMEOUT_S)
+    except Exception as exc:
+        reason = (str(exc).splitlines() or [type(exc).__name__])[0]
+        raise ServerNotReady(f"model server not reachable at {base}: {reason}") from exc
+    data = payload.get("data") if isinstance(payload, dict) else None
+    ids = [m.get("id") for m in data if isinstance(m, dict)] if isinstance(data, list) else []
+    if settings.harness_model not in ids:
+        raise ServerNotReady(
+            f"model server at {base} does not serve {settings.harness_model!r}; "
+            f"it lists {', '.join(str(i) for i in ids) or 'no models'}"
+        )

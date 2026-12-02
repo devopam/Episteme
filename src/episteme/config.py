@@ -170,6 +170,17 @@ DEFAULT_TEACHER_REQUEST_TIMEOUT_S = 120
 DEFAULT_TEACHER_MAX_TOKENS = 2048
 DEFAULT_HARNESS_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_HARNESS_MAX_TOOL_CALLS = 24
+# Question-answering harness (src/episteme/harness/qa).
+DEFAULT_HARNESS_MODEL = "qwen3-4b"
+DEFAULT_QA_MAX_DESCRIPTORS = 3
+DEFAULT_QA_MIN_ARTICLES = 1
+DEFAULT_QA_TOOL_RESULT_CHARS = 6000
+DEFAULT_QA_MAX_REQUESTS = 12
+DEFAULT_QA_QUESTION_TIME_S = 1200
+DEFAULT_QA_MAX_SUBQUESTIONS = 4
+DEFAULT_QA_MAX_HOPS = 5
+DEFAULT_QA_ANSWER_RETRIES = 2
+DEFAULT_QA_SUPPORT_MIN_OVERLAP = 0.5
 # MedCPT encoders (question-to-MeSH-terms). Pinned model revisions: a change here
 # needs a re-embed of the MeSH vocabulary vectors.
 MEDCPT_QUERY_MODEL = "ncbi/MedCPT-Query-Encoder"
@@ -553,6 +564,22 @@ def _get_positive_float_or_default(name: str, default: float) -> float:
     return value
 
 
+def _get_overlap_or_default(name: str, default: float) -> float:
+    """A fraction 0 < x <= 1; unset, invalid or out of range logs a warning (when set)
+    and gives ``default``."""
+    raw = _get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and 0 < value <= 1):
+        _LOG.warning("%s must be a number with 0 < x <= 1, got %r; using %s", name, raw, default)
+        return default
+    return value
+
+
 def _get_positive_int_or_none(name: str) -> int | None:
     """Like ``_get_positive_int_or_default`` but unset (or invalid) gives ``None``:
     the runtime profile (``episteme.ops.profile``) then supplies the rule's value."""
@@ -801,6 +828,19 @@ class Settings:
     sft_mix_weights: dict[str, float] = field(default_factory=dict)
     harness_base_url: str = DEFAULT_HARNESS_BASE_URL
     harness_max_tool_calls: int = DEFAULT_HARNESS_MAX_TOOL_CALLS
+    # Question-answering harness. The HMAC key is a secret: it stays out of repr.
+    harness_model: str = DEFAULT_HARNESS_MODEL
+    qa_max_descriptors: int = DEFAULT_QA_MAX_DESCRIPTORS
+    qa_min_articles: int = DEFAULT_QA_MIN_ARTICLES
+    qa_tool_result_chars: int = DEFAULT_QA_TOOL_RESULT_CHARS
+    qa_max_requests: int = DEFAULT_QA_MAX_REQUESTS
+    qa_question_time_s: int = DEFAULT_QA_QUESTION_TIME_S
+    qa_max_subquestions: int = DEFAULT_QA_MAX_SUBQUESTIONS
+    qa_max_hops: int = DEFAULT_QA_MAX_HOPS
+    qa_answer_retries: int = DEFAULT_QA_ANSWER_RETRIES
+    qa_support_min_overlap: float = DEFAULT_QA_SUPPORT_MIN_OVERLAP
+    qa_trace_dir: Path = Path("_harness/traces")
+    qa_hmac_key: str | None = field(default=None, repr=False)
     medcpt_threads: int = DEFAULT_MEDCPT_THREADS
     medcpt_batch: int = DEFAULT_MEDCPT_BATCH
     passage_min_words: int = DEFAULT_PASSAGE_MIN_WORDS
@@ -1153,6 +1193,36 @@ def get_settings() -> Settings:
         harness_max_tool_calls=_get_positive_int_or_default(
             "EPISTEME_HARNESS_MAX_TOOL_CALLS", DEFAULT_HARNESS_MAX_TOOL_CALLS
         ),
+        harness_model=_get("EPISTEME_HARNESS_MODEL") or DEFAULT_HARNESS_MODEL,
+        qa_max_descriptors=_get_positive_int_or_default(
+            "EPISTEME_QA_MAX_DESCRIPTORS", DEFAULT_QA_MAX_DESCRIPTORS
+        ),
+        qa_min_articles=_get_positive_int_or_default(
+            "EPISTEME_QA_MIN_ARTICLES", DEFAULT_QA_MIN_ARTICLES
+        ),
+        qa_tool_result_chars=_get_positive_int_or_default(
+            "EPISTEME_QA_TOOL_RESULT_CHARS", DEFAULT_QA_TOOL_RESULT_CHARS
+        ),
+        qa_max_requests=_get_positive_int_or_default(
+            "EPISTEME_QA_MAX_REQUESTS", DEFAULT_QA_MAX_REQUESTS
+        ),
+        qa_question_time_s=_get_positive_int_or_default(
+            "EPISTEME_QA_QUESTION_TIME_S", DEFAULT_QA_QUESTION_TIME_S
+        ),
+        qa_max_subquestions=_get_positive_int_or_default(
+            "EPISTEME_QA_MAX_SUBQUESTIONS", DEFAULT_QA_MAX_SUBQUESTIONS
+        ),
+        qa_max_hops=_get_positive_int_or_default("EPISTEME_QA_MAX_HOPS", DEFAULT_QA_MAX_HOPS),
+        qa_answer_retries=_get_non_negative_int_or_default(
+            "EPISTEME_QA_ANSWER_RETRIES", DEFAULT_QA_ANSWER_RETRIES
+        ),
+        qa_support_min_overlap=_get_overlap_or_default(
+            "EPISTEME_QA_SUPPORT_MIN_OVERLAP", DEFAULT_QA_SUPPORT_MIN_OVERLAP
+        ),
+        qa_trace_dir=Path(
+            _get("EPISTEME_QA_TRACE_DIR") or (data_root / "_harness" / "traces")
+        ).expanduser(),
+        qa_hmac_key=_get("EPISTEME_QA_HMAC_KEY") or None,
         harness_max_candidates=_get_positive_int_or_default(
             "EPISTEME_HARNESS_MAX_CANDIDATES", DEFAULT_HARNESS_MAX_CANDIDATES
         ),
