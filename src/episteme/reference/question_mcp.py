@@ -161,11 +161,9 @@ class ReaderDB:
         transaction after ``SET LOCAL statement_timeout``."""
         import psycopg
         from psycopg import sql
-        from psycopg.rows import dict_row
 
         with self._lock:
-            if self._conn is None or self._conn.closed:
-                self._conn = psycopg.connect(self._conninfo, autocommit=True, row_factory=dict_row)
+            self._connect()
             try:
                 if statement_timeout_s is None:
                     with self._conn.cursor() as cur:
@@ -178,6 +176,29 @@ class ReaderDB:
                     cur.execute(timeout)
                     cur.execute(query, params)
                     return list(cur.fetchall())
+            except psycopg.OperationalError:
+                self._close_conn()
+                raise
+
+    def _connect(self) -> None:
+        """Open the connection when there is none (the caller holds the lock)."""
+        import psycopg
+        from psycopg.rows import dict_row
+
+        if self._conn is None or self._conn.closed:
+            self._conn = psycopg.connect(self._conninfo, autocommit=True, row_factory=dict_row)
+
+    def call_public(self, function: str, *args: object) -> list[tuple]:
+        """The tuple rows of ``episteme_api.<function>(*args)`` (``_api.call_public``), under
+        the same lock and on the same connection as the other calls."""
+        import psycopg
+
+        from episteme.reference import _api
+
+        with self._lock:
+            self._connect()
+            try:
+                return _api.call_public(self._conn, function, *args)
             except psycopg.OperationalError:
                 self._close_conn()
                 raise
