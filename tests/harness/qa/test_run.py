@@ -240,6 +240,7 @@ def test_happy_path_translate_search_answer():
     assert snap["settings"]["qa_max_requests"] == 12
     assert snap["sampling"] == {"temperature": 0.0, "seed": 7}
     assert "qa_hmac_key" not in snap["settings"] and "api_reader_password" not in snap["settings"]
+    assert snap["server"] is None  # no check_server result given
     status = result.trace.events("status")[0]
     assert status["status"] == "answered" and status["requests"] == 4
     assert status["tool_calls"] == 2
@@ -636,7 +637,7 @@ def test_ask_stores_hmac_not_text(tmp_path, monkeypatch):
     code = cli.main(
         ["ask", question],
         settings=settings,
-        check=lambda s: None,
+        check=lambda s: {"models": {"data": [{"id": "m1"}]}, "props": {"build_info": "b9"}},
         model_factory=lambda s: script.model(),
         db_factory=lambda s: db,
         today=TODAY,
@@ -663,6 +664,8 @@ def test_ask_stores_hmac_not_text(tmp_path, monkeypatch):
     kinds_ = [e["kind"] for e in trace["events"]]
     for kind in ("question", "plan", "tool_call", "tool_refused", "answer_check", "final"):
         assert kind in kinds_, kind
+    snap = next(e for e in trace["events"] if e["kind"] == "settings")
+    assert snap["server"]["props"] == {"build_info": "b9"}
     q = next(e for e in trace["events"] if e["kind"] == "question")
     assert set(q) == {"kind", "ms", "hmac"} and len(q["hmac"]) == 64
     retried = {e["tool"] for e in trace["events"] if e["kind"] == "retry"}

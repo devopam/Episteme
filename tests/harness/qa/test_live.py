@@ -20,7 +20,7 @@ pytestmark = pytest.mark.live
 def test_live_one_question(tmp_path):
     settings = cfg.get_settings()
     try:
-        check_server(settings)
+        server = check_server(settings)
     except ServerNotReady as exc:
         pytest.skip(str(exc))
     from episteme.reference.question_mcp import ReaderDB, reader_conninfo
@@ -39,6 +39,7 @@ def test_live_one_question(tmp_path):
             tools_factory=reader_tools_factory(db, settings, today, tmp_path / "question_log"),
             today=today,
             mode="verify",
+            server=server,
         )
     finally:
         db.close()

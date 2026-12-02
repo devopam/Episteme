@@ -415,9 +415,11 @@ class FakeRun:
         self.seen: list[tuple[str, int]] = []
         self.models: list[object] = []
         self.factories: list[int] = []
+        self.servers: list[object] = []
 
-    def __call__(self, question, *, settings, model, tools_factory, today, mode):
+    def __call__(self, question, *, settings, model, tools_factory, today, mode, server=None):
         assert mode == "verify" and today == TODAY and callable(tools_factory)
+        self.servers.append(server)
         self.models.append(model)
         self.factories.append(id(tools_factory))
         data = json.loads((self.out_dir / "results.json").read_text(encoding="utf-8"))
@@ -442,7 +444,10 @@ class FakeRun:
 ENTRIES = [LIT, {**DRUG, "required_facts": [FACTS[0]]}]
 
 
-def _verify(tmp_path, args, run, check=lambda s: None):
+SERVER = {"models": {"data": [{"id": "m1"}]}, "props": {"build_info": "b1"}}
+
+
+def _verify(tmp_path, args, run, check=lambda s: SERVER):
     set_path = tmp_path / "set.json"
     set_path.write_text(dump_set(ENTRIES), encoding="utf-8")
     db = FakeDB()
@@ -470,6 +475,7 @@ def test_verify_writes_after_each_question_and_exit_code(tmp_path):
     # results.json held the rows of the earlier questions when each question ran.
     assert [n for _, n in run.seen] == [0, 1]
     assert run.models[0] is not run.models[1]  # one model per question (one event loop each)
+    assert run.servers == [SERVER, SERVER]  # the server snapshot reaches each trace
     data = json.loads((tmp_path / "out/results.json").read_text(encoding="utf-8"))
     assert [r["id"] for r in data["rows"]] == ["lit-01", "drug-01"]
     assert data["gate"]["pass"] and data["gate"]["repeatable_90"] is None

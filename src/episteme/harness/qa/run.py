@@ -463,7 +463,9 @@ def _trace_final(r: _Run, final: FinalAnswer) -> None:
     )
 
 
-def _snapshot(settings: Any, model: Any, mode: Mode, today: date) -> dict[str, Any]:
+def _snapshot(
+    settings: Any, model: Any, mode: Mode, today: date, server: dict[str, Any] | None
+) -> dict[str, Any]:
     return {
         "mode": mode,
         "run_date": today.isoformat(),
@@ -472,6 +474,7 @@ def _snapshot(settings: Any, model: Any, mode: Mode, today: date) -> dict[str, A
         "model_name": getattr(model, "model_name", None),
         "sampling": dict(MODEL_SETTINGS),
         "settings": {name: getattr(settings, name) for name in SNAPSHOT_FIELDS},
+        "server": server,
     }
 
 
@@ -484,10 +487,11 @@ def run_question(
     today: date,
     mode: Mode,
     clock: Callable[[], float] = time.monotonic,
+    server: dict[str, Any] | None = None,
 ) -> RunResult:
     """Run one question: plan, answer with the tools, checks, ``finalize``. Never raises
     for a model or tool failure: the status says what happened and the trace has the
-    detail."""
+    detail. ``server`` (what ``check_server`` returned) goes into the settings snapshot."""
     if mode not in ("ask", "verify"):
         raise ValueError(f"mode must be ask or verify, not {mode!r}")
     if mode == "ask" and len(settings.qa_hmac_key or "") < HMAC_KEY_MIN_CHARS:
@@ -496,7 +500,7 @@ def run_question(
         )
     trace = Trace()
     r = _Run(question, settings, mode, clock, trace)
-    trace.event("settings", **_snapshot(settings, model, mode, today))
+    trace.event("settings", **_snapshot(settings, model, mode, today, server))
     if r.redact.full:
         trace.event("question", text=question)
     else:

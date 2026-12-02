@@ -77,7 +77,7 @@ def _ask(
     question: str,
     settings: Any,
     *,
-    check: Callable[[Any], None],
+    check: Callable[[Any], dict[str, Any] | None],
     model_factory: Callable[[Any], Any],
     db_factory: Callable[[Any], Any],
     run: Callable[..., RunResult],
@@ -99,7 +99,7 @@ def _ask(
         )
         return _EXIT_REFUSED
     try:
-        check(settings)
+        server = check(settings)
     except ServerNotReady as exc:
         print(f"ask: {exc}", file=err)
         return _EXIT_REFUSED
@@ -118,6 +118,7 @@ def _ask(
             tools_factory=factory,
             today=today,
             mode="ask",
+            server=server,
         )
     finally:
         # A tool call that outlived the wall clock still holds the reader lock in its
@@ -193,7 +194,7 @@ def _verify(
     args: argparse.Namespace,
     settings: Any,
     *,
-    check: Callable[[Any], None],
+    check: Callable[[Any], dict[str, Any] | None],
     model_factory: Callable[[Any], Any],
     db_factory: Callable[[Any], Any],
     run: Callable[..., RunResult],
@@ -214,7 +215,7 @@ def _verify(
         print(f"verify: --limit must be 1 or more, not {args.limit}", file=err)
         return _EXIT_REFUSED
     try:
-        check(settings)
+        server = check(settings)
     except ServerNotReady as exc:
         print(f"verify: {exc}", file=err)
         return _EXIT_REFUSED
@@ -266,6 +267,7 @@ def _verify(
                     tools_factory=factory,
                     today=today,
                     mode="verify",
+                    server=server,
                 )
                 stamp = now().astimezone(timezone.utc)
                 suffix = "-r2" if n == 1 else ""
@@ -329,7 +331,7 @@ def main(
     argv: list[str] | None = None,
     *,
     settings: Any = None,
-    check: Callable[[Any], None] = check_server,
+    check: Callable[[Any], dict[str, Any] | None] = check_server,
     model_factory: Callable[[Any], Any] = build_model,
     db_factory: Callable[[Any], Any] = _default_db,
     run: Callable[..., RunResult] = run_question,

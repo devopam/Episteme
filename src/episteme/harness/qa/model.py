@@ -47,8 +47,29 @@ def _http_get(url: str, timeout: float) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def check_server(settings: Settings, get: Callable[[str, float], dict] = _http_get) -> None:
-    """Raise ``ServerNotReady`` (one line) unless the server lists the configured model."""
+# The fields of llama-server ``/props`` that the trace keeps (server build, model file).
+PROPS_FIELDS: tuple[str, ...] = ("build_info", "model_path")
+
+
+def _props(base: str, get: Callable[[str, float], dict]) -> dict[str, Any]:
+    """``PROPS_FIELDS`` of ``<base without /v1>/props``; empty when the server has no such
+    page or it fails (another server type)."""
+    root = base[: -len("/v1")] if base.endswith("/v1") else base
+    try:
+        payload = get(f"{root}/props", _CHECK_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - the props are optional
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    return {k: payload[k] for k in PROPS_FIELDS if payload.get(k) is not None}
+
+
+def check_server(
+    settings: Settings, get: Callable[[str, float], dict] = _http_get
+) -> dict[str, Any]:
+    """Raise ``ServerNotReady`` (one line) unless the server lists the configured model.
+    Return what the trace snapshot keeps of the server: the ``/v1/models`` payload
+    (``models``) and the build and model file of llama-server ``/props`` (``props``)."""
     base = settings.harness_base_url.rstrip("/")
     try:
         payload = get(f"{base}/models", _CHECK_TIMEOUT_S)
@@ -62,3 +83,4 @@ def check_server(settings: Settings, get: Callable[[str, float], dict] = _http_g
             f"model server at {base} does not serve {settings.harness_model!r}; "
             f"it lists {', '.join(str(i) for i in ids) or 'no models'}"
         )
+    return {"models": payload, "props": _props(base, get)}

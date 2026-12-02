@@ -29,15 +29,46 @@ def test_build_model_uses_settings():
     assert qa_model.MODEL_SETTINGS == {"temperature": 0.0, "seed": 7}
 
 
-def test_check_server_accepts():
+def test_check_server_accepts_and_returns_the_server_snapshot():
     seen = []
+    models = {"object": "list", "data": [{"id": "other"}, {"id": "m1"}]}
 
     def get(url, timeout):
         seen.append(url)
-        return {"data": [{"id": "other"}, {"id": "m1"}]}
+        if url.endswith("/props"):
+            return {"build_info": "b12402-abc", "model_path": "q.gguf", "chat_template": "t"}
+        return models
 
-    qa_model.check_server(_settings(), get=get)
-    assert seen == ["http://127.0.0.1:9/v1/models"]
+    snap = qa_model.check_server(_settings(), get=get)
+    assert seen == ["http://127.0.0.1:9/v1/models", "http://127.0.0.1:9/props"]
+    assert snap == {"models": models, "props": {"build_info": "b12402-abc", "model_path": "q.gguf"}}
+
+
+def test_check_server_ignores_a_failing_props_page():
+    def get(url, timeout):
+        if url.endswith("/props"):
+            raise OSError("404 Not Found")
+        return {"data": [{"id": "m1"}]}
+
+    snap = qa_model.check_server(_settings(), get=get)
+    assert snap == {"models": {"data": [{"id": "m1"}]}, "props": {}}
+    # A base URL without /v1: /props on the same root.
+    seen = []
+
+    def record(url, timeout):
+        seen.append(url)
+        return {"data": [{"id": "m1"}]}
+
+    qa_model.check_server(_settings(harness_base_url="http://127.0.0.1:9/"), get=record)
+    assert seen == ["http://127.0.0.1:9/models", "http://127.0.0.1:9/props"]
+
+
+def test_check_server_refuses_a_file_url():
+    # The real HTTP getter refuses any scheme but http and https, before opening anything.
+    with pytest.raises(qa_model.ServerNotReady) as e:
+        qa_model.check_server(_settings(harness_base_url="file:///C:/Windows/win.ini"))
+    assert "http:// or https://" in str(e.value)
+    assert len(str(e.value).splitlines()) == 1
 
 
 def test_check_server_refuses():
