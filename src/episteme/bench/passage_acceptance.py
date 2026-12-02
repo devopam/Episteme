@@ -111,10 +111,11 @@ def _summarize(
         "complete": not limited and len(rows) == total_questions,
         "no_not_run_or_cancelled": not_run == 0 and not any_cancelled,
         "all_repeat_ok": all(r["repeat_ok"] for r in rows),
-        # Owner decision 2026-12-02: p90 under 30 s, max under 60 s.
-        "p90_under_30000": latency["p90"] is not None and latency["p90"] < 30000,
-        "max_under_60000": (not any_cancelled and latency["max"] is not None)
-        and latency["max"] < 60000,
+        # Owner decision 2026-12-02: accepted service level up to 120 s (p90 under 60 s,
+        # max under 120 s).
+        "p90_under_60000": latency["p90"] is not None and latency["p90"] < 60000,
+        "max_under_120000": (not any_cancelled and latency["max"] is not None)
+        and latency["max"] < 120000,
     }
     gate["pass"] = all(gate.values())
     return {

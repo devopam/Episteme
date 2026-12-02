@@ -242,9 +242,9 @@ DEFAULT_BM25_MAINTENANCE_WORK_MEM = "1GB"
 # `api_settings sync` sets it on the role. 0 = no timeout. A second guard after the row caps.
 DEFAULT_API_READER_STATEMENT_TIMEOUT_S = 30
 # statement_timeout (seconds) of the passage search call only: question_mcp sets it with
-# SET LOCAL for that call (owner 2026-12-02). 0 = no timeout. The other calls keep the
-# reader role's timeout.
-DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S = 60
+# SET LOCAL for that call (owner 2026-12-02: accepted service level up to 120 s). 0 = no
+# timeout. The other calls keep the reader role's timeout.
+DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S = 120
 # Largest passage statement_timeout (seconds). A larger value falls back to the default:
 # PostgreSQL rejects a statement_timeout above INT_MAX ms, and SET LOCAL would fail.
 MAX_PASSAGE_STATEMENT_TIMEOUT_S = 3600
@@ -431,8 +431,10 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     # (migration 0022).
     "probe_chunk": (2000, 20000),
     # Not a row cap: the time (ms) search_passages may spend; passage search only, owner
-    # 2026-12-02 (migration 0023). The other lookups keep time_budget_ms.
-    "passage_time_budget_ms": (45000, 45000),
+    # 2026-12-02 (migration 0023 seeds 45000; `api_settings sync` applies this value).
+    # Owner 2026-12-02: accepted service level up to 120 s. The other lookups keep
+    # time_budget_ms.
+    "passage_time_budget_ms": (110000, 110000),
 }
 _API_LIMIT_PREFIX = "EPISTEME_API_LIMIT_"
 

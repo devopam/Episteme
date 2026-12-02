@@ -2356,7 +2356,7 @@ PGDATABASE=episteme_test python -m episteme.bench.passage_acceptance --out D:/ep
 
 It runs the 41 questions of `tests/reference/data/question_terms_acceptance.json` with their expected descriptors as the confirmed terms, each twice. It writes `sheet.md` (top 3 articles with the top passage and its section path, for the owner) and `results.json` (times, counts, `reranked`, `repeat_ok`).
 
-A call that the reader cancels (statement timeout) is recorded as `cancelled`, and the run goes on. A cancelled first call gets no repeat (status `cancelled`, `repeat_status` `skipped`); a cancelled repeat keeps its message in `repeat_error`. `results.json` has `total_questions`, `completed`, `cancelled`, `repeat_cancelled`, `not_run`, `latency_ms` (`n`, `p50`, `p90`, `max` of the first call) and `gate` (the checks of the gate below, and `complete`). The `gate` keys are `complete`, `no_not_run_or_cancelled`, `all_repeat_ok`, `p90_under_30000`, `max_under_60000` and `pass`. A run with `--limit` never passes the gate. The tool writes both files after the first call of each question and again after its repeat (each file by a temporary name and a rename; run one acceptance at a time per output directory), so a stopped run keeps its results. The exit code is 0 only when `gate.pass` is true and no question failed the repeat check; otherwise it is 1.
+A call that the reader cancels (statement timeout) is recorded as `cancelled`, and the run goes on. A cancelled first call gets no repeat (status `cancelled`, `repeat_status` `skipped`); a cancelled repeat keeps its message in `repeat_error`. `results.json` has `total_questions`, `completed`, `cancelled`, `repeat_cancelled`, `not_run`, `latency_ms` (`n`, `p50`, `p90`, `max` of the first call) and `gate` (the checks of the gate below, and `complete`). The `gate` keys are `complete`, `no_not_run_or_cancelled`, `all_repeat_ok`, `p90_under_60000`, `max_under_120000` and `pass`. A run with `--limit` never passes the gate. The tool writes both files after the first call of each question and again after its repeat (each file by a temporary name and a rename; run one acceptance at a time per output directory), so a stopped run keeps its results. The exit code is 0 only when `gate.pass` is true and no question failed the repeat check; otherwise it is 1.
 
 Result of 2026-11-27, on the seeded set (48 descriptors; 7,537 PMC articles with 307,708 passages; 129,523 PubMed abstracts):
 
@@ -2373,11 +2373,11 @@ The acceptance above ran on 308k passages. Before `search_passages` goes live on
 
 - 0 questions `not run` and 0 `cancelled`.
 - 41 of 41 identical on repeat.
-- Call time: p90 under 30 s and maximum under 60 s.
+- Call time: p90 under 60 s and maximum under 120 s (owner decision 2026-12-02: accepted service level up to 120 s; this replaces the gate of p90 under 30 s and maximum under 60 s).
 
-Passage search has its own limits (migration 0023): a search budget of 45 s (`passage_time_budget_ms`) and a database timeout of 60 s (`passage_statement_timeout_s`; `question_mcp` sets it for the passage search call only). The other lookups keep the 20 s budget (`time_budget_ms`) and the 30 s reader `statement_timeout`. Why: the run of 2026-12-02 (`D:/episteme/_runlogs/stage41-meshfirst-prod/accept2/`) completed 41 of 41 with p50 16.1 s, p90 25.7 s and maximum 37.6 s, but 7 questions were `not run` (the 20 s budget) and 1 was `cancelled` (the 30 s timeout). The old gate was p90 under 15 s and maximum under 30 s.
+Passage search has its own limits (migration 0023): a search budget of 110 s (`passage_time_budget_ms`) and a database timeout of 120 s (`passage_statement_timeout_s`; `question_mcp` sets it for the passage search call only). The other lookups keep the 20 s budget (`time_budget_ms`) and the 30 s reader `statement_timeout`. Why: the run of 2026-12-02 (`D:/episteme/_runlogs/stage41-meshfirst-prod/accept2/`) completed 41 of 41 with p50 16.1 s, p90 25.7 s and maximum 37.6 s, but 7 questions were `not run` (the 20 s budget) and 1 was `cancelled` (the 30 s timeout). The old gate was p90 under 15 s and maximum under 30 s.
 - `EXPLAIN` of the candidate step uses `article_mesh`, the MeSH GIN on `articles`, the FTS GIN indexes, the year index and the primary key of `article_passage`. It shows no `Seq Scan on article_passage`.
-- `EXPLAIN (ANALYZE, BUFFERS)` of the candidate step at full scale, not only in the capped "newest 500" shape. Each call is under the passage time budget (`passage_time_budget_ms`, 45 s). Run these as `episteme_sys_admin` on `episteme`:
+- `EXPLAIN (ANALYZE, BUFFERS)` of the candidate step at full scale, not only in the capped "newest 500" shape. Each call is under the passage time budget (`passage_time_budget_ms`, 110 s). Run these as `episteme_sys_admin` on `episteme`:
   - The full-text tier for myocardial infarction (D009203), without and with the narrower descriptors: `episteme_api_internal.passage_candidates('full_text', ARRAY['D009203'], ARRAY[episteme_api_internal.descriptor_tsquery('D009203')], '{}'::jsonb, 500, clock_timestamp() + interval '30 s')`. For "with narrower", put the narrower UIs in `p_groups` and the OR-extended query in `p_qs`; take both from the `added_narrower` and `query` of a `search_passages(ARRAY['D009203'], true)` provenance.
   - The abstract tier for acute kidney injury and vancomycin (D058186, D014640): `passage_candidates('abstract', ARRAY['D058186', 'D014640'], <their descriptor_tsquery values>, '{}'::jsonb, 500, clock_timestamp() + interval '30 s')`. Run it also with the descriptors in the other order. The result must be the same.
 
@@ -2434,7 +2434,7 @@ Why: the whole-table BM25 scan of 0019 is too slow on 36 million passages (secti
 - The abstract tier scores every qualifying PubMed record, also a record found by MeSH only. Its BM25 score can be 0, and `matched_descriptors` can be empty.
 - `provenance.candidate_articles.abstract` counts the records before the PubMed de-duplication against the full-text articles.
 - A missing or invalid index gives the note `missing index: <schema.name>`. That route does not run. There is no scan as a fallback.
-- Since migration 0023, the time budget of `search_passages` is `passage_time_budget_ms` (45 s; the other lookups keep `time_budget_ms`, 20 s). A step that would start late gives no rows and the note `not run: time budget; search with fewer terms`. Then `provenance.candidate_articles` is `{full_text: 0, abstract: 0}` and `year_bands` is 0.
+- Since migration 0023, the time budget of `search_passages` is `passage_time_budget_ms` (110 s since the owner decision of 2026-12-02; 45 s in the 0023 seed; the other lookups keep `time_budget_ms`, 20 s). A step that would start late gives no rows and the note `not run: time budget; search with fewer terms`. Then `provenance.candidate_articles` is `{full_text: 0, abstract: 0}` and `year_bands` is 0.
 
 **Order of steps, on `episteme_test` and then on `episteme`.** Run one heavy job at a time. Do not overlap these steps with other heavy jobs. One example is the label-history migration 0020 with the first DailyMed snapshot (PR #128): run them before or after, never at the same time.
 
@@ -2453,7 +2453,8 @@ PGDATABASE=episteme python -m episteme.data.db.fts_index build --partition artic
    Then apply `0023_passage_time_budget` alone, after 0022, as `episteme_sys_admin`. Where 0022 is already applied, apply only 0023, then do steps 6 and 7 again. The file stops with `0023 needs 0022` when 0022 is missing. The sync writes the family `passage_time_budget_ms`.
 6. Run the roles file as superuser.
 7. Run `python -m episteme.reference.api_settings sync`. Expect `29 limits` (0021 adds `candidate_articles`; 0022 adds `probe_chunk`; 0023 adds `passage_time_budget_ms`). `schema.sql` does not seed `result_limit`; the sync writes the families `candidate_articles`, `probe_chunk` and `passage_time_budget_ms` there.
-8. Run the acceptance of section 5.21.7 on `episteme`. Read the gate there.
+8. Restart the MCP server (`question_mcp`). It reads `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` (120 s) once at start, so a running server keeps the old timeout.
+9. Run the acceptance of section 5.21.7 on `episteme`. Read the gate there.
 
 `bm25_chunks` and the `passage_scan` family stay in the database. `search_passages` does not use them. Their tests stay.
 
@@ -2463,8 +2464,8 @@ The pg test `test_0021_idempotent` applies the 0021 bodies again in `episteme_te
 |---|---|---|
 | `EPISTEME_API_LIMIT_CANDIDATE_ARTICLES` | `500,5000` | Qualifying articles that the search keeps for each tier, newest first (`<default>,<max>`; `api_settings sync`) |
 | `EPISTEME_API_LIMIT_PROBE_CHUNK` | `2000,20000` | Candidate articles that one text check of a further descriptor reads in one statement; the time budget is checked before each chunk (migration 0022; `<default>,<max>`; `api_settings sync`) |
-| `EPISTEME_API_LIMIT_PASSAGE_TIME_BUDGET_MS` | `45000,45000` | Time (ms) that `search_passages` may spend; passage search only. A step that would start after it gives the `not run` result (migration 0023, owner decision 2026-12-02; `<default>,<max>`; `api_settings sync`) |
-| `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` | `60` | `statement_timeout` (seconds) of the passage search call only. `question_mcp` runs that call in one transaction with `SET LOCAL statement_timeout`; the other calls keep the reader role's 30 s. 0 to 3600; 0 = no limit. Another value falls back to 60 (owner decision 2026-12-02) |
+| `EPISTEME_API_LIMIT_PASSAGE_TIME_BUDGET_MS` | `110000,110000` | Time (ms) that `search_passages` may spend; passage search only. A step that would start after it gives the `not run` result (migration 0023 seeds 45000; the owner decision of 2026-12-02 raised it to 110000, and `api_settings sync` applies the new value with no migration: it replaces `result_limit`; `<default>,<max>`; `api_settings sync`) |
+| `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` | `120` | `statement_timeout` (seconds) of the passage search call only. `question_mcp` runs that call in one transaction with `SET LOCAL statement_timeout`; the other calls keep the reader role's 30 s. 0 to 3600; 0 = no limit. Another value falls back to 120 (owner decision 2026-12-02). It is a process setting: restart the MCP server (`question_mcp`) after a change |
 
 ### 5.22 Label change history (migration 0020, `dailymed snapshot`, `label_changes`)
 
@@ -2636,3 +2637,4 @@ Upstream cadence per source is in `docs/12-source-inventory.md`. Suggested rhyth
 | v13 | 2026-12-01 | Section 5.21.10: passage search articles first (migration 0021, year index, order of steps, stated limits); section 5.21.7: failed full-scale acceptance and the new gate; section 2.3 table row for 0021 |
 | v14 | 2026-12-01 | Section 5.21.10: migration 0022 (probe fence, `probe_chunk`, 28 limits) in the order of steps, in how the search runs and in the key table; section 2.3 table row for 0022 |
 | v15 | 2026-12-02 | Relaxed go-live gate (owner decision): section 5.21.7 gate p90 under 30 s and maximum under 60 s, the `gate` keys of `results.json`; section 5.21.10 migration 0023 (`passage_time_budget_ms` 45 s, `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` 60 s, 29 limits); section 2.3 table row for 0023 |
+| v16 | 2026-12-02 | Accepted service level up to 120 s (owner decision): section 5.21.7 gate p90 under 60 s and maximum under 120 s, new `gate` keys; section 5.21.10 defaults 110000 ms and 120 s, the sync applies the budget (no migration) |

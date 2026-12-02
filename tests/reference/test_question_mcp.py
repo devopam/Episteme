@@ -1269,7 +1269,7 @@ def test_reader_passage_call_sets_local_timeout_in_its_transaction():
     assert db.search_passages(["D1"], False) == {"rows": [], "notes": [], "provenance": {}}
     assert conn.events == [
         ("begin",),
-        ("execute", "SET LOCAL statement_timeout = '60s'", True),
+        ("execute", "SET LOCAL statement_timeout = '120s'", True),
         (
             "execute",
             "SELECT episteme_api.search_passages(%s::text[], %s::boolean) AS result",
