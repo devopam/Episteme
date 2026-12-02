@@ -130,6 +130,42 @@ The full agent harness is programme project 6. PBRER v1 needs a minimal one (`sr
 - **Post-answer check.** `check_answer(answer, results)` in `harness/check.py` returns every date (`YYYY-MM-DD`, `DD Month YYYY`, `YYYY/MM/DD`, `DD/MM/YYYY` or `MM/DD/YYYY`), NDC, UNII, NCT id, PMID, EMA PSUSA procedure number (with or without `EMEA/H/C/`) and integer count above 9 in the answer that no claim value, claim text, record key, release id, coverage note or missing dataset states. A slash date with the day and month in unknown order passes when one of its two readings is stated.
 - **Router.** `route_claim(claim, resolve)` returns `("lookup", <function>)` when the claim names an entity that `resolve` matches and holds a trigger term of `FIELD_TERMS`; else `("model", None)`. It makes no model call. It tries at most `max_candidates` candidate names; when the caller does not give it, it reads `EPISTEME_HARNESS_MAX_CANDIDATES`.
 
+### 5.1 Question-answering harness (as built)
+
+Built 2026-12-02 in `src/episteme/harness/qa/` (spec `superpowers/specs/2026-12-02-qa-harness-design.md`; plan `superpowers/plans/2026-12-02-qa-harness.md`). The PBRER harness above is not changed. The model is a setting: Qwen3-4B on a local llama.cpp server now, the fine-tuned model later. Operator steps: runbook section 5.23.
+
+| Module | Role |
+|---|---|
+| `model.py` | The only place that builds the PydanticAI model (OpenAI-compatible, no client retries, temperature 0.0, seed 7). `check_server` reads `/v1/models` and refuses when the server is down or does not list `EPISTEME_HARNESS_MODEL`. |
+| `evidence.py` | The evidence store of one run (thread-safe) and `GAP_PREFIXES`, the one list of gap notes. |
+| `tools.py` | The 12 tools: `translate_question`, `search_passages`, `literature_by_terms`, `literature_by_substance`, `resolve_entity`, `approval_status`, `safety_actions`, `current_label`, `label_section_text`, `label_changes`, `trials`, `faers_counts`. |
+| `plan.py` | The typed plan and its check. |
+| `answer.py` | The typed answer, the post-answer checks and `finalize`. |
+| `run.py` | One question end to end, the limits and the trace events. |
+| `trace.py` | One JSON file per question. |
+| `score.py` | Per-question scores and the stage-close gate. |
+| `build_facts.py` | Freezes the required facts of the drug-fact questions. |
+| `__main__.py` | The commands `ask`, `verify` and `build-facts`. |
+
+**Tools.** Every tool calls a public `episteme_api.*` function as the reader role, through one reader connection with a lock (or the passage search of `QuestionService`). No tool takes SQL text. A descriptor UI must come from `translate_question` in the same run, a `substance_key` from `resolve_entity`, a label article id from `current_label`. A bad argument gives the model a precise retry message. A database error or any other exception in a tool becomes a gap note `tool error: <tool>: <first line>`; the run goes on. A tool result shown to the model is cut to `EPISTEME_QA_TOOL_RESULT_CHARS`; the full result stays in the evidence store. Without a period in the question, the period is 1900-01-01 up to the run date, with the gap `period not given; used <from> to <to>`.
+
+**Run.** Two typed model steps under one request budget. The plan step returns at most `EPISTEME_QA_MAX_SUBQUESTIONS` sub-questions and `EPISTEME_QA_MAX_HOPS` tools; the plan check rejects a tool outside the allowed set. The answer step returns `statements` (`text`, `cites`), `gaps` and `status` (`answered` or `no_supported_answer`). Limits: model requests, tool calls, wall clock. A limit gives status `limit` with no answer; any other exception gives status `error`. Failing checks are counted by our code: after `EPISTEME_QA_ANSWER_RETRIES` retries, `finalize` removes the failing statements and adds the gap `a statement was removed: not supported by the sources`. A failing model ends in `finalize` or `limit`, never in a framework retry error.
+
+**Post-answer checks (per statement).**
+
+1. It cites at least one id. Every cited id is in the evidence store of this run. A combined citation is parsed id by id (an id may hold commas); an id that differs only in case resolves when exactly one stored id matches; an id written in the text is also cited.
+2. Every date, id and count that the existing `check.py` scanner finds is stated by the cited evidence or the question. Decimals are always checked. A single digit is checked only with a unit, a percent sign or `n =`. Plain counts are not checked (ruling R9).
+3. At least 2 content words, with an overlap of at least `EPISTEME_QA_SUPPORT_MIN_OVERLAP` with the text of the cited evidence (lexical, stemmed, no second model). A negation in the statement must be in the cited evidence.
+4. Each cited evidence item has provenance and a confidence basis. The harness attaches them; the model does not write them.
+
+Whole answer: every gap note of the run is in `gaps` (a tool note that starts with a `GAP_PREFIXES` entry; method notes such as `terms used:` are not gaps); status `no_supported_answer` has no statements.
+
+**Scores and gate.** `tools_ok`, `terms_ok`, `facts_carried`, `invented`, `unsupported_removed`, `gaps_honest`. `invented` counts values and ids in the final answer, not values fixed during retries (ruling R15). The gate (`score.gate`): `invented_zero`, `gaps_honest_all`, `tools_terms_90` (both `tools_ok` and `terms_ok` on the same question, ruling R16), `facts_carried_80`, `no_errors`, `repeatable_90`. The verification set is `tests/reference/data/qa_verification.json`: 41 literature, 12 drug-fact and 8 gap questions. The required facts are frozen from `episteme` by `build-facts` with their date.
+
+**Trace and personal data.** One JSON file per question under `EPISTEME_QA_TRACE_DIR/<date>/`. `verify` stores full traces (the questions are ours). `ask` stores only an HMAC-SHA256 of the question (key `EPISTEME_QA_HMAC_KEY`, at least 32 characters) and the tool and check records with fixed labels; the question log of `translate_question` goes to a folder that is deleted after the run. The hash-chained audit trail of `11-gxp-data-integrity.md` comes with the redaction gate, before any real user question.
+
+**Limits of this stage.** A running tool call is bounded only by the database statement timeout (passage search 120 s, other reader calls 30 s); a thread cannot be stopped. The `label_changes` questions of the verification set (gap-2, gap-6, gap-7, gap-8) cannot have change facts: `episteme` holds one DailyMed snapshot (2026-11-10), so they are gap questions until a second snapshot exists (ruling R13).
+
 ## 6. Literature retrieval without vectors
 
 Exact lookup needs no vectors. **Corrected (2026-11-17):** pgvector 0.8.7 is installed on the PostgreSQL 19beta3 build machine; pg_search is not. No vector column or vector index is built on the literature. The MeSH vocabulary has vectors for term suggestions only (section 6.2).
@@ -251,6 +287,7 @@ All keys are read in `src/episteme/config.py`. Endpoint URLs live in `scripts/da
 | Teacher | `TEACHER_BASE_URL` (sources.env), `EPISTEME_TEACHER_API_KEY` (secret, in `.env`), `EPISTEME_TEACHER_MODEL`, `EPISTEME_TEACHER_BUDGET_TOKENS`, `EPISTEME_TEACHER_MAX_TOKENS`, `EPISTEME_TEACHER_REQUEST_TIMEOUT_S` |
 | Stage A mix | `EPISTEME_SFT_MIX_WEIGHTS` (`source=weight,...`) |
 | Harness | `EPISTEME_HARNESS_BASE_URL`, `EPISTEME_HARNESS_MAX_TOOL_CALLS`, `EPISTEME_HARNESS_MAX_CANDIDATES`, `EPISTEME_HARNESS_REQUEST_TIMEOUT_S` |
+| Question-answering harness | `EPISTEME_HARNESS_MODEL` (`qwen3-4b`), `EPISTEME_QA_MAX_DESCRIPTORS` (3), `EPISTEME_QA_MIN_ARTICLES` (1), `EPISTEME_QA_TOOL_RESULT_CHARS` (6000), `EPISTEME_QA_MAX_REQUESTS` (12), `EPISTEME_QA_QUESTION_TIME_S` (1200), `EPISTEME_QA_MAX_SUBQUESTIONS` (4), `EPISTEME_QA_MAX_HOPS` (5), `EPISTEME_QA_ANSWER_RETRIES` (2), `EPISTEME_QA_SUPPORT_MIN_OVERLAP` (0.5), `EPISTEME_QA_TRACE_DIR`, `EPISTEME_QA_HMAC_KEY` (secret, no default) |
 | Benchmark | `EPISTEME_BENCH_TENANT`, `EPISTEME_BENCH_CALLER` |
 | Passage search | `EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS`, `EPISTEME_RERANK_MAX` (10), `EPISTEME_RERANK_MAX_TOKENS` (256), `EPISTEME_RERANK_QUESTION_MAX_TOKENS` (64), `EPISTEME_RERANK_BUDGET_MS` (8000), `EPISTEME_BM25_MAINTENANCE_WORK_MEM` |
 | Reference documents | `EPISTEME_EMA_DOC_MIN_INTERVAL_S`, `EPISTEME_REFERENCE_DOCS_MIN_INTERVAL_S`, `EPISTEME_REFERENCE_DOCS_ICH_PAGES`, `EPISTEME_REFERENCE_DOCS_API_PAUSE_S`, `EPISTEME_REFERENCE_DOCS_USER_AGENT`; sources.env: `ICH_API_BASE`, `ICH_FILES_BASE`, `MEDDRA_API_BASE`, `MEDDRA_PTC_TAXONOMY`, `EMA_BASE` |
@@ -286,3 +323,4 @@ Two policy constants have no environment key: `CORPUS_EXCLUDED_SOURCES` and `LOO
 | v8 | 2026-12-01 | Section 6.3: the query step is articles first (migration 0021); steps 1 to 3 of the 2026-11-26 spec are superseded; the failed full-scale acceptance is recorded |
 | v9 | 2026-12-02 | Section 6.3: passage search has its own time budget, `passage_time_budget_ms` 45 s (migration 0023, owner decision 2026-12-02) |
 | v10 | 2026-12-02 | Section 6.3: passage time budget raised to 110 s (owner decision: accepted service level up to 120 s; applied by `api_settings sync`) |
+| v11 | 2026-12-02 | Section 5.1: question-answering harness as built (`src/episteme/harness/qa`); section 11: its settings |
