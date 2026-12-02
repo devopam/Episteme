@@ -372,6 +372,15 @@ def test_gate_targets():
     g = gate(rows(), second)
     assert g["repeatable_90"] is False and not g["pass"]
     assert gate(rows(), rows()[:8])["repeatable_90"] is False  # missing rows differ
+    # Ruling R19: with a repeat run, invented values and errors of both runs count.
+    second = rows()
+    second[4]["invented"] = 1
+    g = gate(rows(), second)
+    assert g["repeatable_90"] and not g["invented_zero"] and not g["pass"]
+    second = rows()
+    second[6]["status"] = "error"
+    g = gate(rows(), second)
+    assert g["repeatable_90"] and not g["no_errors"] and not g["pass"]
     assert not gate([], None)["pass"]
 
 

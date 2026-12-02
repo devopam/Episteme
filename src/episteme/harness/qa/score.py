@@ -202,12 +202,14 @@ def gate(scores: list[dict[str, Any]], repeat: list[dict[str, Any]] | None) -> d
     ``tools_ok`` and ``terms_ok``. ``facts_carried_80`` needs drug-fact rows, a mean of at
     least 0.8 and every drug-fact row above 0. ``repeatable_90`` compares the tools and
     terms per question id with ``repeat``; it is None, and not in ``pass``, without a
-    repeat run. No rows: no pass."""
+    repeat run. With ``repeat``, ``invented_zero`` and ``no_errors`` cover the rows of both
+    runs (ruling R19); the other checks read the first run. No rows: no pass."""
     n = len(scores)
+    both = scores + (repeat or [])
     drug = [s for s in scores if s.get("kind") == "drug_fact"]
     carried = [_as_fraction(s.get("facts_carried") or 0.0) for s in drug]
     out: dict[str, Any] = {
-        "invented_zero": n > 0 and sum(s["invented"] for s in scores) == 0,
+        "invented_zero": n > 0 and sum(s["invented"] for s in both) == 0,
         "gaps_honest_all": n > 0 and all(s["gaps_honest"] for s in scores),
         "tools_terms_90": _share_at_least(
             sum(1 for s in scores if s["tools_ok"] and s["terms_ok"]), n, SHARE_TARGET
@@ -215,7 +217,7 @@ def gate(scores: list[dict[str, Any]], repeat: list[dict[str, Any]] | None) -> d
         "facts_carried_80": bool(drug)
         and all(c > 0 for c in carried)
         and sum(carried, Fraction(0)) >= FACTS_TARGET * len(drug),
-        "no_errors": n > 0 and all(s["status"] != "error" for s in scores),
+        "no_errors": n > 0 and all(s["status"] != "error" for s in both),
         "repeatable_90": None,
     }
     if repeat is not None:
