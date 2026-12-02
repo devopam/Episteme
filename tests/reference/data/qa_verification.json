@@ -520,8 +520,22 @@
       "from": "1900-01-01",
       "to": "2026-11-30"
     },
-    "required_facts": [],
-    "facts_as_of": null
+    "required_facts": [
+      {
+        "tool": "approval_status",
+        "id": "approval_status:ANDA075961",
+        "value": "Discontinued",
+        "text": "fda_drugsfda ANDA075961, sponsor_name: WATSON LABS FLORIDA, brand_name: METFORMIN HYDROCHLORIDE, status: Discontinued, jurisdiction: US"
+      },
+      {
+        "tool": "approval_status",
+        "id": "approval_status:ANDA075965",
+        "value": "Prescription",
+        "text": "fda_drugsfda ANDA075965, sponsor_name: EPIC PHARMA LLC, brand_name: METFORMIN HYDROCHLORIDE, status: Prescription, jurisdiction: US"
+      }
+    ],
+    "facts_as_of": "2026-12-02",
+    "substance_key": 60725
   },
   {
     "id": "drug-02",
@@ -536,8 +550,28 @@
       "from": "1900-01-01",
       "to": "2026-11-30"
     },
-    "required_facts": [],
-    "facts_as_of": null
+    "required_facts": [
+      {
+        "tool": "approval_status",
+        "id": "approval_status:ANDA076477",
+        "value": "Discontinued",
+        "text": "fda_drugsfda ANDA076477, sponsor_name: SUN PHARM INDS LTD, brand_name: ATORVASTATIN CALCIUM, status: Discontinued, jurisdiction: US"
+      },
+      {
+        "tool": "approval_status",
+        "id": "approval_status:ANDA077575",
+        "value": "Prescription",
+        "text": "fda_drugsfda ANDA077575, sponsor_name: CHARTWELL RX, brand_name: ATORVASTATIN CALCIUM, status: Prescription, jurisdiction: US"
+      },
+      {
+        "tool": "approval_status",
+        "id": "approval_status:ANDA200465",
+        "value": "Prescription; Discontinued",
+        "text": "fda_drugsfda ANDA200465, sponsor_name: MYLAN, brand_name: AMLODIPINE BESYLATE AND ATORVASTATIN CALCIUM, status: Prescription; Discontinued, jurisdiction: US"
+      }
+    ],
+    "facts_as_of": "2026-12-02",
+    "substance_key": 67435
   },
   {
     "id": "drug-03",
@@ -552,8 +586,16 @@
       "from": "1900-01-01",
       "to": "2026-11-30"
     },
-    "required_facts": [],
-    "facts_as_of": null
+    "required_facts": [
+      {
+        "tool": "approval_status",
+        "id": "approval_status:ANDA070038",
+        "value": "Discontinued",
+        "text": "fda_drugsfda ANDA070038, sponsor_name: WATSON LABS, brand_name: IBUPROFEN, status: Discontinued, jurisdiction: US"
+      }
+    ],
+    "facts_as_of": "2026-12-02",
+    "substance_key": 149266
   },
   {
     "id": "drug-04",
@@ -568,8 +610,28 @@
       "from": "2015-01-01",
       "to": "2025-12-31"
     },
-    "required_facts": [],
-    "facts_as_of": null
+    "required_facts": [
+      {
+        "tool": "safety_actions",
+        "id": "safety_actions:D-1575-2020",
+        "value": "Class I",
+        "text": "fda_enforcement D-1575-2020, recall_number: D-1575-2020, reason_for_recall: Labeling: Label Mix-Up; potential for cartons labeled as Tranexamic Acid Injection, USP to contain vials of Amiodarone HCl Injection, USP and cartons labeled as Amiodarone HCl Injection, USP to contain vials of Tranexamic Acid Injection, USP., status: Class I, date: 2020-09-09, jurisdiction: US"
+      },
+      {
+        "tool": "safety_actions",
+        "id": "safety_actions:D-0520-2020",
+        "value": "Class III",
+        "text": "fda_enforcement D-0520-2020, recall_number: D-0520-2020, reason_for_recall: Crystallization: Presence of visible particulate matter., status: Class III, date: 2019-12-04, jurisdiction: US"
+      },
+      {
+        "tool": "safety_actions",
+        "id": "safety_actions:https://www.ema.europa.eu/en/medicines/psusa/psusa-00000166-202312",
+        "value": "Variation",
+        "text": "ema_psusa https://www.ema.europa.eu/en/medicines/psusa/psusa-00000166-202312, procedure_number: PSUSA/00000166/202312, status: Variation, date: 2024-11-21, jurisdiction: EU"
+      }
+    ],
+    "facts_as_of": "2026-12-02",
+    "substance_key": 114767
   },
   {
     "id": "drug-05",
@@ -584,8 +646,28 @@
       "from": "2018-01-01",
       "to": "2025-12-31"
     },
-    "required_facts": [],
-    "facts_as_of": null
+    "required_facts": [
+      {
+        "tool": "safety_actions",
+        "id": "safety_actions:D-0442-2024",
+        "value": "Class I",
+        "text": "fda_enforcement D-0442-2024, recall_number: D-0442-2024, reason_for_recall: Superpotent Drug:  Due to overfilling of drug powder, status: Class I, date: 2024-04-24, jurisdiction: US"
+      },
+      {
+        "tool": "safety_actions",
+        "id": "safety_actions:D-0574-2020",
+        "value": "Class II",
+        "text": "fda_enforcement D-0574-2020, recall_number: D-0574-2020, reason_for_recall: Discoloration: Product complaints of discoloration after reconstitution of vials., status: Class II, date: 2019-12-18, jurisdiction: US"
+      },
+      {
+        "tool": "safety_actions",
+        "id": "safety_actions:https://www.ema.europa.eu/en/medicines/psusa/psusa-00003097-202501",
+        "value": "Variation",
+        "text": "ema_psusa https://www.ema.europa.eu/en/medicines/psusa/psusa-00003097-202501, procedure_number: PSUSA/00003097/202501, status: Variation, date: 2025-12-01, jurisdiction: EU"
+      }
+    ],
+    "facts_as_of": "2026-12-02",
+    "substance_key": 44594
   },
   {
     "id": "drug-06",
@@ -600,8 +682,28 @@
       "from": "2010-01-01",
       "to": "2025-12-31"
     },
-    "required_facts": [],
-    "facts_as_of": null
+    "required_facts": [
+      {
+        "tool": "safety_actions",
+        "id": "safety_actions:D-0583-2024",
+        "value": "Class II",
+        "text": "fda_enforcement D-0583-2024, recall_number: D-0583-2024, reason_for_recall: Presence of foreign substance., status: Class II, date: 2024-07-10, jurisdiction: US"
+      },
+      {
+        "tool": "safety_actions",
+        "id": "safety_actions:D-1405-2015",
+        "value": "Class III",
+        "text": "fda_enforcement D-1405-2015, recall_number: D-1405-2015, reason_for_recall: Failed Tablet/Capsule Specifications; report of oversized and discolored tablets, status: Class III, date: 2015-09-09, jurisdiction: US"
+      },
+      {
+        "tool": "safety_actions",
+        "id": "safety_actions:https://www.ema.europa.eu/en/medicines/psusa/psusa-00000095-202312",
+        "value": "Variation",
+        "text": "ema_psusa https://www.ema.europa.eu/en/medicines/psusa/psusa-00000095-202312, procedure_number: PSUSA/00000095/202312, status: Variation, date: 2024-10-24, jurisdiction: EU"
+      }
+    ],
+    "facts_as_of": "2026-12-02",
+    "substance_key": 40101
   },
   {
     "id": "drug-07",
@@ -616,8 +718,28 @@
       "from": "1900-01-01",
       "to": "2026-11-30"
     },
-    "required_facts": [],
-    "facts_as_of": null
+    "required_facts": [
+      {
+        "tool": "trials",
+        "id": "trials:NCT00000764",
+        "value": "COMPLETED",
+        "text": "NCT00000764 Chemoprevention of Anal Neoplasia Arising Secondary to Anogenital Human Papillomavirus Infection in Persons With HIV Infection.: status COMPLETED, phase PHASE1, results posted: no"
+      },
+      {
+        "tool": "trials",
+        "id": "trials:NCT00003405",
+        "value": "WITHDRAWN",
+        "text": "NCT00003405 Combination Chemotherapy Plus Biological Therapy in Treating Patients With Acute Myelogenous Leukemia: status WITHDRAWN, phase PHASE2, results posted: no"
+      },
+      {
+        "tool": "trials",
+        "id": "trials:NCT00030719",
+        "value": "UNKNOWN",
+        "text": "NCT00030719 Combination Chemotherapy With or Without Filgrastim Before Surgery, High-Dose Chemotherapy, and Radiation Therapy Followed by Isotretinoin With or Without Monoclonal Antibody in Treating Patients With Neuroblastoma: status UNKNOWN, phase PHASE3, results posted: no"
+      }
+    ],
+    "facts_as_of": "2026-12-02",
+    "substance_key": 84588
   },
   {
     "id": "drug-08",
@@ -632,8 +754,28 @@
       "from": "1900-01-01",
       "to": "2026-11-30"
     },
-    "required_facts": [],
-    "facts_as_of": null
+    "required_facts": [
+      {
+        "tool": "trials",
+        "id": "trials:NCT00000439",
+        "value": "COMPLETED",
+        "text": "NCT00000439 Drug Treatment for Alcoholics With Bipolar Disorder: status COMPLETED, phase PHASE2, results posted: no"
+      },
+      {
+        "tool": "trials",
+        "id": "trials:NCT00063362",
+        "value": "TERMINATED",
+        "text": "NCT00063362 Combination Therapy for the Treatment of Bipolar Disorders: status TERMINATED, phase PHASE3, results posted: yes"
+      },
+      {
+        "tool": "trials",
+        "id": "trials:NCT00065884",
+        "value": "UNKNOWN",
+        "text": "NCT00065884 Valproate Response in Aggressive Autistic Adolescents: status UNKNOWN, phase PHASE3, results posted: no"
+      }
+    ],
+    "facts_as_of": "2026-12-02",
+    "substance_key": 39393
   },
   {
     "id": "drug-09",
@@ -648,8 +790,28 @@
       "from": "1900-01-01",
       "to": "2026-11-30"
     },
-    "required_facts": [],
-    "facts_as_of": null
+    "required_facts": [
+      {
+        "tool": "trials",
+        "id": "trials:NCT00000425",
+        "value": "COMPLETED",
+        "text": "NCT00000425 Toward Better Outcomes in Osteoarthritis: status COMPLETED, phase PHASE3, results posted: no"
+      },
+      {
+        "tool": "trials",
+        "id": "trials:NCT00000875",
+        "value": "TERMINATED",
+        "text": "NCT00000875 Controlled Clinical Trial of Antiviral Cytotoxic T Lymphocyte (CTL) Infusion Following Combination Antiretroviral Drug Therapy for Asymptomatic HIV-1 Infection: status TERMINATED, phase NA, results posted: no"
+      },
+      {
+        "tool": "trials",
+        "id": "trials:NCT00324467",
+        "value": "UNKNOWN",
+        "text": "NCT00324467 Tailoring Treatment for B Cell Non-hodgkin's Lymphoma Based on PET Scan Results Mid Treatment: status UNKNOWN, phase PHASE2, results posted: no"
+      }
+    ],
+    "facts_as_of": "2026-12-02",
+    "substance_key": 19464
   },
   {
     "id": "drug-10",
@@ -664,8 +826,28 @@
       "from": "2024-01-01",
       "to": "2024-12-31"
     },
-    "required_facts": [],
-    "facts_as_of": null
+    "required_facts": [
+      {
+        "tool": "faers_counts",
+        "id": "faers_counts:faers_moiety_quarter:18671:2024-01-01",
+        "value": "445",
+        "text": "2024Q1: 445 reports name the substance as suspect, 740 in any role, of 325806 reports received (US public spontaneous reports (FAERS))"
+      },
+      {
+        "tool": "faers_counts",
+        "id": "faers_counts:faers_moiety_quarter:18671:2024-04-01",
+        "value": "440",
+        "text": "2024Q2: 440 reports name the substance as suspect, 748 in any role, of 325446 reports received (US public spontaneous reports (FAERS))"
+      },
+      {
+        "tool": "faers_counts",
+        "id": "faers_counts:faers_moiety_quarter:18671:2024-07-01",
+        "value": "461",
+        "text": "2024Q3: 461 reports name the substance as suspect, 746 in any role, of 332487 reports received (US public spontaneous reports (FAERS))"
+      }
+    ],
+    "facts_as_of": "2026-12-02",
+    "substance_key": 18671
   },
   {
     "id": "drug-11",
@@ -680,8 +862,28 @@
       "from": "2023-01-01",
       "to": "2023-12-31"
     },
-    "required_facts": [],
-    "facts_as_of": null
+    "required_facts": [
+      {
+        "tool": "faers_counts",
+        "id": "faers_counts:faers_moiety_quarter:51757:2023-01-01",
+        "value": "694",
+        "text": "2023Q1: 694 reports name the substance as suspect, 4187 in any role, of 356665 reports received (US public spontaneous reports (FAERS))"
+      },
+      {
+        "tool": "faers_counts",
+        "id": "faers_counts:faers_moiety_quarter:51757:2023-04-01",
+        "value": "589",
+        "text": "2023Q2: 589 reports name the substance as suspect, 3573 in any role, of 335634 reports received (US public spontaneous reports (FAERS))"
+      },
+      {
+        "tool": "faers_counts",
+        "id": "faers_counts:faers_moiety_quarter:51757:2023-07-01",
+        "value": "503",
+        "text": "2023Q3: 503 reports name the substance as suspect, 3315 in any role, of 344102 reports received (US public spontaneous reports (FAERS))"
+      }
+    ],
+    "facts_as_of": "2026-12-02",
+    "substance_key": 83501
   },
   {
     "id": "drug-12",
@@ -696,8 +898,28 @@
       "from": "2024-01-01",
       "to": "2024-06-30"
     },
-    "required_facts": [],
-    "facts_as_of": null
+    "required_facts": [
+      {
+        "tool": "faers_counts",
+        "id": "faers_counts:faers_moiety_quarter:130060:2024-01-01",
+        "value": "625",
+        "text": "2024Q1: 625 reports name the substance as suspect, 1184 in any role, of 325806 reports received (US public spontaneous reports (FAERS))"
+      },
+      {
+        "tool": "faers_counts",
+        "id": "faers_counts:faers_moiety_quarter:130060:2024-04-01",
+        "value": "630",
+        "text": "2024Q2: 630 reports name the substance as suspect, 1153 in any role, of 325446 reports received (US public spontaneous reports (FAERS))"
+      },
+      {
+        "tool": "faers_counts",
+        "id": "faers_counts:faers_moiety_quarter_outcome:130060:2024-01-01:serious:DE",
+        "value": "68",
+        "text": "2024Q1: 68 reports name the substance as suspect, classed serious by the reporter, outcome DE (death) (US public spontaneous reports (FAERS))"
+      }
+    ],
+    "facts_as_of": "2026-12-02",
+    "substance_key": 43244
   },
   {
     "id": "gap-1",
@@ -713,7 +935,8 @@
     },
     "expect_gap": [
       "missing dataset:"
-    ]
+    ],
+    "substance_key": null
   },
   {
     "id": "gap-2",
@@ -731,7 +954,8 @@
     "expect_gap": [
       "history starts",
       "US: no release"
-    ]
+    ],
+    "substance_key": 60725
   },
   {
     "id": "gap-3",
@@ -759,7 +983,8 @@
     },
     "expect_gap": [
       "no FAERS data for quarters"
-    ]
+    ],
+    "substance_key": 149266
   },
   {
     "id": "gap-5",
@@ -792,7 +1017,8 @@
     "expect_gap": [
       "history starts",
       "one release only"
-    ]
+    ],
+    "substance_key": 20610
   },
   {
     "id": "gap-7",
@@ -810,7 +1036,8 @@
     "expect_gap": [
       "history starts",
       "one release only"
-    ]
+    ],
+    "substance_key": 27980
   },
   {
     "id": "gap-8",
@@ -828,6 +1055,7 @@
     "expect_gap": [
       "history starts",
       "one release only"
-    ]
+    ],
+    "substance_key": 37523
   }
 ]
