@@ -440,7 +440,8 @@ def _trace_final(r: _Run, final: FinalAnswer) -> None:
     removed = [
         {
             "index": x["index"],
-            "cites": x["cites"],
+            # A cite that is not an evidence id of the run is model text.
+            "cites": [c if r.store.get(c) is not None else red.text(c, "cite") for c in x["cites"]],
             "problems": [p["problems"] for p in red.check_messages(x["problems"])],
         }
         for x in final.removed
@@ -545,13 +546,13 @@ def run_question(
     return RunResult(status=status, final=final, trace=trace, seconds=seconds)
 
 
-def reader_tools_factory(db: Any, settings: Any, today: date, log_dir: Path) -> ToolsFactory:
+def reader_tools_factory(db: Any, settings: Any, today: date, log_dir: Path | None) -> ToolsFactory:
     """A ``tools_factory`` over one ``ReaderDB``: the same instance backs the public calls
     (``PublicReader``) and the passage search (``QuestionService``), so a run has one
     connection and one lock. The ``QuestionService`` is made once and serves every
     question the factory is used for (``verify`` runs the whole set with one factory, so
     the re-rank model loads once; controller ruling R14). ``log_dir`` takes the question
-    log of ``translate_question``: a folder deleted after the run in ``ask`` mode."""
+    log of ``translate_question``; ``None`` (``ask`` mode) keeps no log."""
     from episteme.reference.question_mcp import QuestionService
 
     service = QuestionService(db, log_dir, settings=lambda: settings)

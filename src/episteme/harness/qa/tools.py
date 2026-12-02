@@ -398,11 +398,14 @@ class QATools:
             out = self._service._search_passages_for(uis, self.question, narrower, None)
             prov = dict(out.get("provenance") or {})
             notes = [str(n) for n in prov.get("notes") or []]
-            rerank = {
+            # The search's release ids (envelope provenance) and re-rank model: provenance
+            # of every article and passage of the result.
+            common = {
+                "releases": prov.get("releases"),
                 "rerank_model": prov.get("rerank_model"),
                 "rerank_revision": prov.get("rerank_revision"),
             }
-            items = [self._store_article(a, rerank) for a in out.get("articles") or []]
+            items = [self._store_article(a, common) for a in out.get("articles") or []]
             status = out.get("status")
             if status == "searched" and len(items) < self._settings.qa_min_articles:
                 notes.append(self._few_results(uis))
@@ -410,7 +413,7 @@ class QATools:
 
         return self._run("search_passages", args, run)
 
-    def _store_article(self, article: dict[str, Any], rerank: dict[str, Any]) -> dict[str, Any]:
+    def _store_article(self, article: dict[str, Any], common: dict[str, Any]) -> dict[str, Any]:
         aid = article["article_id"]
         meta = {
             k: article.get(k)
@@ -433,7 +436,7 @@ class QATools:
         basis = PASSAGE_BASIS if reranked else PASSAGE_BASIS_BM25
         title = article.get("title") or ""
         self.store.add_article(
-            Evidence(aid, "article", title, {**meta, **rerank}, basis, "search_passages")
+            Evidence(aid, "article", title, {**meta, **common}, basis, "search_passages")
         )
         out_passages = []
         for p in passages:
@@ -441,7 +444,7 @@ class QATools:
             p_basis = PASSAGE_BASIS if p.get("scored_by") == "cross_encoder" else PASSAGE_BASIS_BM25
             prov = {
                 **meta,
-                **rerank,
+                **common,
                 **{
                     k: p.get(k)
                     for k in (

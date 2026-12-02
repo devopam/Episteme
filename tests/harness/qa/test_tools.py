@@ -393,6 +393,22 @@ def test_passage_search_uses_the_run_question():
     assert service.passage_calls == [(["D1"], "Does metformin harm the liver?", True, None)]
 
 
+def test_passage_evidence_carries_the_search_releases():
+    releases = {"pmc": "pmc-2026-11", "pubmed": "pubmed-2026"}
+
+    class WithReleases(FakeService):
+        def _search_passages_for(self, uis, question, include_narrower, max_articles):
+            out = super()._search_passages_for(uis, question, include_narrower, max_articles)
+            return {**out, "provenance": {**out["provenance"], "releases": releases}}
+
+    tools, store = _tools(service=WithReleases())
+    tools.translate_question("q")
+    tools.search_passages(["D1"])
+    assert store.get("pmcid:PMC1#4").provenance["releases"] == releases
+    assert store.get("pmcid:PMC1").provenance["releases"] == releases
+    assert store.get("pmcid:PMC1").provenance["rerank_model"] == "m"
+
+
 def test_literature_tools_store_article_evidence():
     reader = FakeReader(
         {

@@ -580,6 +580,14 @@ def test_one_reader_db_backs_reader_and_service(tmp_path):
     assert list(tmp_path.glob("question-*.jsonl"))  # the log goes to the given folder
 
 
+def test_no_log_dir_keeps_no_question_log(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    tools = reader_tools_factory(FakeDB(), _settings(), TODAY, None)(EvidenceStore())
+    tools.translate_question(QUESTION)
+    assert tools._service._log_dir is None
+    assert not any(p.is_file() for p in tmp_path.rglob("*"))
+
+
 TOKEN = "zebrafinchtoken"
 
 
@@ -601,10 +609,15 @@ def test_ask_stores_hmac_not_text(tmp_path, monkeypatch):
             (f"drop_{TOKEN}", {}),  # an unknown tool name is model text
         )
 
-    bad = {"text": f"Metformin {TOKEN} cures adults.", "cites": ["pmid:11"]}
+    bad = {"text": f"Metformin {TOKEN} cures adults.", "cites": ["pmid:11", f"pmid:{TOKEN}"]}
     good = {"text": "Metformin reduced liver fat in adults.", "cites": ["pmid:11"]}
     note = f"partial: {TOKEN} not matched"
-    answer = final(statements=[good, bad], gaps=[note, f"model gap {TOKEN}"], status="answered")
+    invented_gap = f"partial: 4242 {TOKEN} rows"  # 4242 is stated nowhere
+    answer = final(
+        statements=[good, bad],
+        gaps=[note, f"model gap {TOKEN}", invented_gap],
+        status="answered",
+    )
     script = Script(
         final(
             subquestions=[
@@ -636,9 +649,9 @@ def test_ask_stores_hmac_not_text(tmp_path, monkeypatch):
     assert db.closed
     # The console shows the answer; the stored trace does not.
     assert "Metformin reduced liver fat in adults. [pmid:11]" in out.getvalue()
-    # The question log was written during the run (R7) and is gone after it.
-    assert logs_during_run and TOKEN in logs_during_run[0]
-    assert not any(p.is_file() for p in tmp_root.rglob("*"))
+    # No question log, and no temporary folder for one (R7).
+    assert logs_during_run == []
+    assert not list(tmp_root.rglob("*"))
     files = [p for p in (tmp_path / "traces").rglob("*") if p.is_file()]
     assert len(files) == 1 and files[0].parent.name == "2026-12-02"
     assert files[0].name.startswith("ask-193000-")
@@ -657,6 +670,12 @@ def test_ask_stores_hmac_not_text(tmp_path, monkeypatch):
     calls = [e for e in trace["events"] if e["kind"] == "tool_call"]
     assert calls[0]["args"]["question"]["label"] == "question"
     assert {"descriptor_uis": ["D1"]} == calls[1]["args"]  # non-text args stay
+    fin = next(e for e in trace["events"] if e["kind"] == "final")
+    (removed,) = fin["removed"]
+    # A store id stays; a cite the model made up is a label and an HMAC.
+    assert removed["cites"][0] == "pmid:11"
+    assert removed["cites"][1]["label"] == "cite" and len(removed["cites"][1]["hmac"]) == 64
+    assert fin["gaps_removed"] == [{"index": 3, "problems": [["value not stated"]]}]
 
 
 def test_ask_with_short_hmac_key_exits_2():

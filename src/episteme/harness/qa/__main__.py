@@ -2,8 +2,10 @@
 
 ``python -m episteme.harness.qa ask "<question>"`` runs one question and prints the
 answer and a short trace summary. The stored trace holds no question or answer text: only
-an HMAC of the question and the tool and check records (spec 5.6). ``ask`` refuses (exit
-2, one line) without ``EPISTEME_QA_HMAC_KEY`` and when the model server is not ready.
+an HMAC of the question and the tool and check records (spec 5.6), and no question log is
+written. ``ask`` refuses (exit 2, one line) without ``EPISTEME_QA_HMAC_KEY`` (or with one
+shorter than 32 characters), for an empty question, when the model server is not ready,
+and when the database settings are incomplete.
 
 ``verify [--set PATH] [--out DIR] [--repeat] [--limit N]`` runs the verification set
 (spec 6) and keeps the full trace of each question under ``qa_trace_dir/<date>/``. It
@@ -23,7 +25,6 @@ import argparse
 import json
 import os
 import sys
-import tempfile
 import uuid
 from collections.abc import Callable
 from datetime import date, datetime, timezone
@@ -108,19 +109,19 @@ def _ask(
         print(f"ask: {exc}", file=err)
         return _EXIT_REFUSED
     try:
-        # The question log of translate_question goes to a folder that is deleted after
-        # the run: ask keeps no question text (controller ruling R7).
-        with tempfile.TemporaryDirectory(prefix="episteme-qa-ask-") as log_dir:
-            factory = reader_tools_factory(db, settings, today, Path(log_dir))
-            result = run(
-                question,
-                settings=settings,
-                model=model_factory(settings),
-                tools_factory=factory,
-                today=today,
-                mode="ask",
-            )
+        # No question log for translate_question: ask keeps no question text (R7).
+        factory = reader_tools_factory(db, settings, today, None)
+        result = run(
+            question,
+            settings=settings,
+            model=model_factory(settings),
+            tools_factory=factory,
+            today=today,
+            mode="ask",
+        )
     finally:
+        # A tool call that outlived the wall clock still holds the reader lock in its
+        # worker thread: close() can wait until the database statement timeout ends it.
         db.close()
     # The folder date and the file stamp come from one UTC time.
     stamp = now().astimezone(timezone.utc)

@@ -399,12 +399,13 @@ def _plain(row: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
 
 
 class QuestionService:
-    """The tool logic, free of the MCP transport (tests drive it with fakes)."""
+    """The tool logic, free of the MCP transport (tests drive it with fakes). ``log_dir``
+    takes the question log; ``None`` keeps no log (the ``ask`` mode of the QA harness)."""
 
     def __init__(
         self,
         db: QuestionDB,
-        log_dir: Path,
+        log_dir: Path | None,
         *,
         encoder_factory: Callable[[], Any] = _default_encoder,
         model_revision: Callable[[], str] = _default_doc_revision,
@@ -416,7 +417,7 @@ class QuestionService:
         limits: Callable[[], dict[str, tuple[int, int]]] = config.api_result_limits,
     ) -> None:
         self._db = db
-        self._log_dir = Path(log_dir)
+        self._log_dir = Path(log_dir) if log_dir is not None else None
         self._encoder_factory = encoder_factory
         self._model_revision = model_revision
         self._model_name = model_name
@@ -972,6 +973,8 @@ class QuestionService:
         error: str | None = None,
         extra: dict[str, Any] | None = None,
     ) -> None:
+        if self._log_dir is None:
+            return  # no question log
         ts = self._now().astimezone(timezone.utc)
         record = {
             "event": event,
