@@ -87,6 +87,7 @@ testpaths = ["tests"]
 markers = [
     "pg: test requires a PostgreSQL database (skipped unless TEST_PG_DSN is set)",
     "slow: test is slow (model downloads, large fixtures)",
+    "live: test needs the local model server (skipped unless it serves the configured model)",
 ]
 
 # uv-native dev toolchain (PEP 735). `uv run <tool>` syncs this group by
