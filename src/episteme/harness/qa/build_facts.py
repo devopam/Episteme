@@ -4,8 +4,11 @@
 so the caps, the size limit and the evidence ids are the same: ``resolve_entity`` with the
 entry's substance, then each other expected tool with the first substance key it gives
 and the entry's period. The required facts are the first items of the tool result (what
-the model sees) that have a value, at most ``max_facts`` per tool. Each fact holds the
-tool, the value and the full text of its evidence. ``facts_as_of`` is the build date.
+the model sees) that have a value, at most ``max_facts`` distinct evidence ids per tool.
+Each fact holds the tool, its evidence id (without a ``#<n>`` suffix), the value and the
+full text of that evidence; the entry gets the ``substance_key`` used. A fact is carried
+only by a statement that cites that id (``score.fact_carried``). ``facts_as_of`` is the
+build date.
 Read-only: the tools call only the public ``episteme_api.*`` functions.
 
 The command ``build-facts`` writes the set again on purpose; facts never change silently.
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -27,11 +31,17 @@ DEFAULT_SET = Path(__file__).resolve().parents[4] / "tests/reference/data/qa_ver
 # so this is a command option (``--max-facts``) with this default, not a setting.
 MAX_FACTS = 3
 # The period argument names of the tools that take a period.
+_ORD = re.compile(r"#\d+$")
 PERIOD_ARGS: dict[str, tuple[str, str]] = {
     "safety_actions": ("start", "end"),
     "faers_counts": ("start", "end"),
     "label_changes": ("from_date", "to_date"),
 }
+
+
+def fact_id(evidence_id: str) -> str:
+    """``evidence_id`` without a final ``#<n>`` (a claim counter or a passage ordinal)."""
+    return _ORD.sub("", evidence_id)
 
 
 class _NoService:
@@ -50,13 +60,11 @@ def dump_set(entries: list[dict[str, Any]]) -> str:
     return json.dumps(entries, indent=2, ensure_ascii=False) + "\n"
 
 
-def _facts_for(
-    entry: dict[str, Any], reader: ReaderProtocol, today: date, settings: Any, max_facts: int
-) -> list[dict[str, Any]]:
-    store = EvidenceStore()
-    tools = QATools(reader, _NoService(), store, settings, today)
-    resolved = tools.resolve_entity(entry["substance"])
-    key = next(
+def _resolve(tools: QATools, substance: str) -> int | None:
+    """The first substance key ``resolve_entity`` gives for ``substance`` (the key the run
+    most likely uses), or None."""
+    resolved = tools.resolve_entity(substance)
+    return next(
         (
             i["substance_key"]
             for i in resolved.get("items") or []
@@ -64,8 +72,11 @@ def _facts_for(
         ),
         None,
     )
-    if key is None:
-        return []
+
+
+def _facts_for(
+    entry: dict[str, Any], tools: QATools, key: int, max_facts: int
+) -> list[dict[str, Any]]:
     period = entry.get("period") or {}
     facts: list[dict[str, Any]] = []
     for tool in entry.get("expected_tools") or []:
@@ -79,12 +90,13 @@ def _facts_for(
         seen: set[str] = set()
         for item in out.get("items") or []:
             value = item.get("value")
-            if value is None or not str(value).strip() or str(value) in seen:
+            eid = fact_id(item["id"])
+            if value is None or not str(value).strip() or eid in seen:
                 continue
-            seen.add(str(value))
-            evidence = store.get(item["id"])
+            seen.add(eid)
+            evidence = tools.store.get(item["id"])
             text = evidence.text if evidence is not None else str(item.get("text") or "")
-            facts.append({"tool": tool, "value": str(value), "text": text})
+            facts.append({"tool": tool, "id": eid, "value": str(value), "text": text})
             if len(seen) >= max_facts:
                 break
     return facts
@@ -98,17 +110,24 @@ def build_facts(
     settings: Any = None,
     max_facts: int = MAX_FACTS,
 ) -> list[dict[str, Any]]:
-    """A copy of ``entries`` with ``required_facts`` and ``facts_as_of`` filled for each
-    ``drug_fact`` entry. ``settings`` (default: the current settings) gives the caps the
-    run uses."""
+    """A copy of ``entries`` with ``required_facts``, ``facts_as_of`` and
+    ``substance_key`` filled for each ``drug_fact`` entry, and ``substance_key`` for each
+    ``gap`` entry that names a substance (None when ``resolve_entity`` gives no key).
+    ``settings`` (default: the current settings) gives the caps the run uses."""
     if settings is None:
         from episteme import config
 
         settings = config.get_settings()
     out = copy.deepcopy(entries)
     for entry in out:
-        if entry.get("kind") != "drug_fact":
+        if entry.get("kind") not in ("drug_fact", "gap") or not entry.get("substance"):
             continue
-        entry["required_facts"] = _facts_for(entry, reader, today, settings, max_facts)
-        entry["facts_as_of"] = today.isoformat()
+        tools = QATools(reader, _NoService(), EvidenceStore(), settings, today)
+        key = _resolve(tools, entry["substance"])
+        entry["substance_key"] = key
+        if entry["kind"] == "drug_fact":
+            entry["required_facts"] = (
+                [] if key is None else _facts_for(entry, tools, key, max_facts)
+            )
+            entry["facts_as_of"] = today.isoformat()
     return out

@@ -23,7 +23,8 @@ from typing import Any, Literal, get_args
 
 # A tool note that starts with one of these is a gap: the answer must name it (spec 5.4
 # item 4). After the spec list: ``missing dataset:`` (a source with no release) and the
-# current-label history gap (controller ruling R5), then the harness's own notes. Notes
+# current-label history gap (controller ruling R5), FAERS quarters with no data and the
+# question words with no MeSH match (ruling R12), then the harness's own notes. Notes
 # that describe a method (the FAERS quarter rule, the label change rule, ``terms used:``)
 # are not gaps. The answer check and the score use this one constant.
 GAP_PREFIXES: tuple[str, ...] = (
@@ -44,6 +45,8 @@ GAP_PREFIXES: tuple[str, ...] = (
     "not reranked:",
     "missing dataset:",
     "change history not determinable",
+    "no FAERS data for quarters",
+    "unmatched:",
     "tool error:",
     "period not given;",
     "a statement was removed:",

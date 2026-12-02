@@ -37,6 +37,8 @@ def test_gap_prefixes_are_the_spec_list_plus_the_harness_notes():
         "not reranked:",
         "missing dataset:",
         "change history not determinable",
+        "no FAERS data for quarters",
+        "unmatched:",
         "tool error:",
         "period not given;",
         "a statement was removed:",

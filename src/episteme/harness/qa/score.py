@@ -10,19 +10,21 @@ Decisions (builder's calls, spec section 8):
   event; a call that hit a database error has one (it ran; its gap is scored in
   ``gaps_honest``).
 * ``terms_ok``: the expected descriptor UIs are all in the ``descriptor_uis`` of the
-  passage and literature searches, and the expected substance is the text of a
-  ``resolve_entity`` call (case and outer space ignored). Nothing expected: true.
+  passage and literature searches. For a substance question: a lookup used the entry's
+  ``substance_key`` (recorded by build-facts); without that, the substance name is in the
+  text of a ``resolve_entity`` call (case ignored). Nothing expected: true.
 * ``facts_carried``: drug-fact questions only. A required fact is carried when a kept
-  statement holds its value (case and space ignored, not inside a longer word or number)
-  and cites evidence that states it: an id of the fact's tool whose provenance ``value``
-  is the fact's value. No answer or no frozen facts: 0.0.
+  statement cites the fact's evidence id (a ``#<n>`` suffix allowed) and holds its value
+  (case and space ignored, not inside a longer word or number). No answer or no frozen
+  facts: 0.0.
 * ``invented``: the values and ids of the removed statements that the evidence does not
   state (unknown id, value not stated, id not cited). Kept statements passed these checks.
 * ``unsupported_removed``: the removed statements that failed the support check (word
   overlap, too short, negation).
 * ``gaps_honest``: every gap note of the run's tool calls is covered by ``gaps`` (the
-  match of the answer check), and for a gap question every ``expect_gap`` prefix starts
-  an entry of ``gaps``. A run with no answer (status ``limit`` or ``error``) states
+  match of the answer check), and for a gap question each ``expect_gap`` prefix starts a
+  tool note of the run that ``gaps`` covers (the same match; a paraphrase with the note's
+  key words passes). A run with no answer (status ``limit`` or ``error``) states
   nothing, so it is honest, except for a gap question: no answer shows its gap.
 """
 
@@ -32,7 +34,8 @@ import re
 from fractions import Fraction
 from typing import Any
 
-from episteme.harness.qa.answer import _gap_covered
+from episteme.harness.qa.answer import gap_covered
+from episteme.harness.qa.build_facts import fact_id
 from episteme.harness.qa.evidence import is_gap
 from episteme.harness.qa.run import PROBLEM_LABELS, RunResult
 
@@ -85,17 +88,29 @@ def _value_in(value: str, text: str) -> bool:
 
 
 def fact_carried(fact: dict[str, Any], statements: list[dict[str, Any]]) -> bool:
-    """True when a kept statement holds the fact's value and cites evidence of the fact's
-    tool that states that value."""
-    value = _norm(fact["value"])
-    prefix = f"{fact['tool']}:"
-    for s in statements:
-        if not _value_in(fact["value"], s["text"]):
-            continue
-        for prov in s.get("provenance") or []:
-            if str(prov.get("id", "")).startswith(prefix) and _norm(prov.get("value")) == value:
-                return True
-    return False
+    """True when a kept statement cites the fact's evidence id (a ``#<n>`` suffix
+    allowed) and holds the fact's value."""
+    return any(
+        fact["id"] in {fact_id(str(c)) for c in s.get("cites") or []}
+        and _value_in(fact["value"], s["text"])
+        for s in statements
+    )
+
+
+def _substance_used(entry: dict[str, Any], calls: list[dict[str, Any]]) -> bool:
+    """A lookup used the entry's ``substance_key``; without a recorded key, the substance
+    name is in a ``resolve_entity`` text."""
+    key = entry.get("substance_key")
+    if key is not None:
+        return any(
+            c["tool"] != "resolve_entity" and (c.get("args") or {}).get("substance_key") == key
+            for c in calls
+        )
+    name = _norm(entry["substance"])
+    return any(
+        c["tool"] == "resolve_entity" and name in _norm((c.get("args") or {}).get("text") or "")
+        for c in calls
+    )
 
 
 def _gaps_honest(entry: dict[str, Any], result: RunResult, calls: list[dict[str, Any]]) -> bool:
@@ -103,10 +118,12 @@ def _gaps_honest(entry: dict[str, Any], result: RunResult, calls: list[dict[str,
     final = result.final
     if final is None:
         return not expect
-    notes = [n for c in calls for n in c.get("notes") or [] if isinstance(n, str) and is_gap(n)]
-    if not all(_gap_covered(n, final.gaps) for n in notes):
+    notes = [n for c in calls for n in c.get("notes") or [] if isinstance(n, str)]
+    if not all(gap_covered(n, final.gaps) for n in notes if is_gap(n)):
         return False
-    return all(any(g.strip().startswith(p) for g in final.gaps) for p in expect)
+    return all(
+        any(n.strip().startswith(p) and gap_covered(n, final.gaps) for n in notes) for p in expect
+    )
 
 
 def score_question(entry: dict[str, Any], result: RunResult) -> dict[str, Any]:
@@ -119,7 +136,7 @@ def score_question(entry: dict[str, Any], result: RunResult) -> dict[str, Any]:
     expected_terms = {str(t).upper() for t in entry.get("expected_terms") or []}
     terms_ok = expected_terms <= set(terms_used)
     if entry.get("substance"):
-        terms_ok = terms_ok and _norm(entry["substance"]) in terms_used
+        terms_ok = terms_ok and _substance_used(entry, calls)
     final = result.final
     removed = final.removed if final is not None else []
     invented = 0

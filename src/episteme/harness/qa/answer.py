@@ -432,7 +432,7 @@ def statement_findings(
 
 
 # -- answer level --------------------------------------------------------------------
-def _gap_covered(note: str, gaps: list[str]) -> bool:
+def gap_covered(note: str, gaps: list[str]) -> bool:
     """True when one entry of ``gaps`` holds ``note`` itself or all its key words after
     the prefix (all key words of the note when nothing follows the prefix)."""
     flat = " ".join(note.lower().split())
@@ -445,7 +445,7 @@ def _gap_covered(note: str, gaps: list[str]) -> bool:
 
 
 def _missing_gaps(answer: Answer, store: EvidenceStore) -> list[str]:
-    return [n for n in store.gap_notes() if not _gap_covered(n, answer.gaps)]
+    return [n for n in store.gap_notes() if not gap_covered(n, answer.gaps)]
 
 
 def check_answer(

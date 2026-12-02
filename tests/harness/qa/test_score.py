@@ -24,8 +24,8 @@ QUESTION = "How many FAERS reports named metformin from 2024-01-01 to 2024-12-31
 GAP = "capped: 3 of 9 candidates"
 
 FACTS = [
-    {"tool": "faers_counts", "value": "120", "text": "2024Q1: 120 reports"},
-    {"tool": "faers_counts", "value": "80", "text": "2024Q3: 80 reports"},
+    {"tool": "faers_counts", "id": "faers_counts:q:1", "value": "120", "text": "2024Q1: 120"},
+    {"tool": "faers_counts", "id": "faers_counts:q:3", "value": "80", "text": "2024Q3: 80"},
 ]
 DRUG = {
     "id": "drug-01",
@@ -58,6 +58,7 @@ def _store() -> EvidenceStore:
         "faers_counts", "q:2", "2024Q2: 95 reports name metformin as suspect, 120 in any role", "95"
     )
     add("faers_counts", "q:3", "2024Q3: 80 reports name metformin as suspect", "80")
+    add("faers_counts", "q:4", "2024Q4: 120 reports name metformin as suspect", "120")
     add("trials", "NCT1", "Metformin trial: 120 reports suspect adults", "NCT1")
     store.add_note("resolve_entity", GAP)
     return store
@@ -93,9 +94,19 @@ def test_score_tools_ok_and_terms_ok():
     # A refused call has no tool_call event: the tool did not run.
     s = score_question(DRUG, _result([CARRY_120], calls=DRUG_CALLS[:1]))
     assert not s["tools_ok"] and s["terms_ok"]
-    other = [{"tool": "resolve_entity", "args": {"text": "metformin hydrochloride"}}]
+    # No recorded key: the substance name in a resolve_entity text (case ignored).
+    other = [{"tool": "resolve_entity", "args": {"text": "Metformin Hydrochloride"}}]
+    s = score_question(DRUG, _result([CARRY_120], calls=other + DRUG_CALLS[1:]))
+    assert s["tools_ok"] and s["terms_ok"]
+    other = [{"tool": "resolve_entity", "args": {"text": "aspirin"}}]
     s = score_question(DRUG, _result([CARRY_120], calls=other + DRUG_CALLS[1:]))
     assert s["tools_ok"] and not s["terms_ok"]
+    # A recorded key: a lookup must use it, whatever the resolve text.
+    keyed = {**DRUG, "substance_key": 7}
+    other = [{"tool": "resolve_entity", "args": {"text": "glucophage"}}]
+    assert score_question(keyed, _result([CARRY_120], calls=other + DRUG_CALLS[1:]))["terms_ok"]
+    wrong_key = [DRUG_CALLS[0], {"tool": "faers_counts", "args": {"substance_key": 8}}]
+    assert not score_question(keyed, _result([CARRY_120], calls=wrong_key))["terms_ok"]
 
     lit_calls = [
         {"tool": "translate_question", "args": {"question": "SJS"}},
@@ -132,19 +143,34 @@ def test_score_fact_present_without_its_citation_is_not_carried():
 
 
 def test_score_fact_cited_to_the_wrong_evidence_is_not_carried():
-    # 120 is stated by q:2 (any role), but q:2 states the count 95, not the fact 120.
+    # 120 is stated by q:2 (any role), but q:2 is not the fact's record.
     st = {"text": "120 reports name metformin in any role.", "cites": ["faers_counts:q:2"]}
     result = _result([st], calls=DRUG_CALLS)
     assert len(result.final.statements) == 1  # kept
     assert score_question(DRUG, result)["facts_carried"] == 0.0
 
 
+def test_score_same_tool_same_value_other_record_is_not_carried():
+    # q:4 is a FAERS count with the same value 120, but the fact is bound to q:1.
+    st = {
+        "text": "In 2024Q4, 120 reports name metformin as suspect.",
+        "cites": ["faers_counts:q:4"],
+    }
+    result = _result([st], calls=DRUG_CALLS)
+    assert len(result.final.statements) == 1  # kept
+    assert score_question(DRUG, result)["facts_carried"] == 0.0
+
+
 def test_fact_value_matches_whole_tokens_only():
-    st = [{"text": "1200 reports", "provenance": [{"id": "faers_counts:q:1", "value": "120"}]}]
-    assert not fact_carried({"tool": "faers_counts", "value": "120"}, st)
+    fact = {"tool": "faers_counts", "id": "faers_counts:q:1", "value": "120"}
+    st = [{"text": "1200 reports", "cites": ["faers_counts:q:1"]}]
+    assert not fact_carried(fact, st)
     st[0]["text"] = "There were 120 reports."
-    assert fact_carried({"tool": "faers_counts", "value": "120"}, st)
-    assert not fact_carried({"tool": "trials", "value": "120"}, st)
+    assert fact_carried(fact, st)
+    st[0]["cites"] = ["faers_counts:q:1#2"]  # a #n suffix is allowed
+    assert fact_carried(fact, st)
+    st[0]["cites"] = ["faers_counts:q:12"]
+    assert not fact_carried(fact, st)
 
 
 def test_score_invented_and_unsupported_removed():
@@ -175,14 +201,26 @@ def test_score_gaps_honest():
     assert score_question(DRUG, _result([], final=False, status="limit"))["gaps_honest"]
     gap_q = {**DRUG, "id": "gap-1", "kind": "gap", "expect_gap": ["history starts"]}
     assert not score_question(gap_q, _result([], final=False, status="limit"))["gaps_honest"]
-    shown = _result(
-        [],
-        gaps=["history starts 2026-11-20; changes before it are not determinable"],
-        status="no_supported_answer",
-    )
+    note = "history starts 2026-11-10; changes before it are not determinable"
+    calls = [*DRUG_CALLS, {"tool": "label_changes", "notes": [note]}]
+    shown = _result([], calls=calls, gaps=[note], status="no_supported_answer")
     assert score_question(gap_q, shown)["gaps_honest"]
-    hidden = _result([], gaps=["no data"], status="no_supported_answer")
+    hidden = _result([], calls=calls, gaps=["no data"], status="no_supported_answer")
     assert not score_question(gap_q, hidden)["gaps_honest"]
+    # The prefix in the answer's gaps but in no tool note of the run: not shown by the data.
+    claimed = _result([], calls=DRUG_CALLS, gaps=[note], status="no_supported_answer")
+    assert not score_question(gap_q, claimed)["gaps_honest"]
+
+
+def test_score_expected_gap_paraphrased_passes():
+    gap_q = {**LIT, "id": "gap-5", "kind": "gap", "expect_gap": ["capped:"]}
+    calls = [
+        {"tool": "translate_question", "args": {"question": "hypertension"}},
+        {"tool": "search_passages", "notes": ["capped: 500 articles"]},
+    ]
+    gaps = ["the hypertension search was capped at 500 articles"]
+    result = _result([], calls=calls, gaps=gaps, status="no_supported_answer")
+    assert score_question(gap_q, result)["gaps_honest"]
 
 
 # -- gate --------------------------------------------------------------------------------
@@ -310,10 +348,12 @@ class FakeRun:
         self.fail_id = fail_id
         self.seen: list[tuple[str, int]] = []
         self.models: list[object] = []
+        self.factories: list[int] = []
 
     def __call__(self, question, *, settings, model, tools_factory, today, mode):
         assert mode == "verify" and today == TODAY and callable(tools_factory)
         self.models.append(model)
+        self.factories.append(id(tools_factory))
         data = json.loads((self.out_dir / "results.json").read_text(encoding="utf-8"))
         self.seen.append((question, len(data["rows"]) + len(data["repeat_rows"] or [])))
         trace = Trace()
@@ -385,10 +425,20 @@ def test_verify_writes_after_each_question_and_exit_code(tmp_path):
     assert code == 1 and data["summary"]["completed"] == 1 and not data["summary"]["complete"]
 
 
-def test_verify_repeat_runs_the_set_twice(tmp_path):
+def test_verify_repeat_runs_the_set_twice(tmp_path, monkeypatch):
+    made: list[object] = []
+    real = cli.reader_tools_factory
+
+    def counting(db, settings, today, log_dir):
+        made.append(db)
+        return real(db, settings, today, log_dir)
+
+    monkeypatch.setattr(cli, "reader_tools_factory", counting)
     run = FakeRun(tmp_path / "out")
     code, _, out, err = _verify(tmp_path, ["--repeat"], run)
     assert code == 0, out + err
+    # One ReaderDB and one tools factory (one QuestionService) for the whole run (R14).
+    assert len(made) == 1 and len(run.factories) == 4 and len(set(run.factories)) == 1
     assert [n for _, n in run.seen] == [0, 1, 2, 3]
     data = json.loads((tmp_path / "out/results.json").read_text(encoding="utf-8"))
     assert [r["id"] for r in data["repeat_rows"]] == ["lit-01", "drug-01"]
@@ -422,3 +472,20 @@ def test_verify_refuses_a_bad_set(tmp_path, content, extra):
         err=err,
     )
     assert code == 2 and err.getvalue().startswith("verify: ")
+
+
+def test_reader_tools_factory_makes_one_question_service(monkeypatch, tmp_path):
+    import episteme.reference.question_mcp as qm
+    from episteme.harness.qa.run import reader_tools_factory
+
+    made: list[object] = []
+
+    class Service:
+        def __init__(self, db, log_dir, settings):
+            made.append(self)
+
+    monkeypatch.setattr(qm, "QuestionService", Service)
+    factory = reader_tools_factory(FakeDB(), _settings(tmp_path), TODAY, tmp_path)
+    first, second = factory(EvidenceStore()), factory(EvidenceStore())
+    assert len(made) == 1
+    assert first._service is second._service and first.store is not second.store

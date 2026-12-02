@@ -79,7 +79,7 @@ HMAC_KEY_MIN_CHARS = 32
 # Tool arguments that hold free text (the question or words of it).
 FREE_TEXT_ARGS = frozenset({"question", "text", "topic", "section"})
 # Method notes whose prefix is a safe label in ``ask`` mode (gap notes use GAP_PREFIXES).
-NOTE_LABELS: tuple[str, ...] = ("unmatched:", "terms used:", "few results:")
+NOTE_LABELS: tuple[str, ...] = ("terms used:", "few results:")
 # Labels of the answer-check problems, for ``ask`` mode (matched as substrings).
 PROBLEM_LABELS: tuple[tuple[str, str], ...] = (
     ("no citation", "no citation"),
@@ -517,12 +517,16 @@ def run_question(
 def reader_tools_factory(db: Any, settings: Any, today: date, log_dir: Path) -> ToolsFactory:
     """A ``tools_factory`` over one ``ReaderDB``: the same instance backs the public calls
     (``PublicReader``) and the passage search (``QuestionService``), so a run has one
-    connection and one lock. ``log_dir`` takes the question log of ``translate_question``:
-    a folder deleted after the run in ``ask`` mode."""
+    connection and one lock. The ``QuestionService`` is made once and serves every
+    question the factory is used for (``verify`` runs the whole set with one factory, so
+    the re-rank model loads once; controller ruling R14). ``log_dir`` takes the question
+    log of ``translate_question``: a folder deleted after the run in ``ask`` mode."""
     from episteme.reference.question_mcp import QuestionService
 
+    service = QuestionService(db, log_dir, settings=lambda: settings)
+    reader = PublicReader(db)
+
     def factory(store: EvidenceStore) -> QATools:
-        service = QuestionService(db, log_dir, settings=lambda: settings)
-        return QATools(PublicReader(db), service, store, settings, today)
+        return QATools(reader, service, store, settings, today)
 
     return factory

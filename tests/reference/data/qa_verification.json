@@ -606,54 +606,6 @@
   {
     "id": "drug-07",
     "kind": "drug_fact",
-    "question": "Which label changes were made for tramadol from 2026-11-02 to 2026-12-01?",
-    "substance": "tramadol",
-    "expected_tools": [
-      "resolve_entity",
-      "label_changes"
-    ],
-    "period": {
-      "from": "2026-11-02",
-      "to": "2026-12-01"
-    },
-    "required_facts": [],
-    "facts_as_of": null
-  },
-  {
-    "id": "drug-08",
-    "kind": "drug_fact",
-    "question": "How did the ondansetron labels change from 2026-11-02 to 2026-12-01?",
-    "substance": "ondansetron",
-    "expected_tools": [
-      "resolve_entity",
-      "label_changes"
-    ],
-    "period": {
-      "from": "2026-11-02",
-      "to": "2026-12-01"
-    },
-    "required_facts": [],
-    "facts_as_of": null
-  },
-  {
-    "id": "drug-09",
-    "kind": "drug_fact",
-    "question": "Which sections of the warfarin labels changed from 2026-11-02 to 2026-12-01?",
-    "substance": "warfarin",
-    "expected_tools": [
-      "resolve_entity",
-      "label_changes"
-    ],
-    "period": {
-      "from": "2026-11-02",
-      "to": "2026-12-01"
-    },
-    "required_facts": [],
-    "facts_as_of": null
-  },
-  {
-    "id": "drug-10",
-    "kind": "drug_fact",
     "question": "Which registered clinical trials study isotretinoin, as of 2026-11-30?",
     "substance": "isotretinoin",
     "expected_tools": [
@@ -668,7 +620,7 @@
     "facts_as_of": null
   },
   {
-    "id": "drug-11",
+    "id": "drug-08",
     "kind": "drug_fact",
     "question": "Which registered clinical trials study valproic acid, as of 2026-11-30?",
     "substance": "valproic acid",
@@ -684,7 +636,7 @@
     "facts_as_of": null
   },
   {
-    "id": "drug-12",
+    "id": "drug-09",
     "kind": "drug_fact",
     "question": "Which registered clinical trials study acetaminophen, as of 2026-11-30?",
     "substance": "acetaminophen",
@@ -700,7 +652,7 @@
     "facts_as_of": null
   },
   {
-    "id": "drug-13",
+    "id": "drug-10",
     "kind": "drug_fact",
     "question": "How many FAERS reports named carbamazepine as a suspect drug from 2024-01-01 to 2024-12-31?",
     "substance": "carbamazepine",
@@ -716,7 +668,7 @@
     "facts_as_of": null
   },
   {
-    "id": "drug-14",
+    "id": "drug-11",
     "kind": "drug_fact",
     "question": "How many FAERS reports named lisinopril as a suspect drug from 2023-01-01 to 2023-12-31?",
     "substance": "lisinopril",
@@ -732,7 +684,7 @@
     "facts_as_of": null
   },
   {
-    "id": "drug-15",
+    "id": "drug-12",
     "kind": "drug_fact",
     "question": "How many FAERS reports named levofloxacin as a suspect drug from 2024-01-01 to 2024-06-30?",
     "substance": "levofloxacin",
@@ -822,6 +774,60 @@
     ],
     "expect_gap": [
       "capped:"
+    ]
+  },
+  {
+    "id": "gap-6",
+    "kind": "gap",
+    "question": "Which label changes were made for tramadol from 2026-11-02 to 2026-12-01?",
+    "substance": "tramadol",
+    "expected_tools": [
+      "resolve_entity",
+      "label_changes"
+    ],
+    "period": {
+      "from": "2026-11-02",
+      "to": "2026-12-01"
+    },
+    "expect_gap": [
+      "history starts",
+      "one release only"
+    ]
+  },
+  {
+    "id": "gap-7",
+    "kind": "gap",
+    "question": "How did the ondansetron labels change from 2026-11-02 to 2026-12-01?",
+    "substance": "ondansetron",
+    "expected_tools": [
+      "resolve_entity",
+      "label_changes"
+    ],
+    "period": {
+      "from": "2026-11-02",
+      "to": "2026-12-01"
+    },
+    "expect_gap": [
+      "history starts",
+      "one release only"
+    ]
+  },
+  {
+    "id": "gap-8",
+    "kind": "gap",
+    "question": "Which sections of the warfarin labels changed from 2026-11-02 to 2026-12-01?",
+    "substance": "warfarin",
+    "expected_tools": [
+      "resolve_entity",
+      "label_changes"
+    ],
+    "period": {
+      "from": "2026-11-02",
+      "to": "2026-12-01"
+    },
+    "expect_gap": [
+      "history starts",
+      "one release only"
     ]
   }
 ]

@@ -104,26 +104,36 @@ def test_build_facts_fills_from_reader():
     assert out[0] == ENTRIES[0]  # not a drug fact: unchanged
     faers = out[1]
     assert faers["facts_as_of"] == "2026-12-02"
-    # The first 3 distinct values, in result order, with the full evidence text.
+    assert faers["substance_key"] == 7
+    # The first 3 evidence ids, in result order, with the value and the full evidence
+    # text. Two records with the same value are two facts (bound to their ids).
     assert faers["required_facts"] == [
         {
             "tool": "faers_counts",
+            "id": "faers_counts:q:1",
             "value": "120",
             "text": "2024Q1: 120 reports name metformin as suspect",
         },
         {
             "tool": "faers_counts",
+            "id": "faers_counts:q:2",
             "value": "95",
             "text": "2024Q2: 95 reports name metformin as suspect",
         },
         {
             "tool": "faers_counts",
-            "value": "80",
-            "text": "2024Q3: 80 reports name metformin as suspect",
+            "id": "faers_counts:q:3",
+            "value": "95",
+            "text": "2024Q2 again: 95 reports",
         },
     ]
     assert out[2]["required_facts"] == [
-        {"tool": "approval_status", "value": "approved", "text": "US: approved (NDA020357)"}
+        {
+            "tool": "approval_status",
+            "id": "approval_status:fda:NDA020357",
+            "value": "approved",
+            "text": "US: approved (NDA020357)",
+        }
     ]
     # The same public functions and period the run uses: resolve, then the lookup with the
     # resolved key and the entry's period.
@@ -138,6 +148,42 @@ def test_build_facts_max_facts_and_unknown_substance():
     assert [f["value"] for f in out[1]["required_facts"]] == ["120"]
     none = build_facts(ENTRIES, FakeReader({}), TODAY, settings=_settings())
     assert none[1]["required_facts"] == [] and none[1]["facts_as_of"] == "2026-12-02"
+    assert none[1]["substance_key"] is None
+
+
+def test_build_facts_dedups_by_evidence_id_without_suffix():
+    # Two claims with the same record key: the store gives the second the id ``...#2``.
+    rows = {
+        "resolve_entity": ROWS["resolve_entity"],
+        "faers_counts": [
+            claim("2024Q1: 120 reports", "120", "q:1", group=1),
+            claim("2024Q1 again: 121 reports", "121", "q:1", group=2),
+            claim("2024Q2: 95 reports", "95", "q:2", group=3),
+        ],
+    }
+    out = build_facts(ENTRIES, FakeReader(rows), TODAY, settings=_settings())
+    facts = out[1]["required_facts"]
+    assert [(f["id"], f["value"]) for f in facts] == [
+        ("faers_counts:q:1", "120"),
+        ("faers_counts:q:2", "95"),
+    ]
+
+
+def test_build_facts_records_the_key_of_gap_questions():
+    gap = {
+        "id": "gap-1",
+        "kind": "gap",
+        "question": "Which label changes were made for metformin from 2020-01-01 to 2026-11-01?",
+        "substance": "metformin",
+        "expected_tools": ["resolve_entity", "label_changes"],
+        "period": {"from": "2020-01-01", "to": "2026-11-01"},
+        "expect_gap": ["history starts"],
+    }
+    reader = FakeReader(ROWS)
+    out = build_facts([gap], reader, TODAY, settings=_settings())
+    assert out[0]["substance_key"] == 7
+    assert "required_facts" not in out[0]
+    assert reader.calls == [("resolve_entity", "metformin")]  # no lookup for a gap
 
 
 def test_build_facts_tool_error_gives_no_facts():

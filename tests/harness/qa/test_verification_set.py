@@ -29,14 +29,16 @@ SUBSTANCES = {
     "lisinopril",
     "levofloxacin",
 }
-FACT_TOOLS = {"approval_status", "safety_actions", "label_changes", "trials", "faers_counts"}
+# Ruling R13: one DailyMed snapshot, so the label-change questions are gap questions.
+LABEL_GAP_SUBSTANCES = {"tramadol", "ondansetron", "warfarin"}
+FACT_TOOLS = {"approval_status", "safety_actions", "trials", "faers_counts"}
 
 
 def test_verification_set_shape():
     entries = load_set(DATA / "qa_verification.json")
     assert DEFAULT_SET == DATA / "qa_verification.json"
     kinds = Counter(e["kind"] for e in entries)
-    assert kinds == {"literature": 41, "drug_fact": 15, "gap": 5}
+    assert kinds == {"literature": 41, "drug_fact": 12, "gap": 8}
     ids = [e["id"] for e in entries]
     assert len(set(ids)) == len(ids)
     for e in entries:
@@ -55,7 +57,8 @@ def test_verification_set_shape():
     # Drug facts: each substance once; each lookup tool at least twice; the period in the
     # question text and in ``period``; no facts until build-facts runs.
     drug = [e for e in entries if e["kind"] == "drug_fact"]
-    assert {e["substance"] for e in drug} == SUBSTANCES
+    assert {e["substance"] for e in drug} == SUBSTANCES - LABEL_GAP_SUBSTANCES
+    assert len(drug) == len(SUBSTANCES - LABEL_GAP_SUBSTANCES)
     tools = Counter(t for e in drug for t in e["expected_tools"] if t != "resolve_entity")
     assert set(tools) == FACT_TOOLS
     assert all(n >= 2 for n in tools.values())
@@ -73,8 +76,11 @@ def test_verification_set_shape():
     assert all(e["expect_gap"] for e in gaps)
     by_prefix = {p for e in gaps for p in e["expect_gap"]}
     assert {"missing dataset:", "history starts", "capped:"} <= by_prefix
-    label_gap = next(e for e in gaps if "label_changes" in e["expected_tools"])
-    assert label_gap["period"]["to"] == "2026-11-01"
+    label_gaps = [e for e in gaps if "label_changes" in e["expected_tools"]]
+    assert [e["period"]["to"] for e in label_gaps].count("2026-11-01") == 1
+    moved = [e for e in label_gaps if e["substance"] in LABEL_GAP_SUBSTANCES]
+    assert {e["substance"] for e in moved} == LABEL_GAP_SUBSTANCES
+    assert all(e["expect_gap"] == ["history starts", "one release only"] for e in moved)
     for e in gaps:
         for d in re.findall(r"\d{4}-\d{2}-\d{2}", e["question"]):
             assert d in (e["period"]["from"], e["period"]["to"]), e["id"]
