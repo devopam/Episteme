@@ -26,8 +26,6 @@ from collections.abc import Callable
 from datetime import date
 from typing import Any, Protocol
 
-import psycopg
-
 from episteme.harness.qa.evidence import Evidence, EvidenceStore
 from episteme.reference import _api
 from episteme.reference.claims import Claim, LookupResult
@@ -38,6 +36,8 @@ PERIOD_START = date(1900, 1, 1)
 PASSAGE_BASIS = "retrieved: BM25 + MedCPT re-rank"
 PASSAGE_BASIS_BM25 = "retrieved: BM25 (not re-ranked)"
 LITERATURE_BASIS = "indexed: MeSH"
+# The gap note of a dataset in coverage.missing (a GAP_PREFIXES entry).
+MISSING_PREFIX = "missing dataset:"
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # Text lengths tried, longest first, when a result is over the size cap.
 _TEXT_STEPS = (1000, 400, 160, 60, 0)
@@ -86,30 +86,49 @@ def _shorten(value: Any, limit: int) -> Any:
     return value
 
 
-def compact(result: dict[str, Any], limit: int) -> dict[str, Any]:
-    """``result`` within ``limit`` characters of JSON: texts are cut first, then items
-    are dropped from the end (``omitted`` counts them). Notes are never cut, so a result
-    with more notes than ``limit`` stays over it."""
+def _is_key(value: str) -> bool:
+    """True for a text of ASCII digits only (``str.isdigit`` is also true for other
+    digits, such as Arabic-Indic ones, that ``int`` reads but no key has)."""
+    return value.isascii() and value.isdecimal()
+
+
+def compact(result: dict[str, Any], limit: int) -> tuple[dict[str, Any], tuple[int, int] | None]:
+    """``result`` within ``limit`` characters of JSON (ASCII escapes), and ``(kept,
+    total)`` when items were dropped, else None. Texts and titles are cut first
+    (``truncated``), then items are dropped from the end (``omitted`` counts them, and
+    the notes get ``drop_note``).
+    Notes are never cut, so a result with more notes than ``limit`` stays over it; a
+    result with no ``items`` is never given one."""
 
     def size(d: dict[str, Any]) -> int:
         return len(json.dumps(d, default=str))
 
     if size(result) <= limit:
-        return result
+        return result, None
     out = result
     for step in _TEXT_STEPS:
         out = _shorten(result, step)
         out["truncated"] = True
         if size(out) <= limit:
-            return out
-    items = list(out.get("items") or [])
+            return out, None
+    if not out.get("items"):
+        return out, None
+    items = list(out["items"])
     total = len(items)
+    notes = list(out.get("notes") or [])
+    trial = out
     while items:
         items.pop()
-        trial = {**out, "items": items, "omitted": total - len(items)}
+        note = drop_note(len(items), total)
+        trial = {**out, "items": items, "omitted": total - len(items), "notes": [*notes, note]}
         if size(trial) <= limit:
-            return trial
-    return {**out, "items": [], "omitted": total}
+            break
+    return trial, (len(items), total)
+
+
+def drop_note(kept: int, total: int) -> str:
+    """The gap note of a result whose items were dropped to meet the size cap."""
+    return f"capped: {kept} of {total} items shown (result size)"
 
 
 class QATools:
@@ -161,7 +180,7 @@ class QATools:
         key: int | None = None
         if isinstance(substance_key, int) and not isinstance(substance_key, bool):
             key = substance_key
-        elif isinstance(substance_key, str) and substance_key.strip().isdigit():
+        elif isinstance(substance_key, str) and _is_key(substance_key.strip()):
             key = int(substance_key.strip())
         if key is None:
             raise ToolRefused(
@@ -208,22 +227,27 @@ class QATools:
         pre_notes: list[str] | None = None,
     ) -> dict[str, Any]:
         """Run ``fetch`` (which stores its evidence and returns the full result with its
-        ``notes``); record the notes and the call; return the compact result."""
+        ``notes``); record the notes and the call; return the compact result. Any error
+        of ``fetch`` (database, row mapping) becomes a ``tool error:`` gap and an
+        ``{error}`` result: the run goes on (controller ruling R6)."""
         t0 = time.perf_counter()
         try:
             full = fetch()
-        except psycopg.Error as exc:
+        except Exception as exc:  # noqa: BLE001 - every tool error is a gap (R6)
             first = _first_line(exc)
             note = f"tool error: {tool}: {first}"
             full = {"tool": tool, "error": first, "notes": [*(pre_notes or []), note]}
         else:
             full = {"tool": tool, **full}
             full["notes"] = [*(pre_notes or []), *full.get("notes", [])]
+        out, dropped = compact(full, self._settings.qa_tool_result_chars)
+        if dropped is not None:
+            full["notes"].append(drop_note(*dropped))
         for n in full["notes"]:
             self.store.add_note(tool, n)
         ms = round((time.perf_counter() - t0) * 1000, 1)
         self.store.record_call(tool, args, _digest(full), full["notes"], ms)
-        return compact(full, self._settings.qa_tool_result_chars)
+        return out
 
     def _claims(
         self, tool: str, result: LookupResult, kind: str = "claim"
@@ -248,8 +272,7 @@ class QATools:
             if c.flags:
                 prov["flags"] = list(c.flags)
             key = c.provenance.record_key or str(pos)
-            eid = self.store.claim_id(tool, key, c.text, prov)
-            self.store.add(Evidence(eid, kind, c.text, prov, c.confidence_basis, tool))  # type: ignore[arg-type]
+            eid = self.store.add_claim(tool, key, kind, c.text, prov, c.confidence_basis)  # type: ignore[arg-type]
             items.append(
                 {
                     "id": eid,
@@ -262,10 +285,17 @@ class QATools:
         return items
 
     @staticmethod
-    def _lookup_out(items: list[dict[str, Any]], result: LookupResult) -> dict[str, Any]:
-        out: dict[str, Any] = {"items": items, "notes": list(result.coverage.notes)}
-        if result.coverage.missing:
-            out["missing"] = list(result.coverage.missing)
+    def _lookup_out(
+        items: list[dict[str, Any]], result: LookupResult, notes: list[str] | None = None
+    ) -> dict[str, Any]:
+        """The result of a lookup. Each dataset in ``coverage.missing`` also gives the gap
+        note ``missing dataset: <name>`` (controller ruling R5)."""
+        missing = list(result.coverage.missing)
+        all_notes = list(result.coverage.notes if notes is None else notes)
+        all_notes += [f"{MISSING_PREFIX} {name}" for name in missing]
+        out: dict[str, Any] = {"items": items, "notes": all_notes}
+        if missing:
+            out["missing"] = missing
         return out
 
     def _lookup(
@@ -292,9 +322,11 @@ class QATools:
             claims = ()  # never partial (question_mcp decision 2a)
         items: list[dict[str, Any]] = []
         for c in claims:
-            eid = c.provenance.record_key or c.value or ""
+            eid = c.provenance.record_key or c.value
+            if not eid or eid.endswith(":"):
+                continue  # a row with no id cannot be cited
             prov = {**c.provenance.to_json(), "method": c.method, "score": c.confidence}
-            self.store.add(Evidence(eid, "article", c.text, prov, c.confidence_basis, tool))
+            self.store.add_article(Evidence(eid, "article", c.text, prov, c.confidence_basis, tool))
             items.append(
                 {
                     "id": eid,
@@ -303,14 +335,13 @@ class QATools:
                     "release": c.provenance.release,
                 }
             )
-        out: dict[str, Any] = {"items": items, "notes": notes}
-        if result.coverage.missing:
-            out["missing"] = list(result.coverage.missing)
-        return out
+        return self._lookup_out(items, result, notes)
 
     # -- MeSH terms and literature ---------------------------------------------------
     def translate_question(self, question: str) -> dict[str, Any]:
         """MeSH descriptors for ``question`` (exact matches, then model suggestions)."""
+        if not isinstance(question, str) or not question.strip():
+            raise ToolRefused("question must be a non-empty text")
 
         def run() -> dict[str, Any]:
             out = self._service.translate_question(question)
@@ -372,9 +403,10 @@ class QATools:
                 "rerank_revision": prov.get("rerank_revision"),
             }
             items = [self._store_article(a, rerank) for a in out.get("articles") or []]
-            if len(items) < self._settings.qa_min_articles:
+            status = out.get("status")
+            if status == "searched" and len(items) < self._settings.qa_min_articles:
                 notes.append(self._few_results(uis))
-            return {"status": out.get("status"), "items": items, "notes": notes}
+            return {"status": status, "items": items, "notes": notes}
 
         return self._run("search_passages", args, run)
 
@@ -400,7 +432,7 @@ class QATools:
         reranked = any(p.get("scored_by") == "cross_encoder" for p in passages)
         basis = PASSAGE_BASIS if reranked else PASSAGE_BASIS_BM25
         title = article.get("title") or ""
-        self.store.add(
+        self.store.add_article(
             Evidence(aid, "article", title, {**meta, **rerank}, basis, "search_passages")
         )
         out_passages = []
@@ -479,7 +511,9 @@ class QATools:
     def resolve_entity(self, text: str) -> dict[str, Any]:
         """Substances for a drug name or UNII; their ``substance_key`` values are the keys
         the other drug tools accept."""
-        raw = (text or "").replace("\x00", "")
+        if not isinstance(text, str) or not text.strip():
+            raise ToolRefused("text must be a drug name or UNII")
+        raw = text.replace("\x00", "")
 
         def run() -> dict[str, Any]:
             result = _api.rows_to_result(self._reader.call("resolve_entity", raw))
@@ -494,14 +528,11 @@ class QATools:
             items = self._store_claims("resolve_entity", flat, "entity")
             keys = []
             for item, c in zip(items, flat, strict=True):
-                item["substance_key"] = int(c.value) if c.value and c.value.isdigit() else None
+                item["substance_key"] = int(c.value) if c.value and _is_key(c.value) else None
                 if item["substance_key"] is not None:
                     keys.append(item["substance_key"])
             self.store.allow_substance_keys(keys)
-            out: dict[str, Any] = {"items": items, "notes": notes}
-            if result.coverage.missing:
-                out["missing"] = list(result.coverage.missing)
-            return out
+            return self._lookup_out(items, result, notes)
 
         return self._run("resolve_entity", {"text": raw}, run)
 

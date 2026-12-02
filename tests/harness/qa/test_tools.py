@@ -143,6 +143,7 @@ class FakeService:
         self.articles = [ARTICLE] if articles is None else articles
         self.passage_calls: list[tuple] = []
         self.fail: Exception | None = None
+        self.status = "searched"
 
     def translate_question(self, question):
         return {
@@ -157,7 +158,7 @@ class FakeService:
         if self.fail is not None:
             exc, self.fail = self.fail, None
             raise exc
-        return _passage_result(self.articles)
+        return {**_passage_result(self.articles), "status": self.status}
 
 
 def _tools(reader=None, service=None, **settings):
@@ -296,6 +297,16 @@ def test_few_results_hint_names_the_least_specific_descriptor():
     assert "few results: drop D3" not in store.gap_notes()
     out = tools.search_passages(["D2"])
     assert any(n.startswith("few results:") for n in out["notes"])
+
+
+def test_no_few_results_hint_when_the_search_did_not_run():
+    service = FakeService(articles=[])
+    service.status = "not_run"
+    tools, _ = _tools(service=service)
+    tools.translate_question("q")
+    out = tools.search_passages(["D3", "D1"])
+    assert out["status"] == "not_run"
+    assert not any(n.startswith("few results:") for n in out["notes"])
 
 
 def test_enough_results_give_no_hint():
@@ -460,7 +471,21 @@ def test_tool_result_cap_drops_items_last_and_says_so():
     kept = [i["id"] for i in out["items"]]
     assert kept == [f"trials:KEY-{i:04d}" for i in range(len(kept))]
     assert out["omitted"] == 200 - len(kept)
+    note_ = f"capped: {len(kept)} of 200 items shown (result size)"
+    assert note_ in out["notes"]
+    assert note_ in store.gap_notes()
+    assert note_ in store.calls()[-1]["notes"]
     assert len(store.ids() & {f"trials:KEY-{i:04d}" for i in range(200)}) == 200
+
+
+def test_compact_never_adds_items_to_a_result_without_them():
+    from episteme.harness.qa.tools import compact
+
+    result = {"tool": "translate_question", "terms": [], "notes": ["n" * 300]}
+    out, dropped = compact(result, 100)
+    assert "items" not in out and "omitted" not in out
+    assert dropped is None
+    assert out["notes"] == ["n" * 300]
 
 
 def test_tool_db_error_becomes_gap():
@@ -563,3 +588,124 @@ def test_call_public_runs_only_the_public_functions():
     with pytest.raises(ValueError, match="unknown public API function"):
         _api.call_public(_Conn(), "graph_neighbours", "pubmed:1", "cites")
     assert {"search_passages", "match_terms"}.isdisjoint(_api.PUBLIC_FUNCTIONS)
+
+
+def missing(source):
+    return (
+        "missing",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        source,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+def test_missing_dataset_and_label_history_are_gaps():
+    reader = FakeReader(
+        {
+            "approval_status": [claim("NDA-1", "a", "NDA-1"), missing("ema_medicines")],
+            "current_label": [note("change history not determinable")],
+        }
+    )
+    tools, store = _resolved(reader)
+    out = tools.approval_status(1)
+    assert out["missing"] == ["ema_medicines"]
+    assert "missing dataset: ema_medicines" in out["notes"]
+    tools.current_label(1)
+    assert store.gap_notes()[-2:] == [
+        "missing dataset: ema_medicines",
+        "change history not determinable",
+    ]
+
+
+def test_mapping_error_becomes_gap_and_the_run_goes_on():
+    # A claim row with the wrong column count: rows_to_result raises ValueError.
+    reader = FakeReader({"trials": [("claim", 1, 0)]})
+    tools, store = _resolved(reader)
+    out = tools.trials(1)
+    assert out["error"] == "claim_row has 14 columns, got 3"
+    assert "tool error: trials: claim_row has 14 columns, got 3" in store.gap_notes()
+    reader.rows["trials"] = [claim("NCT1", "2", "NCT1")]
+    assert [i["id"] for i in tools.trials(1)["items"]] == ["trials:NCT1"]
+
+
+@pytest.mark.parametrize("bad", ["\u0663", "1\u0663", "\u00b2", "-1", "1.0", None, 1.5])
+def test_odd_substance_keys_refused_not_crashed(bad):
+    tools, _ = _resolved()
+    with pytest.raises(ToolRefused):
+        tools.trials(bad)
+    assert tools.trials("1")["tool"] == "trials"
+
+
+def test_resolve_entity_ignores_a_non_ascii_digit_value():
+    rows = [claim("S", "\u0663", None)]
+    tools, store = _tools(FakeReader({"resolve_entity": rows}))
+    out = tools.resolve_entity("x")
+    assert out["items"][0]["substance_key"] is None
+    assert store.substance_keys() == set()
+
+
+@pytest.mark.parametrize("bad", [None, 5, ["metformin"], "  "])
+def test_non_text_arguments_refused(bad):
+    tools, _ = _tools()
+    with pytest.raises(ToolRefused):
+        tools.resolve_entity(bad)
+    with pytest.raises(ToolRefused):
+        tools.translate_question(bad)
+
+
+def test_literature_skips_rows_without_an_id_and_joins_descriptions():
+    reader = FakeReader(
+        {
+            "search_terms": [article("pubmed:7", "Liver injury"), article("pubmed:")],
+            "literature_by_mesh": [article("pubmed:7", "Liver injury")],
+        }
+    )
+    tools, store = _resolved(reader)
+    tools.translate_question("q")
+    out = tools.literature_by_terms(["D1"])
+    assert [i["id"] for i in out["items"]] == ["pmid:7"]
+    assert "" not in store.ids() and "pmid:" not in store.ids()
+    out = tools.literature_by_substance(1)
+    text = store.get("pmid:7").text
+    assert "Liver injury (2020)" in text
+    assert "MeSH Liver Diseases" in text
+    assert len(text.splitlines()) == 2
+
+
+def test_tools_from_threads_store_every_claim():
+    """PydanticAI runs the tool calls of one response at the same time in worker threads:
+    the same record key with different text gives distinct ids, all stored."""
+    import threading
+
+    class ThreadReader(FakeReader):
+        def call(self, function, *args):
+            if function == "trials":
+                return [claim(f"text of {threading.current_thread().name}", "v", "NCT1")]
+            return super().call(function, *args)
+
+    tools, store = _resolved(ThreadReader())
+    start = threading.Barrier(8)
+    outs: dict[str, str] = {}
+
+    def work() -> None:
+        start.wait()
+        outs[threading.current_thread().name] = tools.trials(1)["items"][0]["id"]
+
+    threads = [threading.Thread(target=work, name=f"w{i}") for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(set(outs.values())) == 8
+    for name, eid in outs.items():
+        assert store.get(eid).text == f"text of {name}"
