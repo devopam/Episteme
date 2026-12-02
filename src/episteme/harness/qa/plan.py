@@ -8,21 +8,28 @@ model as a retry.
 
 from __future__ import annotations
 
-import inspect
 from typing import Literal
 
 from pydantic import BaseModel
 
-from episteme.harness.qa.tools import QATools
-
 SubQuestionKind = Literal["literature", "drug_fact", "label_change", "trial", "safety"]
 
 # The tool names the model may plan and call: the public methods of ``QATools``, in the
-# order the class defines them.
-ALLOWED_TOOLS: tuple[str, ...] = tuple(
-    name
-    for name, member in vars(QATools).items()
-    if not name.startswith("_") and inspect.isfunction(member)
+# order the class defines them. An explicit list: a new public method of ``QATools`` is
+# not a tool until it is named here (the tests check both sides).
+ALLOWED_TOOLS: tuple[str, ...] = (
+    "translate_question",
+    "search_passages",
+    "literature_by_terms",
+    "literature_by_substance",
+    "resolve_entity",
+    "approval_status",
+    "safety_actions",
+    "current_label",
+    "label_section_text",
+    "label_changes",
+    "trials",
+    "faers_counts",
 )
 
 

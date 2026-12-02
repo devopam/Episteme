@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import builtins
 import dataclasses
+import hashlib
+import hmac
 import io
 import json
 import tempfile
@@ -14,6 +16,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
+from pydantic_ai.exceptions import ModelRequestTimeout, ModelTimeoutError
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -427,6 +430,40 @@ def test_limit_found_inside_an_exception_group():
     group = group_type("tools", [ValueError("x"), RunOverTime("limit: wall clock")])
     assert isinstance(_limit_of(group), RunOverTime)
     assert _limit_of(ValueError("x")) is None
+
+
+@pytest.mark.parametrize("kind", ["transport", "request_timeout"])
+def test_model_request_timeout_is_limit(kind):
+    def timed_out(messages, info):
+        if kind == "transport":
+            raise ModelTimeoutError("scripted", "Request timed out.", phase="read")
+        raise ModelRequestTimeout("scripted", 300.0)
+
+    script = Script(timed_out)
+    result = _run(script)
+    assert result.status == "limit" and result.final is None
+    expected = "ModelTimeoutError" if kind == "transport" else "ModelRequestTimeout"
+    assert result.trace.events("limit")[0]["type"] == expected
+    assert "error" not in kinds(result)
+    assert isinstance(_limit_of(ModelRequestTimeout("m", 1.0)), ModelRequestTimeout)
+
+
+def test_ask_digest_is_an_hmac_of_the_result_digest():
+    def script():
+        return Script(
+            LIT_PLAN,
+            call(("translate_question", {"question": QUESTION})),
+            final(statements=[], gaps=[], status="no_supported_answer"),
+        )
+
+    key = "k" * 32
+    settings = _settings(qa_hmac_key=key)
+    verify = _run(script(), settings)
+    ask = _run(script(), settings, mode="ask")
+    plain = verify.trace.events("tool_call")[0]["digest"]
+    keyed = ask.trace.events("tool_call")[0]["digest"]
+    assert len(plain) == 16
+    assert keyed == hmac.new(key.encode(), plain.encode(), hashlib.sha256).hexdigest()
 
 
 def test_request_budget_is_shared_by_plan_and_answer():

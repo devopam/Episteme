@@ -23,6 +23,10 @@ def test_allowed_tools_are_the_qatools_methods():
     assert set(ALLOWED_TOOLS) == public
     assert len(ALLOWED_TOOLS) == 12
     assert "translate_question" in ALLOWED_TOOLS and "faers_counts" in ALLOWED_TOOLS
+    # An explicit tuple: every name is a QATools method, each named once.
+    assert isinstance(ALLOWED_TOOLS, tuple) and len(set(ALLOWED_TOOLS)) == 12
+    for name in ALLOWED_TOOLS:
+        assert inspect.isfunction(getattr(QATools, name, None)), name
 
 
 def test_good_plan_passes():

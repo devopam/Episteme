@@ -11,8 +11,9 @@ Two typed model steps in one event loop and under one request budget:
 Limits: ``UsageLimits(request_limit=qa_max_requests, tool_calls_limit=
 harness_max_tool_calls)`` for the whole question, and the wall clock ``qa_question_time_s``
 (checked before each node and at the start of each tool call; each node also runs under
-``asyncio.wait_for`` with the time left, so a slow model request is cut off). A limit gives status
-``limit`` with no answer; any other exception gives status ``error``. The framework retry
+``asyncio.wait_for`` with the time left, so a slow model request is cut off). A limit, and
+a model request that runs past ``harness_request_timeout_s``, give status ``limit`` with no
+answer; any other exception gives status ``error``. The framework retry
 budgets are set above the request limit, so a model that keeps failing ends at the request
 limit (``limit``), never at a retry budget.
 
@@ -22,7 +23,8 @@ statement timeout ends it (the passage search 120 s, the other reader calls 30 s
 
 In ``ask`` mode the trace holds no question or answer text (spec 5.6): the question is an
 HMAC-SHA256 (key ``qa_hmac_key``); free-text tool arguments, notes, retry messages, check
-messages, the plan texts and error messages are replaced by a fixed label and an HMAC.
+messages, the plan texts, error messages and cites that are not evidence ids are replaced by a
+fixed label and an HMAC. The digest of each tool result is an HMAC too.
 """
 
 from __future__ import annotations
@@ -42,7 +44,7 @@ from typing import Any, Literal
 
 import pydantic_ai
 from pydantic_ai import Agent, ModelRetry, Tool
-from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.exceptions import ModelRequestTimeout, ModelTimeoutError, UsageLimitExceeded
 from pydantic_ai.messages import ModelRequest, RetryPromptPart
 from pydantic_ai.usage import RunUsage, UsageLimits
 
@@ -152,9 +154,20 @@ def _leaves(exc: BaseException) -> list[BaseException]:
     return [exc]
 
 
+# Exceptions that end a run with status ``limit``: the usage limits, the wall clock, and
+# the timeout of one model request (``harness_request_timeout_s``: the transport timeout
+# ``ModelTimeoutError``, or a ``request_timeout`` model setting ``ModelRequestTimeout``).
+LIMIT_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    UsageLimitExceeded,
+    RunOverTime,
+    ModelTimeoutError,
+    ModelRequestTimeout,
+)
+
+
 def _limit_of(exc: BaseException) -> BaseException | None:
-    """The usage-limit or wall-clock exception in ``exc``, if any."""
-    return next((e for e in _leaves(exc) if isinstance(e, UsageLimitExceeded | RunOverTime)), None)
+    """The limit exception (``LIMIT_EXCEPTIONS``) in ``exc``, if any."""
+    return next((e for e in _leaves(exc) if isinstance(e, LIMIT_EXCEPTIONS)), None)
 
 
 def _first_doc_line(func: Callable[..., Any]) -> str:
@@ -171,6 +184,12 @@ class _Redactor:
 
     def hmac(self, text: str) -> str:
         return hmac.new(self._key, text.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def digest(self, digest: str) -> str:
+        """The digest of a tool result as the trace keeps it: the SHA-256 digest
+        (``verify``), or an HMAC of it with the run key (``ask``), so a guessed result
+        cannot be confirmed without the key."""
+        return digest if self.full else self.hmac(digest)
 
     def text(self, value: str, label: str = "text") -> Any:
         return value if self.full else {"label": label, "hmac": self.hmac(value)}
@@ -246,7 +265,7 @@ class _Run:
                 "tool_call",
                 tool=c["tool"],
                 args=self.redact.args(c["args"]),
-                digest=c["digest"],
+                digest=self.redact.digest(c["digest"]),
                 notes=[self.redact.note(n) for n in c["notes"]],
                 tool_ms=c["ms"],
             )
