@@ -3,12 +3,15 @@ command. No model server and no database."""
 
 from __future__ import annotations
 
+import asyncio
 import builtins
 import dataclasses
 import io
 import json
 import tempfile
-from datetime import date
+import threading
+import time
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from pydantic_ai.messages import ModelResponse, ToolCallPart
@@ -353,8 +356,15 @@ def test_wall_clock_limit():
 
 
 def test_wall_clock_checked_in_each_tool():
-    clock = FakeClock()
-    service = FakeService(on_translate=lambda: setattr(clock, "t", 5000.0))
+    # Tools run in worker threads; the checks between nodes run in the event loop thread.
+    # A clock that is past the deadline only in worker threads proves the check in the tool.
+    main = threading.main_thread()
+
+    def clock():
+        return 0.0 if threading.current_thread() is main else 5000.0
+
+    translated = []
+    service = FakeService(on_translate=lambda: translated.append(1))
     script = Script(
         LIT_PLAN,
         call(
@@ -366,7 +376,30 @@ def test_wall_clock_checked_in_each_tool():
     result = _run(script, _settings(qa_question_time_s=100), service=service, clock=clock)
     assert result.status == "limit"
     assert result.trace.events("limit")[0]["type"] == "RunOverTime"
+    assert translated == []  # no tool ran
+    assert result.trace.events("tool_call") == []
     assert len(script.seen) == 2  # the model got no further request
+
+
+def test_slow_model_request_is_cut_at_the_wall_clock():
+    async def slow(messages, info):
+        await asyncio.sleep(10)
+        return LIT_PLAN(messages, info)
+
+    settings = _settings(qa_question_time_s=1)
+    t0 = time.perf_counter()
+    result = run_question(
+        QUESTION,
+        settings=settings,
+        model=FunctionModel(slow, model_name="slow"),
+        tools_factory=_factory(settings),
+        today=TODAY,
+        mode="verify",
+    )
+    elapsed = time.perf_counter() - t0
+    assert result.status == "limit" and result.final is None
+    assert result.trace.events("limit")[0]["type"] == "RunOverTime"
+    assert elapsed < 3.0
 
 
 def test_tool_wrapper_checks_clock_before_the_call():
@@ -528,6 +561,7 @@ def test_ask_stores_hmac_not_text(tmp_path, monkeypatch):
             ("literature_by_terms", {"descriptor_uis": ["D1"]}),
             ("label_section_text", {"article_id": TOKEN, "section": TOKEN}),
             ("resolve_entity", {"text": TOKEN}),
+            (f"drop_{TOKEN}", {}),  # an unknown tool name is model text
         )
 
     bad = {"text": f"Metformin {TOKEN} cures adults.", "cites": ["pmid:11"]}
@@ -556,6 +590,8 @@ def test_ask_stores_hmac_not_text(tmp_path, monkeypatch):
         model_factory=lambda s: script.model(),
         db_factory=lambda s: db,
         today=TODAY,
+        # 00:30 at UTC+5 on 3 December is 19:30 UTC on 2 December.
+        now=lambda: datetime(2026, 12, 3, 0, 30, tzinfo=timezone(timedelta(hours=5))),
         out=out,
         err=err,
     )
@@ -567,7 +603,8 @@ def test_ask_stores_hmac_not_text(tmp_path, monkeypatch):
     assert logs_during_run and TOKEN in logs_during_run[0]
     assert not any(p.is_file() for p in tmp_root.rglob("*"))
     files = [p for p in (tmp_path / "traces").rglob("*") if p.is_file()]
-    assert len(files) == 1 and files[0].parent.name == TODAY.isoformat()
+    assert len(files) == 1 and files[0].parent.name == "2026-12-02"
+    assert files[0].name.startswith("ask-193000-")
     text = files[0].read_text(encoding="utf-8")
     assert TOKEN not in text
     assert question not in text
@@ -578,9 +615,37 @@ def test_ask_stores_hmac_not_text(tmp_path, monkeypatch):
         assert kind in kinds_, kind
     q = next(e for e in trace["events"] if e["kind"] == "question")
     assert set(q) == {"kind", "ms", "hmac"} and len(q["hmac"]) == 64
+    retried = {e["tool"] for e in trace["events"] if e["kind"] == "retry"}
+    assert "unknown" in retried and "label_section_text" in retried
     calls = [e for e in trace["events"] if e["kind"] == "tool_call"]
     assert calls[0]["args"]["question"]["label"] == "question"
     assert {"descriptor_uis": ["D1"]} == calls[1]["args"]  # non-text args stay
+
+
+def test_ask_with_short_hmac_key_exits_2():
+    err = io.StringIO()
+    ran = []
+    code = cli.main(
+        ["ask", QUESTION],
+        settings=_settings(qa_hmac_key="k" * 31),
+        check=lambda s: ran.append("check"),
+        db_factory=lambda s: ran.append("db"),
+        run=lambda *a, **k: ran.append("run"),
+        err=err,
+        out=io.StringIO(),
+    )
+    assert code == 2 and ran == []
+    lines = err.getvalue().strip().splitlines()
+    assert len(lines) == 1 and "32 characters" in lines[0]
+    with pytest.raises(ValueError, match="32 characters"):
+        run_question(
+            QUESTION,
+            settings=_settings(qa_hmac_key="k" * 31),
+            model=Script().model(),
+            tools_factory=_factory(_settings()),
+            today=TODAY,
+            mode="ask",
+        )
 
 
 def test_ask_without_hmac_key_exits_2():
@@ -609,7 +674,7 @@ def test_check_server_called_before_run(tmp_path):
         order.append("check")
         raise ServerNotReady("model server not reachable at http://127.0.0.1:9/v1: refused")
 
-    settings = _settings(qa_hmac_key="k", qa_trace_dir=tmp_path)
+    settings = _settings(qa_hmac_key="k" * 32, qa_trace_dir=tmp_path)
     code = cli.main(
         ["ask", QUESTION],
         settings=settings,
@@ -648,7 +713,7 @@ def test_ask_limit_exits_1(tmp_path):
     script = Script(LIT_PLAN, call(("translate_question", {"question": "q"})), repeat_last=True)
     code = cli.main(
         ["ask", QUESTION],
-        settings=_settings(qa_hmac_key="k", qa_trace_dir=tmp_path, qa_max_requests=3),
+        settings=_settings(qa_hmac_key="k" * 32, qa_trace_dir=tmp_path, qa_max_requests=3),
         check=lambda s: None,
         model_factory=lambda s: script.model(),
         db_factory=lambda s: FakeDB(),

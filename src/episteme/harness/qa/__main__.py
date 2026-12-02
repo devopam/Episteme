@@ -21,7 +21,12 @@ import pydantic_ai
 
 from episteme import config
 from episteme.harness.qa.model import ServerNotReady, build_model, check_server
-from episteme.harness.qa.run import RunResult, reader_tools_factory, run_question
+from episteme.harness.qa.run import (
+    HMAC_KEY_MIN_CHARS,
+    RunResult,
+    reader_tools_factory,
+    run_question,
+)
 
 _EXIT_OK = 0
 _EXIT_NOT_ANSWERED = 1
@@ -60,12 +65,19 @@ def _ask(
     db_factory: Callable[[Any], Any],
     run: Callable[..., RunResult],
     today: date,
+    now: Callable[[], datetime],
     out: TextIO,
     err: TextIO,
 ) -> int:
     if not settings.qa_hmac_key:
         print(
             "ask: EPISTEME_QA_HMAC_KEY is not set; ask stores only a keyed hash of the question",
+            file=err,
+        )
+        return _EXIT_REFUSED
+    if len(settings.qa_hmac_key) < HMAC_KEY_MIN_CHARS:
+        print(
+            f"ask: EPISTEME_QA_HMAC_KEY is shorter than {HMAC_KEY_MIN_CHARS} characters",
             file=err,
         )
         return _EXIT_REFUSED
@@ -94,10 +106,10 @@ def _ask(
             )
     finally:
         db.close()
-    stamp = datetime.now(timezone.utc).strftime("%H%M%S")
-    path = (
-        Path(settings.qa_trace_dir) / today.isoformat() / f"ask-{stamp}-{uuid.uuid4().hex[:8]}.json"
-    )
+    # The folder date and the file stamp come from one UTC time.
+    stamp = now().astimezone(timezone.utc)
+    name = f"ask-{stamp:%H%M%S}-{uuid.uuid4().hex[:8]}.json"
+    path = Path(settings.qa_trace_dir) / f"{stamp:%Y-%m-%d}" / name
     result.trace.write(path)
     if result.final is not None:
         print(result.final.text, file=out)
@@ -117,6 +129,7 @@ def main(
     db_factory: Callable[[Any], Any] = _default_db,
     run: Callable[..., RunResult] = run_question,
     today: date | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     out: TextIO | None = None,
     err: TextIO | None = None,
 ) -> int:
@@ -139,6 +152,7 @@ def main(
         db_factory=db_factory,
         run=run,
         today=today or date.today(),
+        now=now,
         out=out,
         err=err,
     )

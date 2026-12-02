@@ -7,6 +7,7 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any
 
+from openai import AsyncOpenAI
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
@@ -27,8 +28,11 @@ class ServerNotReady(Exception):
 
 
 def build_model(settings: Settings) -> OpenAIChatModel:
-    """The chat model for the local server named in ``settings``."""
-    provider = OpenAIProvider(base_url=settings.harness_base_url, api_key=_API_KEY)
+    """The chat model for the local server named in ``settings``. The client does not
+    retry (``max_retries=0``): the run's limits are the one retry policy, and a request
+    that times out is not sent again."""
+    client = AsyncOpenAI(base_url=settings.harness_base_url, api_key=_API_KEY, max_retries=0)
+    provider = OpenAIProvider(openai_client=client)
     return OpenAIChatModel(
         settings.harness_model,
         provider=provider,

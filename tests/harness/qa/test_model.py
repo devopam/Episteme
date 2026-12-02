@@ -25,6 +25,7 @@ def test_build_model_uses_settings():
     assert m.settings["temperature"] == 0.0
     assert m.settings["seed"] == 7
     assert m.settings["timeout"] == 77.0
+    assert m.client.max_retries == 0  # the run's limits are the one retry policy
     assert qa_model.MODEL_SETTINGS == {"temperature": 0.0, "seed": 7}
 
 

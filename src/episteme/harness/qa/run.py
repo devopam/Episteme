@@ -10,10 +10,15 @@ Two typed model steps in one event loop and under one request budget:
 
 Limits: ``UsageLimits(request_limit=qa_max_requests, tool_calls_limit=
 harness_max_tool_calls)`` for the whole question, and the wall clock ``qa_question_time_s``
-(checked before each model step and at the start of each tool call). A limit gives status
+(checked before each node and at the start of each tool call; each node also runs under
+``asyncio.wait_for`` with the time left, so a slow model request is cut off). A limit gives status
 ``limit`` with no answer; any other exception gives status ``error``. The framework retry
 budgets are set above the request limit, so a model that keeps failing ends at the request
 limit (``limit``), never at a retry budget.
+
+A tool runs in a worker thread, and a thread cannot be stopped: when the wall clock runs
+out during a tool call, the run ends at once, but that call can go on until its database
+statement timeout ends it (the passage search 120 s, the other reader calls 30 s).
 
 In ``ask`` mode the trace holds no question or answer text (spec 5.6): the question is an
 HMAC-SHA256 (key ``qa_hmac_key``); free-text tool arguments, notes, retry messages, check
@@ -69,6 +74,8 @@ SNAPSHOT_FIELDS: tuple[str, ...] = (
     "qa_min_articles",
     "qa_tool_result_chars",
 )
+# The shortest HMAC key ``ask`` accepts (characters).
+HMAC_KEY_MIN_CHARS = 32
 # Tool arguments that hold free text (the question or words of it).
 FREE_TEXT_ARGS = frozenset({"question", "text", "topic", "section"})
 # Method notes whose prefix is a safe label in ``ask`` mode (gap notes use GAP_PREFIXES).
@@ -87,6 +94,8 @@ PROBLEM_LABELS: tuple[tuple[str, str], ...] = (
     ("is missing; list it in gaps", "gap missing"),
     ("no_supported_answer must have no statements", "status"),
 )
+# Tool names a retry event may keep in ``ask`` mode: ours and the framework's output tool.
+_KNOWN_TOOLS = frozenset({*ALLOWED_TOOLS, "final_result"})
 _STATEMENT_NO = re.compile(r"^statement (\d+) ")
 
 PLAN_INSTRUCTIONS = """\
@@ -268,10 +277,13 @@ class _Run:
                     continue
                 content = part.content
                 text = content if isinstance(content, str) else json.dumps(content, default=str)
+                tool = getattr(part, "tool_name", None)
+                if not self.redact.full and tool is not None and tool not in _KNOWN_TOOLS:
+                    tool = "unknown"  # a name the model made up is model text
                 self.trace.event(
                     "retry",
                     step=step,
-                    tool=getattr(part, "tool_name", None),
+                    tool=tool,
                     message=self.redact.text(text, "retry"),
                 )
 
@@ -306,7 +318,13 @@ class _Run:
                 while not Agent.is_end_node(node):
                     self.check_clock()
                     t0 = time.perf_counter()
-                    nxt = await run.next(node)
+                    remaining = max(self.deadline - self.clock(), 0.0)
+                    try:
+                        nxt = await asyncio.wait_for(run.next(node), timeout=remaining)
+                    except asyncio.TimeoutError as exc:
+                        raise RunOverTime(
+                            f"limit: wall clock {self.settings.qa_question_time_s} s"
+                        ) from exc
                     ms = round((time.perf_counter() - t0) * 1000, 1)
                     if Agent.is_model_request_node(node) and Agent.is_call_tools_node(nxt):
                         self.model_request(step, nxt.model_response, ms)
@@ -440,8 +458,10 @@ def run_question(
     detail."""
     if mode not in ("ask", "verify"):
         raise ValueError(f"mode must be ask or verify, not {mode!r}")
-    if mode == "ask" and not settings.qa_hmac_key:
-        raise ValueError("ask mode needs EPISTEME_QA_HMAC_KEY (it stores only an HMAC)")
+    if mode == "ask" and len(settings.qa_hmac_key or "") < HMAC_KEY_MIN_CHARS:
+        raise ValueError(
+            f"ask mode needs EPISTEME_QA_HMAC_KEY of at least {HMAC_KEY_MIN_CHARS} characters"
+        )
     trace = Trace()
     r = _Run(question, settings, mode, clock, trace)
     trace.event("settings", **_snapshot(settings, model, mode, today))
