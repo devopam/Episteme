@@ -16,7 +16,9 @@ classifiers = [
 dependencies = [
     "mcp>=2.3.0",
     "numpy>=2.2.6",
+    "openai==3.54.0 ; python_full_version >= '3.11'",
     "psutil>=7.0.0",
+    "pydantic-ai-slim[openai]==2.69.0 ; python_full_version >= '3.11'",
     "python-dotenv>=1.2.4",
     "tqdm>=4.70.1",
 ]
