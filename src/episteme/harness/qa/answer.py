@@ -112,6 +112,9 @@ _STOP = frozenset(
     """.split()
 )
 _EXCERPT_CHARS = 40
+# Singular words that end like a plural. A suffix rule (-as, -ens) would also catch
+# medical plurals (edemas, carcinomas, specimens), so these are listed.
+_KEEP = frozenset({"bias", "lens", "atlas", "alias", "pancreas", "canvas"})
 
 
 def parse_cites(raw: list[str]) -> list[str]:
@@ -176,7 +179,7 @@ class FinalAnswer:
 
 # -- word handling -------------------------------------------------------------------
 def _undouble(w: str) -> str:
-    """``stopp`` -> ``stop``; a double l, s or z stays (``fall``, ``class``)."""
+    """``stopp`` -> ``stop``, ``add`` stays; a double l, s or z stays (``fall``)."""
     if len(w) > 3 and w[-1] == w[-2] and w[-1] not in "aeioulsz":
         return w[:-1]
     return w
@@ -184,20 +187,22 @@ def _undouble(w: str) -> str:
 
 def _stem(word: str) -> str:
     """Simple suffix stemming, deterministic. A word of 3 letters or less, and a word that
-    ends in ``us``, ``is`` or ``ss`` (``virus``, ``analysis``, ``class``), stays. Else the
+    ends in ``us``, ``is`` or ``ss`` (``virus``, ``analysis``, ``class``), or is in
+    ``_KEEP`` (``bias``, ``lens``), stays. Else the
     first rule that fits:
 
     * ``yses``/``eses``/``noses`` -> ``-sis`` (``analyses`` -> ``analysis``);
     * ``ies`` -> ``y``;
     * ``ing`` (stem of 3 letters or more), then a final double consonant is undoubled;
-    * ``ed`` (stem of more than 3 letters, so ``bleed`` stays), then the same undoubling;
+    * ``ed`` (stem of 3 letters or more; not ``-eed``, so ``bleed`` and ``exceed`` stay),
+      then the same undoubling (``added`` -> ``add``);
     * ``es`` after s, x, z, ch, sh (``viruses`` -> ``virus``);
     * ``s``.
 
     Then a final ``e`` goes (stem of more than 3 letters), so that ``reduce``,
     ``reduces``, ``reduced`` and ``reducing`` all give ``reduc``."""
     w = word
-    if len(w) <= 3 or w.endswith(("us", "is", "ss")):
+    if len(w) <= 3 or w.endswith(("us", "is", "ss")) or w in _KEEP:
         return w
     if w.endswith(_SIS_PLURAL):
         return w[:-2] + "is"
@@ -205,7 +210,7 @@ def _stem(word: str) -> str:
         w = w[:-3] + "y"
     elif w.endswith("ing") and len(w) - 3 >= 3:
         w = _undouble(w[:-3])
-    elif w.endswith("ed") and len(w) - 2 > 3:
+    elif w.endswith("ed") and not w.endswith("eed") and len(w) - 2 >= 3:
         w = _undouble(w[:-2])
     elif w.endswith(_SIBILANT_ES) and len(w) > 4:
         w = w[:-2]
@@ -279,12 +284,27 @@ def _id_prefixes(store: EvidenceStore) -> set[str]:
     return set(ID_PREFIXES) | {i.split(":", 1)[0].lower() for i in store.ids() if ":" in i}
 
 
-def _written_ids(text: str, prefixes: set[str]) -> tuple[list[str], str]:
-    """The ids written in ``text`` (``prefix:value`` with a known prefix, or a bare
-    ``PMC<n>``) and the text with them blanked out, so the value scan and the overlap do
-    not read them."""
-    ids: list[str] = []
+def _blank_known(text: str, known: list[str]) -> tuple[str, list[tuple[int, int]]]:
+    """``text`` with each id of ``known`` (longest first, any case, as a whole token)
+    blanked out, and the blanked spans. A key that holds a comma or a space stays whole
+    this way, which the token scan cannot do."""
     spans: list[tuple[int, int]] = []
+    for eid in sorted(set(known), key=len, reverse=True):
+        pat = re.compile(rf"(?<![\w:/.#-]){re.escape(eid)}(?![\w#/-]|\.\w)", re.IGNORECASE)
+        for m in pat.finditer(text):
+            spans.append((m.start(), m.end()))
+        text = pat.sub(lambda m: " " * len(m.group(0)), text)
+    return text, spans
+
+
+def _written_ids(
+    text: str, prefixes: set[str], known: tuple[str, ...] | list[str] = ()
+) -> tuple[list[str], str]:
+    """The ids written in ``text`` (``prefix:value`` with a known prefix, or a bare
+    ``PMC<n>``) that are not in ``known``, and the text with all of them (and the ``known``
+    ids) blanked out, so the value scan and the overlap do not read them."""
+    ids: list[str] = []
+    text, spans = _blank_known(text, list(known))
     for m in _TEXT_ID.finditer(text):
         if m.group(1).lower() not in prefixes:
             continue
@@ -361,10 +381,12 @@ def _problems(
     problems = [
         f"unknown id {eid}; cite only ids exactly as the tool results give them" for eid in unknown
     ]
-    cited = {c.lower() for c in statement.cites} | {e.id.lower() for e in evidence}
-    written, text = _written_ids(statement.text, _id_prefixes(store))
+    known = [*statement.cites, *(e.id for e in evidence)]
+    # A passage suffix (``#<ord>``) does not matter here, in either direction.
+    cited = {_ORD.sub("", c).lower() for c in known}
+    written, text = _written_ids(statement.text, _id_prefixes(store), known)
     for wid in dict.fromkeys(written):
-        if wid.lower() not in cited:
+        if _ORD.sub("", wid).lower() not in cited:
             problems.append(f"id {wid} is written in the text but not cited; cite it or remove it")
     if not evidence:
         return problems

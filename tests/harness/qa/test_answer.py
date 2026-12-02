@@ -454,3 +454,48 @@ def test_provenance_cannot_overwrite_the_id():
     )
     final = finalize(_answer(("Metformin reduced weight in adults.", ["c:1"])), store, Q, 0.5)
     assert final.statements[0]["provenance"] == [{"id": "c:1", "source": "s"}]
+
+
+# -- review fixes (round 2) ----------------------------------------------------------
+def test_cited_key_with_comma_or_space_written_in_text():
+    store = _store(
+        _ev("safety_actions:A1,B2", "Metformin recall in adults"),
+        _ev("approval_status:EU 123", "Metformin approved in adults"),
+    )
+    q = "metformin recall approval EU 123"
+    for text, cite in (
+        ("Metformin recall in adults [safety_actions:A1,B2].", "safety_actions:A1,B2"),
+        ("Metformin recall in adults (safety_actions:A1,B2)", "safety_actions:A1,B2"),
+        ("Metformin approved in adults [approval_status:EU 123].", "approval_status:EU 123"),
+    ):
+        assert check_answer(_answer((text, [cite])), store, q, 0.5) == [], text
+    # Another key written next to a cited one is still caught.
+    msgs = _one(
+        "Metformin recall in adults [safety_actions:A1,B2, safety_actions:C3].",
+        ["safety_actions:A1,B2"],
+        store,
+        q,
+    )
+    assert len(msgs) == 1 and "id safety_actions:C3 is written in the text" in msgs[0]
+
+
+def test_written_id_differs_from_cite_only_by_passage_suffix():
+    store = _store(
+        _ev("pmcid:PMC1", "A title", "article"),
+        _ev("pmcid:PMC1#4", "Metformin reduced weight in adults.", "passage"),
+    )
+    assert _one("Metformin reduced weight in adults [pmcid:PMC1#4].", ["pmcid:PMC1"], store) == []
+    assert _one("Metformin reduced weight in adults [pmcid:PMC1].", ["pmcid:PMC1#4"], store) == []
+
+
+def test_stemmer_eed_doubled_ed_and_kept_words():
+    from episteme.harness.qa.answer import _stem
+
+    for group in (
+        ("exceed", "exceeds", "exceeded", "exceeding"),
+        ("succeed", "succeeded"),
+        ("add", "added", "adding"),
+    ):
+        assert len({_stem(w) for w in group}) == 1, group
+    assert (_stem("bias"), _stem("lens")) == ("bias", "lens")
+    assert _stem("edemas") == _stem("edema")
