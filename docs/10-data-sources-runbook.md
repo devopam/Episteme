@@ -2647,7 +2647,7 @@ All keys are read in `src/episteme/config.py`. Values are in `.env` or in the en
 
 Sampling is fixed in `model.py`: temperature 0.0, seed 7. The model sees only the public `episteme_api.*` functions, through the reader role (`EPISTEME_API_READER_PASSWORD`, section 5.19).
 
-Time limits: a model request that takes longer than `EPISTEME_QA_QUESTION_TIME_S` is cut off. A tool call runs in a worker thread. The thread cannot be stopped. When the wall clock runs out during a tool call, the run ends at once. The call itself stops only at the database statement timeout: 120 s for passage search, 30 s for the other reader calls.
+Time limits: a model request that takes longer than `EPISTEME_HARNESS_REQUEST_TIMEOUT_S`, or that runs past `EPISTEME_QA_QUESTION_TIME_S`, is cut off. The question then ends with status `limit`. A tool call runs in a worker thread. The thread cannot be stopped. When the wall clock runs out during a tool call, the run ends at once. The call itself stops only at the database statement timeout: 120 s for passage search, 30 s for the other reader calls.
 
 #### 5.23.3 Verify
 
@@ -2660,7 +2660,7 @@ The verification set is `tests/reference/data/qa_verification.json`: 41 literatu
 uv run python -m episteme.harness.qa build-facts [--set PATH] [--out PATH] [--max-facts N]
 ```
 
-   The command writes the set in place unless `--out` is given. It prints the fact count per question and the date. The default is 3 facts per tool. Exit 1: a drug-fact question has no fact. Review the diff and commit the file. Facts change only on purpose.
+   The command writes the set in place unless `--out` is given. It prints the fact count per question and the date. The default is 3 facts per tool, each with a different value. A fact holds the tool, the value, and an example evidence id and text. A statement carries the fact when it holds the value and cites a result of the same tool that states the value (any record). Exit 1: a drug-fact question has no fact. Review the diff and commit the file. Facts change only on purpose.
 3. Run the set:
 
 ```bash
@@ -2676,21 +2676,23 @@ uv run python -m episteme.harness.qa verify --repeat
 
 The stage closes when the gate of the `--repeat` run passes.
 
-Exit codes of `verify`: 0 when the gate passes on a complete run; 1 when it does not; 2 when the model server is not ready or the set cannot be read.
+Exit codes of `verify`: 0 when the gate passes on a complete run; 1 when it does not; 2 when the model server is not ready, the set cannot be read, `--limit` is less than 1, or the database settings are incomplete.
 
 #### 5.23.4 Read the result
 
 `verify` writes two files to `--out`. The default folder is `<data root>/_harness/verify/<UTC time>`. Both files are saved after every question, so a stopped run leaves a usable result.
 
 - `results.json` has the keys `set`, `run_date`, `rows`, `repeat_rows` (only with `--repeat`), `summary` and `gate`.
-  - Each row has the scores of one question: `tools_ok`, `terms_ok`, `facts_carried`, `invented`, `unsupported_removed`, `gaps_honest`, `status`, `seconds`, `tools_used`, `terms_used`, `run` (1 or 2) and `trace` (the trace file).
+  - Each row has the keys `id` and `kind` of the question, its scores `tools_ok`, `terms_ok`, `facts_carried`, `invented`, `unsupported_removed`, `gaps_honest`, and `status`, `seconds`, `tools_used`, `terms_used`, `run` (1 or 2) and `trace` (the trace file).
+  - `invented` counts the values and ids in the model's last answer, before `finalize` removes statements, that no evidence states: in removed statements (also statements with no citation) and in removed gaps. Values that the model fixed during a retry do not count.
+  - `gaps_honest` reads only the gaps the model wrote. The tool notes that `finalize` adds to the answer do not count.
   - `summary` has `total_questions`, `completed`, `complete`, `repeat`, `finished`, `by_status`, `tools_terms_ok`, `gaps_honest`, `invented`, `unsupported_removed`, `facts_carried_mean` and `seconds`.
-  - `gate` has six checks and `pass`. `invented_zero`: no invented value in any final answer. `gaps_honest_all`: every question. `tools_terms_90`: at least 90 percent of questions have `tools_ok` and `terms_ok` on the same question. `facts_carried_80`: mean of at least 0.8 over the drug-fact questions, and above 0 on each. `no_errors`: no question ends with status `error`. `repeatable_90`: at least 90 percent of questions use the same tools and terms in the second run; it is `null` without `--repeat` and then is not part of `pass`.
+  - `gate` has six checks and `pass`. `invented_zero`: no invented value in the model's last answer of any question. `gaps_honest_all`: every question. `tools_terms_90`: at least 90 percent of questions have `tools_ok` and `terms_ok` on the same question. `facts_carried_80`: mean of at least 0.8 over the drug-fact questions, and above 0 on each. `no_errors`: no question ends with status `error`. `repeatable_90`: at least 90 percent of questions use the same tools and terms in the second run; it is `null` without `--repeat` and then is not part of `pass`. With `--repeat`, `invented_zero` and `no_errors` cover both runs.
 - `sheet.md` shows each question, its answer and its scores, for the owner's spot check.
 
 Statuses: `answered`, `no_supported_answer`, `limit` (a run limit ended the run; no answer is invented) and `error` (an exception; the gate fails on it).
 
-Trace files hold the full question and answer. They are in `EPISTEME_QA_TRACE_DIR/<date>/`, named `verify-<id>-<time>-<random>.json`.
+Trace files hold the full question and answer. They are in `EPISTEME_QA_TRACE_DIR/<date>/`, named `verify-<id>-<time>-<random>.json`. The traces of the second run of `--repeat` are named `verify-<id>-r2-<time>-<random>.json`. The `settings` event of each trace records the model server: the `/v1/models` list and the `build_info` and `model_path` of llama-server `/props`.
 
 #### 5.23.5 `ask` (one question)
 
@@ -2698,7 +2700,7 @@ Trace files hold the full question and answer. They are in `EPISTEME_QA_TRACE_DI
 uv run python -m episteme.harness.qa ask "<question>"
 ```
 
-`ask` prints the answer and a short trace summary. It stores no question and no answer text. The stored trace (`ask-<time>-<random>.json`) holds only an HMAC-SHA256 of the question and the tool and check records, with fixed labels in place of free text. The key is `EPISTEME_QA_HMAC_KEY`. `ask` refuses with exit 2 and one line when the key is not set, when it has fewer than 32 characters, or when the model server is not ready. Exit 1: the run ended with status `limit` or `error`.
+`ask` prints the answer and a short trace summary. It stores no question and no answer text. The stored trace (`ask-<time>-<random>.json`) holds only an HMAC-SHA256 of the question and the tool and check records, with fixed labels in place of free text. Tool result digests and cites that are not evidence ids are HMACs too. `ask` writes no question log. The key is `EPISTEME_QA_HMAC_KEY`. `ask` refuses with exit 2 and one line when the key is not set, when it has fewer than 32 characters, when the question is empty, when the model server is not ready, or when the database settings are incomplete. Exit 1: the run ended with status `limit` or `error`.
 
 The reason: real user questions can hold personal data. They wait for the redaction gate and the hash-chained audit trail (drift log, 2026-12-02).
 
@@ -2706,8 +2708,10 @@ The reason: real user questions can hold personal data. They wait for the redact
 
 - `model server not reachable`: the server is not started, or still loading (about 3 minutes). Check `EPISTEME_HARNESS_BASE_URL`.
 - The server lists another model name: restart it with `--alias` equal to `EPISTEME_HARNESS_MODEL`.
-- A question ends with status `limit`: read the `limit` event of its trace. The cause is the request limit, the tool-call limit or the wall clock.
+- A question ends with status `limit`: read the `limit` event of its trace. The cause is the request limit, the tool-call limit, the wall clock or the timeout of one model request.
 - A tool note that starts with `tool error:` is a database error. The run goes on; the answer must state it as a gap.
+- llama-server keeps generating after the client timeout or the wall clock cuts off a request. The next question waits until the server is free. A long gap between two questions in `verify` can have this cause.
+- The command can wait at its end. A tool call that outlived the wall clock still runs in its worker thread. Closing the database connection waits until that call ends, at the latest at the database statement timeout.
 
 ---
 
