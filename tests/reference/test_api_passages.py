@@ -612,8 +612,8 @@ def test_search_passages_ignores_the_lookup_budget(db):
     """Migration 0023: time_budget_ms (the other lookups) does not stop search_passages;
     provenance settings shows the passage budget under both keys."""
     want = _call(db, [_A, _B])
-    assert want["provenance"]["settings"]["passage_time_budget_ms"] == 45000
-    assert want["provenance"]["settings"]["time_budget_ms"] == 45000
+    assert want["provenance"]["settings"]["passage_time_budget_ms"] == 110000
+    assert want["provenance"]["settings"]["time_budget_ms"] == 110000
     _set_limit(db, "time_budget_ms", 1)
     try:
         with db.cursor() as cur:

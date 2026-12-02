@@ -51,7 +51,7 @@ def test_api_limits_defaults(clean):
         "label_changes": (200, 2000),
         "candidate_articles": (500, 5000),
         "probe_chunk": (2000, 20000),
-        "passage_time_budget_ms": (45000, 45000),
+        "passage_time_budget_ms": (110000, 110000),
     }
 
 
@@ -218,8 +218,8 @@ def test_passage_timeout_config_default_and_override(clean):
     clean.delenv("EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", raising=False)
     cfg.get_settings.cache_clear()
     try:
-        assert cfg.DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S == 60
-        assert cfg.get_settings().passage_statement_timeout_s == 60
+        assert cfg.DEFAULT_PASSAGE_STATEMENT_TIMEOUT_S == 120
+        assert cfg.get_settings().passage_statement_timeout_s == 120
         clean.setenv("EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", "45")
         cfg.get_settings.cache_clear()
         assert cfg.get_settings().passage_statement_timeout_s == 45
@@ -239,7 +239,7 @@ def test_passage_timeout_bad_value_falls_back_to_default(clean, bad):
     clean.setenv("EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S", bad)
     cfg.get_settings.cache_clear()
     try:
-        assert cfg.get_settings().passage_statement_timeout_s == 60
+        assert cfg.get_settings().passage_statement_timeout_s == 120
     finally:
         cfg.get_settings.cache_clear()
 
@@ -258,7 +258,7 @@ def test_reader_password_is_not_in_the_settings_repr(clean):
 def test_env_example_names_the_reader_keys():
     text = (Path(__file__).resolve().parents[2] / ".env.example").read_text("utf-8")
     assert "# EPISTEME_API_READER_STATEMENT_TIMEOUT_S=30" in text
-    assert "# EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S=60" in text
+    assert "# EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S=120" in text
     assert "\nEPISTEME_API_READER_PASSWORD=" in text
 
 

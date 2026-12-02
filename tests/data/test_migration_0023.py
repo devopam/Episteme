@@ -74,7 +74,9 @@ def test_0023_seeded_limit_equals_config():
         for m in re.finditer(r"\('(\w+)',\s*(\d+),\s*(\d+)\)", block.group(1))
     }
     assert seeded == {"passage_time_budget_ms": (45000, 45000)}
-    assert config.API_RESULT_LIMITS["passage_time_budget_ms"] == (45000, 45000)
+    # Owner 2026-12-02: accepted service level up to 120 s. The migration keeps its
+    # historical seed (ON CONFLICT DO NOTHING); `api_settings sync` writes the config value.
+    assert config.API_RESULT_LIMITS["passage_time_budget_ms"] == (110000, 110000)
     # The other lookups keep their 20 s budget.
     assert config.API_RESULT_LIMITS["time_budget_ms"] == (20000, 20000)
     assert len(config.API_RESULT_LIMITS) == 29
