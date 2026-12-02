@@ -82,7 +82,7 @@ def test_status_literal_enforced():
 def test_no_cite_rejected():
     answer = _answer(("Metformin reduced weight in adults.", []))
     msgs = check_answer(answer, _pmc_store(), Q, 0.5)
-    assert len(msgs) == 1 and msgs[0].startswith("statement 1:")
+    assert len(msgs) == 1 and msgs[0].startswith("statement 1 (")
     assert "no citation" in msgs[0]
 
 
@@ -93,7 +93,7 @@ def test_unknown_id_rejected_with_id_named():
     )
     msgs = check_answer(answer, _pmc_store(), Q, 0.5)
     assert len(msgs) == 1
-    assert msgs[0].startswith("statement 2:")
+    assert msgs[0].startswith("statement 2 (")
     assert "unknown id pmcid:PMC9999999" in msgs[0]
 
 
@@ -107,7 +107,7 @@ def test_invented_number_rejected_only_against_cited_evidence():
     # 5678 is stated by K2, but the statement cites K1 only.
     bad = _answer(("FAERS held 5678 adverse event reports in 2020.", ["faers_counts:K1"]))
     msgs = check_answer(bad, store, "FAERS reports", 0.5)
-    assert len(msgs) == 1 and msgs[0].startswith("statement 1:")
+    assert len(msgs) == 1 and msgs[0].startswith("statement 1 (")
     assert "5678" in msgs[0] and "1234" not in msgs[0]
     # A value of the question counts as stated.
     asked = _answer(
@@ -184,10 +184,10 @@ def test_evidence_without_provenance_or_basis_blocked():
         0.5,
     )
     assert len(msgs) == 3
-    assert msgs[0].startswith("statement 1:") and "c:noprov has no provenance" in msgs[0]
-    assert msgs[1].startswith("statement 2:") and "c:nobasis has no confidence basis" in msgs[1]
+    assert msgs[0].startswith("statement 1 (") and "c:noprov has no provenance" in msgs[0]
+    assert msgs[1].startswith("statement 2 (") and "c:nobasis has no confidence basis" in msgs[1]
     # A method in the provenance is not a confidence basis.
-    assert msgs[2].startswith("statement 3:") and "c:method has no confidence basis" in msgs[2]
+    assert msgs[2].startswith("statement 3 (") and "c:method has no confidence basis" in msgs[2]
 
 
 def test_gap_note_must_appear():
@@ -333,3 +333,124 @@ def test_render_lists_statements_with_ids_then_gaps():
     )
     none = finalize(_answer(status="no_supported_answer"), store, Q, 0.5)
     assert render(none) == "No supported answer."
+
+
+# -- review fixes (round 1) ----------------------------------------------------------
+def _one(text, cites, store, question=Q, min_overlap=0.5):
+    return check_answer(_answer((text, cites)), store, question, min_overlap)
+
+
+def test_id_written_in_text_must_be_cited():
+    store = _pmc_store()
+    store.add(_ev("pmcid:PMC10234567", "Metformin reduced weight in adults", "article"))
+    # An uncited 8-digit PMCID in the text fails, with the id named.
+    msgs = _one(
+        "Metformin reduced weight in adults (pmcid:PMC10234567).", ["pmcid:PMC3724583"], store
+    )
+    assert len(msgs) == 1 and "id pmcid:PMC10234567 is written in the text but not cited" in msgs[0]
+    # So do an unknown id, a DOI, a claim id and a bare PMC number.
+    for written in ("pmcid:PMC12", "doi:10.1000/xyz123", "trials:NCT01234567", "PMC12345"):
+        msgs = _one(f"Metformin reduced weight in adults ({written}).", ["pmcid:PMC3724583"], store)
+        assert len(msgs) == 1 and "is written in the text but not cited" in msgs[0], written
+    # A cited longer id is not cut by a shorter cited prefix (PMC1 vs PMC10234567).
+    store.add(_ev("pmcid:PMC1", "Metformin reduced weight in adults", "article"))
+    text = "Metformin reduced weight in adults [pmcid:PMC1, pmcid:PMC10234567]."
+    assert _one(text, ["pmcid:PMC1", "pmcid:PMC10234567"], store) == []
+    assert "pmcid:PMC10234567 is written" in _one(text, ["pmcid:PMC1"], store)[0]
+
+
+def test_bare_descriptor_ui_must_be_stated():
+    store = _store(
+        _ev("mesh:D008687", "Metformin (D008687)", "term", provenance={"descriptor_ui": "D008687"})
+    )
+    assert _one("Metformin is descriptor D008687.", ["mesh:D008687"], store, "q", 0.3) == []
+    msgs = _one("Metformin is descriptor D009999.", ["mesh:D008687"], store, "q", 0.3)
+    assert len(msgs) == 1 and "value D009999" in msgs[0]
+
+
+def test_decimals_and_unit_digits_are_exact_values():
+    store = _store(_ev("c:1", "Metformin reduced weight by 2.5 kg; HR 0.85; dose 5 mg; n=8"))
+    q = "metformin"
+    assert _one("Metformin reduced weight by 2.5 kg (HR 0.85).", ["c:1"], store, q) == []
+    assert _one("Metformin dose 5 mg reduced weight in 3 studies.", ["c:1"], store, q) == []
+    other = _store(_ev("c:2", "Metformin reduced weight in adults"))
+    for text, value in (
+        ("Metformin reduced weight by 2.5 kg.", "2.5"),
+        ("Metformin reduced weight, HR 0.85.", "0.85"),
+        ("Metformin 5 mg reduced weight.", "5"),
+        ("Metformin reduced weight in adults (n = 7).", "7"),
+    ):
+        msgs = _one(text, ["c:2"], other, q)
+        assert len(msgs) == 1 and f"value {value} " in msgs[0], text
+    # A plain single-digit count is not checked.
+    assert _one("Metformin reduced weight in 3 studies of adults.", ["c:2"], other, q) == []
+
+
+def test_stemmer_forms_match():
+    from episteme.harness.qa.answer import _stem
+
+    groups = [
+        ("bleed", "bleeds", "bleeding"),
+        ("virus", "viruses"),
+        ("analysis", "analyses"),
+        ("stop", "stopped", "stopping"),
+        ("reduce", "reduces", "reduced", "reducing"),
+        ("dose", "doses", "dosing"),
+    ]
+    for group in groups:
+        assert len({_stem(w) for w in group}) == 1, group
+
+
+def test_one_word_statement_fails_support():
+    store = _pmc_store()
+    msgs = _one("Metformin.", ["pmcid:PMC3724583"], store)
+    assert len(msgs) == 1 and "fewer than 2 content words" in msgs[0]
+
+
+def test_negation_must_be_in_the_evidence():
+    store = _pmc_store()
+    msgs = _one("Metformin did not reduce weight in adults.", ["pmcid:PMC3724583"], store)
+    assert len(msgs) == 1 and "negation" in msgs[0]
+    store.add(_ev("c:neg", "Metformin did not reduce weight in adults"))
+    assert _one("Metformin did not reduce weight in adults.", ["c:neg"], store) == []
+
+
+def test_ids_case_fallback_and_space_split():
+    store = _pmc_store()
+    assert parse_cites(["pmcid:PMC3724583 pmcid:PMC4902210"]) == [
+        "pmcid:PMC3724583",
+        "pmcid:PMC4902210",
+    ]
+    assert parse_cites(["pmcid:PMC3724583, PMC4902210"]) == [
+        "pmcid:PMC3724583",
+        "pmcid:PMC4902210",
+    ]
+    # A space after the prefix colon is not a split point.
+    assert parse_cites(["pmcid: PMC3724583"]) == ["pmcid:PMC3724583"]
+    # One store id equal but for case: it resolves, and finalize keeps the store id.
+    answer = _answer(("Metformin reduced weight in adults.", ["pmcid:pmc3724583"]))
+    assert check_answer(answer, store, Q, 0.5) == []
+    assert finalize(answer, store, Q, 0.5).statements[0]["cites"] == ["pmcid:PMC3724583"]
+    # Two store ids equal but for case: no guess.
+    store.add(_ev("c:Ab", "Metformin reduced weight in adults"))
+    store.add(_ev("c:AB", "Metformin reduced weight in adults"))
+    msgs = _one("Metformin reduced weight in adults.", ["c:ab"], store)
+    assert len(msgs) == 1 and "unknown id c:ab" in msgs[0]
+
+
+def test_retry_message_quotes_an_excerpt():
+    store = _pmc_store()
+    answer = _answer(
+        ("Metformin reduced weight in adults.", ["pmcid:PMC3724583"]),
+        ("Metformin cured 99 adults in a very long trial of many years.", ["pmcid:PMC3724583"]),
+    )
+    (msg,) = check_answer(answer, store, Q, 0.5)
+    assert msg.startswith('statement 2 ("Metformin cured 99 adults in a very long…"): ')
+
+
+def test_provenance_cannot_overwrite_the_id():
+    store = _store(
+        _ev("c:1", "Metformin reduced weight in adults", provenance={"id": "other", "source": "s"})
+    )
+    final = finalize(_answer(("Metformin reduced weight in adults.", ["c:1"])), store, Q, 0.5)
+    assert final.statements[0]["provenance"] == [{"id": "c:1", "source": "s"}]
