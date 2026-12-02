@@ -250,8 +250,39 @@ def test_finalize_removes_failing_and_adds_gap():
     assert removed["index"] == 2 and removed["text"] == "Metformin cured 99 adults."
     assert any("99" in p for p in removed["problems"])
     assert final.gaps == ["Only 20 articles (capped).", REMOVED_GAP]
+    assert final.gaps_added == [REMOVED_GAP] and final.model_gaps() == [
+        "Only 20 articles (capped)."
+    ]
     assert REMOVED_GAP == "a statement was removed: not supported by the sources"
     assert final.text == render(final)
+
+
+def test_uncited_statement_values_are_still_scanned():
+    answer = _answer(("Metformin reduced weight in 42 adults.", []))
+    (finding,) = statement_findings(answer, _pmc_store(), Q, 0.5)
+    assert finding.problems[0].startswith("no citation")
+    assert any("value 42 is not stated" in p for p in finding.problems)
+
+
+def test_model_gap_with_unstated_value_is_retried_then_removed():
+    store = _pmc_store()
+    store.add_note("search_passages", "capped: 20 articles")
+    s = ("Metformin reduced weight in adults.", ["pmcid:PMC3724583"])
+    answer = _answer(s, gaps=["Only 25 articles were read (capped)."])
+    msgs = check_answer(answer, store, Q, 0.5)
+    assert msgs[0].startswith('gap 1 ("Only 25 articles')
+    assert "value 25 is not stated by the tool results" in msgs[0]
+    # The failing gap covers no note, so the note is also asked for.
+    assert msgs[1].startswith("gaps: the tool note 'capped: 20 articles'")
+    final = finalize(answer, store, Q, 0.5)
+    assert final.gaps == ["capped: 20 articles"] and final.gaps_added == ["capped: 20 articles"]
+    assert [(g["index"], g["text"]) for g in final.gaps_removed] == [
+        (1, "Only 25 articles were read (capped).")
+    ]
+    # Values of a note, of the question and of store ids are stated.
+    ok = _answer(s, gaps=["capped at 20 articles", f"pmcid:PMC3724583 read for {Q}"])
+    assert check_answer(ok, store, Q, 0.5) == []
+    assert finalize(ok, store, Q, 0.5).gaps_removed == []
 
 
 def test_finalize_adds_gap_notes_the_model_left_out():
@@ -260,6 +291,7 @@ def test_finalize_adds_gap_notes_the_model_left_out():
     answer = _answer(("Metformin reduced weight in adults.", ["pmcid:PMC3724583"]))
     final = finalize(answer, store, Q, 0.5)
     assert final.gaps == ["capped: 20 articles"]
+    assert final.gaps_added == ["capped: 20 articles"] and final.model_gaps() == []
 
 
 def test_finalize_all_removed_gives_no_supported_answer():
@@ -315,6 +347,7 @@ def test_provenance_and_basis_attached():
 
 def test_render_lists_statements_with_ids_then_gaps():
     store = _pmc_store()
+    store.add_note("search_passages", "capped: 20 articles")  # states the gap's value
     answer = _answer(
         ("Metformin reduced weight in adults.", ["pmcid:PMC3724583"]),
         (
@@ -331,7 +364,7 @@ def test_render_lists_statements_with_ids_then_gaps():
         "Gaps:\n"
         "- capped: 20 articles"
     )
-    none = finalize(_answer(status="no_supported_answer"), store, Q, 0.5)
+    none = finalize(_answer(status="no_supported_answer"), _pmc_store(), Q, 0.5)
     assert render(none) == "No supported answer."
 
 

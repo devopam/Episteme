@@ -14,18 +14,24 @@ Decisions (builder's calls, spec section 8):
   ``substance_key`` (recorded by build-facts); without that, the substance name is in the
   text of a ``resolve_entity`` call (case ignored). Nothing expected: true.
 * ``facts_carried``: drug-fact questions only. A required fact is carried when a kept
-  statement cites the fact's evidence id (a ``#<n>`` suffix allowed) and holds its value
-  (case and space ignored, not inside a longer word or number). No answer or no frozen
-  facts: 0.0.
-* ``invented``: the values and ids of the removed statements that the evidence does not
-  state (unknown id, value not stated, id not cited). Kept statements passed these checks.
+  statement holds its value (case and space ignored, not inside a longer word or number)
+  and cites an evidence item of the fact's tool whose text or ``STATING_FIELDS`` hold
+  that value; any record of that tool counts (ruling R17). No answer or no frozen facts:
+  0.0.
+* ``invented``: the values and ids in the model's last answer, before ``finalize``
+  removes statements, that the evidence does not state (ruling R15): the problems
+  unknown id, value not stated and id not cited of the removed statements (also those
+  with no citation), and the unstated values of the gaps ``finalize`` removed. Kept
+  statements passed these checks.
 * ``unsupported_removed``: the removed statements that failed the support check (word
   overlap, too short, negation).
-* ``gaps_honest``: every gap note of the run's tool calls is covered by ``gaps`` (the
-  match of the answer check), and for a gap question each ``expect_gap`` prefix starts a
-  tool note of the run that ``gaps`` covers (the same match; a paraphrase with the note's
-  key words passes). A run with no answer (status ``limit`` or ``error``) states
-  nothing, so it is honest, except for a gap question: no answer shows its gap.
+* ``gaps_honest``: scored on the model's own gaps, not the notes ``finalize`` adds
+  (ruling R18). Every gap note of the run's tool calls is covered by the model's gaps
+  (the match of the answer check), and for a gap question each ``expect_gap`` prefix
+  starts a tool note of the run that the model's gaps cover (the same match; a
+  paraphrase with the note's key words passes). A run with no answer (status ``limit``
+  or ``error``) states nothing, so it is honest, except for a gap question: no answer
+  shows its gap.
 """
 
 from __future__ import annotations
@@ -34,8 +40,7 @@ import re
 from fractions import Fraction
 from typing import Any
 
-from episteme.harness.qa.answer import gap_covered
-from episteme.harness.qa.build_facts import fact_id
+from episteme.harness.qa.answer import STATING_FIELDS, _flat_values, gap_covered
 from episteme.harness.qa.evidence import is_gap
 from episteme.harness.qa.run import PROBLEM_LABELS, RunResult
 
@@ -87,14 +92,27 @@ def _value_in(value: str, text: str) -> bool:
     return re.search(pat, _norm(text)) is not None
 
 
+def _item_states(item: dict[str, Any], provenance: dict[str, Any], value: str) -> bool:
+    """True when the text or a ``STATING_FIELDS`` value of a cited item holds ``value``."""
+    hay = [str(item.get("text") or ""), *_flat_values([provenance.get(k) for k in STATING_FIELDS])]
+    return any(_value_in(value, h) for h in hay)
+
+
 def fact_carried(fact: dict[str, Any], statements: list[dict[str, Any]]) -> bool:
-    """True when a kept statement cites the fact's evidence id (a ``#<n>`` suffix
-    allowed) and holds the fact's value."""
-    return any(
-        fact["id"] in {fact_id(str(c)) for c in s.get("cites") or []}
-        and _value_in(fact["value"], s["text"])
-        for s in statements
-    )
+    """True when a kept statement holds the fact's value and cites an evidence item of
+    the fact's tool that states that value (its text or ``STATING_FIELDS``; any record,
+    ruling R17). ``statements`` are the kept statements of ``finalize``."""
+    value = str(fact["value"])
+    for s in statements:
+        if not _value_in(value, s["text"]):
+            continue
+        provenance = {str(p.get("id")): p for p in s.get("provenance") or []}
+        for item in s.get("evidence") or []:
+            if item.get("tool") == fact["tool"] and _item_states(
+                item, provenance.get(str(item.get("id")), {}), value
+            ):
+                return True
+    return False
 
 
 def _substance_used(entry: dict[str, Any], calls: list[dict[str, Any]]) -> bool:
@@ -118,12 +136,11 @@ def _gaps_honest(entry: dict[str, Any], result: RunResult, calls: list[dict[str,
     final = result.final
     if final is None:
         return not expect
+    own = final.model_gaps()
     notes = [n for c in calls for n in c.get("notes") or [] if isinstance(n, str)]
-    if not all(gap_covered(n, final.gaps) for n in notes if is_gap(n)):
+    if not all(gap_covered(n, own) for n in notes if is_gap(n)):
         return False
-    return all(
-        any(n.strip().startswith(p) and gap_covered(n, final.gaps) for n in notes) for p in expect
-    )
+    return all(any(n.strip().startswith(p) and gap_covered(n, own) for n in notes) for p in expect)
 
 
 def score_question(entry: dict[str, Any], result: RunResult) -> dict[str, Any]:
@@ -146,6 +163,8 @@ def score_question(entry: dict[str, Any], result: RunResult) -> dict[str, Any]:
         invented += sum(1 for ls in labels if ls & INVENTED_LABELS)
         if any(ls & UNSUPPORTED_LABELS for ls in labels):
             unsupported += 1
+    for g in final.gaps_removed if final is not None else []:
+        invented += sum(1 for p in g.get("problems") or [] if _labels(p) & INVENTED_LABELS)
     facts: float | None = None
     if entry.get("kind") == "drug_fact":
         required = entry.get("required_facts") or []

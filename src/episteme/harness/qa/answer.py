@@ -14,13 +14,16 @@ Checks per statement:
 2. every number, date and id in it is stated by its cited evidence (its id without a
    final ``#<n>``, its text, and the provenance fields in ``STATING_FIELDS``) or by the
    question: the ``check.py`` scanner, plus decimals and single digits with a unit or
-   ``n =`` (ruling R9) and bare MeSH descriptor UIs;
+   ``n =`` (ruling R9) and bare MeSH descriptor UIs. A statement with no known cited
+   evidence is scanned against the question only, so its values still count;
 3. it has at least 2 content words, and they overlap the text of its cited evidence by
    at least ``min_overlap``; a negation in it is also in the cited evidence;
 4. each cited evidence item has a provenance and a ``confidence_basis``.
 
-Checks of the whole answer: every gap note of the store is in ``gaps``; the status
-``no_supported_answer`` has no statements.
+Checks of the whole answer: every number, date and id of a gap the model wrote is stated
+by the question, a tool note or any evidence of the store (the same scan); every gap note
+of the store is covered by the model's gaps that pass; the status ``no_supported_answer``
+has no statements.
 """
 
 from __future__ import annotations
@@ -170,11 +173,22 @@ class StatementFinding:
 
 @dataclass
 class FinalAnswer:
+    """The answer after ``finalize``. ``gaps`` holds the model's own gaps that passed the
+    value scan, then ``gaps_added`` (the tool notes the model left out, and
+    ``REMOVED_GAP``). ``gaps_removed`` holds the model's gaps that failed the value scan
+    (``index``, ``text``, ``problems``)."""
+
     statements: list[dict[str, Any]]
     removed: list[dict[str, Any]]
     gaps: list[str]
     status: str
     text: str = field(default="")
+    gaps_added: list[str] = field(default_factory=list)
+    gaps_removed: list[dict[str, Any]] = field(default_factory=list)
+
+    def model_gaps(self) -> list[str]:
+        """The gaps the model wrote and that ``finalize`` kept."""
+        return [g for g in self.gaps if g not in self.gaps_added]
 
 
 # -- word handling -------------------------------------------------------------------
@@ -375,12 +389,12 @@ def _support_words(evidence: list[Evidence]) -> set[str]:
 def _problems(
     statement: Statement, store: EvidenceStore, question: str, min_overlap: float
 ) -> list[str]:
-    if not statement.cites:
-        return ["no citation; cite at least one id from the tool results"]
     evidence, unknown = _cited(statement, store)
     problems = [
         f"unknown id {eid}; cite only ids exactly as the tool results give them" for eid in unknown
     ]
+    if not statement.cites:
+        problems.append("no citation; cite at least one id from the tool results")
     known = [*statement.cites, *(e.id for e in evidence)]
     # A passage suffix (``#<ord>``) does not matter here, in either direction.
     cited = {_ORD.sub("", c).lower() for c in known}
@@ -388,13 +402,14 @@ def _problems(
     for wid in dict.fromkeys(written):
         if _ORD.sub("", wid).lower() not in cited:
             problems.append(f"id {wid} is written in the text but not cited; cite it or remove it")
-    if not evidence:
-        return problems
+    # With no known cited evidence the hay is the question only: the values still count.
     for value in _unstated(text, _hay(evidence, question)):
         problems.append(
             f"value {value} is not stated by the cited evidence; "
             "write only values that the cited result states"
         )
+    if not evidence:
+        return problems
     words = _content_words(text)
     if len(words) < 2:
         problems.append(
@@ -444,8 +459,42 @@ def gap_covered(note: str, gaps: list[str]) -> bool:
     return bool(keys) and any(keys <= _key_words(g) for g in gaps)
 
 
-def _missing_gaps(answer: Answer, store: EvidenceStore) -> list[str]:
-    return [n for n in store.gap_notes() if not gap_covered(n, answer.gaps)]
+def _missing_gaps(gaps: list[str], store: EvidenceStore) -> list[str]:
+    return [n for n in store.gap_notes() if not gap_covered(n, gaps)]
+
+
+def _gap_hay(store: EvidenceStore, question: str) -> str:
+    """What states values for a gap the model wrote: the question, every tool note, and
+    every evidence item of the store (its id, text and ``STATING_FIELDS``)."""
+    evidence = [e for i in sorted(store.ids()) if (e := store.get(i)) is not None]
+    return "\n".join([_hay(evidence, question), *(note for _, note in store.notes())])
+
+
+def gap_findings(answer: Answer, store: EvidenceStore, question: str) -> list[StatementFinding]:
+    """The gaps of ``answer`` (1-based) with a number, date or id that no tool note, no
+    evidence of the store and not the question states."""
+    if not answer.gaps:
+        return []
+    hay = _gap_hay(store, question)
+    out: list[StatementFinding] = []
+    for i, gap in enumerate(answer.gaps, start=1):
+        values = _unstated(gap, hay)
+        if values:
+            out.append(
+                StatementFinding(
+                    i,
+                    [
+                        f"value {v} is not stated by the tool results or the question; "
+                        "copy the tool note as written"
+                        for v in values
+                    ],
+                )
+            )
+    return out
+
+
+def _passing_gaps(answer: Answer, failing: set[int]) -> list[str]:
+    return [g for i, g in enumerate(answer.gaps, start=1) if i not in failing]
 
 
 def check_answer(
@@ -457,9 +506,15 @@ def check_answer(
         + "; ".join(f.problems)
         for f in statement_findings(answer, store, question, min_overlap)
     ]
+    bad_gaps = gap_findings(answer, store, question)
+    messages += [
+        f'gap {f.index} ("{_excerpt(answer.gaps[f.index - 1])}"): ' + "; ".join(f.problems)
+        for f in bad_gaps
+    ]
+    passing = _passing_gaps(answer, {f.index for f in bad_gaps})
     messages += [
         f"gaps: the tool note {note!r} is missing; list it in gaps"
-        for note in _missing_gaps(answer, store)
+        for note in _missing_gaps(passing, store)
     ]
     if answer.status == "no_supported_answer" and answer.statements:
         messages.append(
@@ -474,8 +529,10 @@ def finalize(
     answer: Answer, store: EvidenceStore, question: str, min_overlap: float
 ) -> FinalAnswer:
     """The answer after the checks: failing statements removed (with the gap
-    ``REMOVED_GAP``), gap notes the model left out added as written, provenance and
-    confidence basis attached. The status is ``answered`` when a statement remains."""
+    ``REMOVED_GAP``), the model's gaps with an unstated value removed, gap notes the
+    model's remaining gaps do not cover added as written (``gaps_added``), provenance,
+    confidence basis and the source tool and text of each cited item attached. The
+    status is ``answered`` when a statement remains."""
     failing = {
         f.index: f.problems for f in statement_findings(answer, store, question, min_overlap)
     }
@@ -499,13 +556,27 @@ def finalize(
                 "cites": [e.id for e in evidence],
                 "provenance": [{**e.provenance, "id": e.id} for e in evidence],
                 "confidence_basis": [e.confidence_basis for e in evidence],
+                "evidence": [{"id": e.id, "tool": e.source_tool, "text": e.text} for e in evidence],
             }
         )
-    gaps = list(answer.gaps) + _missing_gaps(answer, store)
-    if removed and REMOVED_GAP not in gaps:
-        gaps.append(REMOVED_GAP)
+    bad_gaps = {f.index: f.problems for f in gap_findings(answer, store, question)}
+    own = _passing_gaps(answer, set(bad_gaps))
+    gaps_removed = [
+        {"index": i, "text": answer.gaps[i - 1], "problems": problems}
+        for i, problems in sorted(bad_gaps.items())
+    ]
+    added = _missing_gaps(own, store)
+    if removed and REMOVED_GAP not in own + added:
+        added.append(REMOVED_GAP)
     status = "answered" if kept else "no_supported_answer"
-    final = FinalAnswer(statements=kept, removed=removed, gaps=gaps, status=status)
+    final = FinalAnswer(
+        statements=kept,
+        removed=removed,
+        gaps=own + added,
+        status=status,
+        gaps_added=added,
+        gaps_removed=gaps_removed,
+    )
     final.text = render(final)
     return final
 

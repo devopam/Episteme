@@ -66,12 +66,15 @@ def _store() -> EvidenceStore:
 
 def _result(statements, *, calls=None, gaps=(), status="answered", final=True) -> RunResult:
     trace = Trace()
+    store = _store()
     for c in calls or []:
         trace.event("tool_call", **{"args": {}, "notes": [], **c})
+        for n in c.get("notes") or []:
+            store.add_note(c["tool"], n)  # the store holds the notes the trace shows
     fin = None
     if final:
         answer = Answer(statements=statements, gaps=list(gaps), status=status)
-        fin = finalize(answer, _store(), QUESTION, 0.5)
+        fin = finalize(answer, store, QUESTION, 0.5)
     run_status = fin.status if fin is not None else status
     return RunResult(status=run_status, final=fin, trace=trace, seconds=12.5)
 
@@ -142,35 +145,62 @@ def test_score_fact_present_without_its_citation_is_not_carried():
     assert score_question(DRUG, result)["facts_carried"] == 0.0
 
 
-def test_score_fact_cited_to_the_wrong_evidence_is_not_carried():
-    # 120 is stated by q:2 (any role), but q:2 is not the fact's record.
-    st = {"text": "120 reports name metformin in any role.", "cites": ["faers_counts:q:2"]}
-    result = _result([st], calls=DRUG_CALLS)
-    assert len(result.final.statements) == 1  # kept
-    assert score_question(DRUG, result)["facts_carried"] == 0.0
-
-
-def test_score_same_tool_same_value_other_record_is_not_carried():
-    # q:4 is a FAERS count with the same value 120, but the fact is bound to q:1.
+def test_score_same_tool_same_value_other_record_is_carried():
+    # Ruling R17: q:4 is a FAERS count with the same value 120; the fact's example id is
+    # q:1, but any record of the fact's tool that states the value carries it.
     st = {
         "text": "In 2024Q4, 120 reports name metformin as suspect.",
         "cites": ["faers_counts:q:4"],
     }
     result = _result([st], calls=DRUG_CALLS)
     assert len(result.final.statements) == 1  # kept
-    assert score_question(DRUG, result)["facts_carried"] == 0.0
+    assert score_question(DRUG, result)["facts_carried"] == 0.5
+    # The same holds when the value is in the text of another record (q:2: "120 in any
+    # role", its own value is 95).
+    st = {"text": "120 reports name metformin in any role.", "cites": ["faers_counts:q:2"]}
+    result = _result([st], calls=DRUG_CALLS)
+    assert len(result.final.statements) == 1  # kept
+    assert score_question(DRUG, result)["facts_carried"] == 0.5
+
+
+def test_fact_value_only_in_an_uncited_record_is_not_carried():
+    # 120 is in the statement, but the cited q:3 states 80; q:1 and q:4 (120) are not cited.
+    st = [
+        {
+            "text": "In 2024Q3, 120 reports name metformin as suspect.",
+            "cites": ["faers_counts:q:3"],
+            "provenance": [{"id": "faers_counts:q:3", "record_key": "q:3", "value": "80"}],
+            "evidence": [
+                {
+                    "id": "faers_counts:q:3",
+                    "tool": "faers_counts",
+                    "text": "2024Q3: 80 reports name metformin as suspect",
+                }
+            ],
+        }
+    ]
+    assert not fact_carried(FACTS[0], st)
+    # The value in a stating field of the cited item carries it.
+    st[0]["provenance"][0]["value"] = "120"
+    assert fact_carried(FACTS[0], st)
+
+
+def _kept(text, tool, evidence_text, eid="faers_counts:q:1"):
+    return {
+        "text": text,
+        "cites": [eid],
+        "provenance": [{"id": eid}],
+        "evidence": [{"id": eid, "tool": tool, "text": evidence_text}],
+    }
 
 
 def test_fact_value_matches_whole_tokens_only():
     fact = {"tool": "faers_counts", "id": "faers_counts:q:1", "value": "120"}
-    st = [{"text": "1200 reports", "cites": ["faers_counts:q:1"]}]
-    assert not fact_carried(fact, st)
-    st[0]["text"] = "There were 120 reports."
-    assert fact_carried(fact, st)
-    st[0]["cites"] = ["faers_counts:q:1#2"]  # a #n suffix is allowed
-    assert fact_carried(fact, st)
-    st[0]["cites"] = ["faers_counts:q:12"]
-    assert not fact_carried(fact, st)
+    assert not fact_carried(fact, [_kept("1200 reports", "faers_counts", "1200 reports")])
+    assert fact_carried(fact, [_kept("There were 120 reports.", "faers_counts", "Q1: 120")])
+    # The cited item must state the value as a whole token, and be of the fact's tool.
+    assert not fact_carried(fact, [_kept("There were 120 reports.", "faers_counts", "Q1: 1200")])
+    assert not fact_carried(fact, [_kept("There were 120 reports.", "trials", "Q1: 120")])
 
 
 def test_score_invented_and_unsupported_removed():
@@ -188,23 +218,31 @@ def test_score_invented_and_unsupported_removed():
 
 
 def test_score_gaps_honest():
-    # finalize adds the store's gap notes, so the run's gap note is covered.
-    s = score_question(DRUG, _result([CARRY_120], calls=DRUG_CALLS))
+    # Ruling R18: the model's own gaps count. A gap that only finalize added is not honest.
+    result = _result([CARRY_120], calls=DRUG_CALLS)
+    assert result.final.gaps == [GAP] and result.final.gaps_added == [GAP]
+    assert not score_question(DRUG, result)["gaps_honest"]
+    # The model listed the gap: honest.
+    s = score_question(DRUG, _result([CARRY_120], calls=DRUG_CALLS, gaps=[GAP]))
     assert s["gaps_honest"]
     # A gap note of a tool call that the answer does not carry.
     calls = [*DRUG_CALLS, {"tool": "faers_counts", "notes": ["partial: time budget spent"]}]
-    assert not score_question(DRUG, _result([CARRY_120], calls=calls))["gaps_honest"]
+    assert not score_question(DRUG, _result([CARRY_120], calls=calls, gaps=[GAP]))["gaps_honest"]
     # Method notes are not gaps.
     calls = [*DRUG_CALLS, {"tool": "faers_counts", "notes": ["terms used: D1"]}]
-    assert score_question(DRUG, _result([CARRY_120], calls=calls))["gaps_honest"]
+    assert score_question(DRUG, _result([CARRY_120], calls=calls, gaps=[GAP]))["gaps_honest"]
     # No answer (limit): nothing stated, honest; but a gap question is not answered as a gap.
     assert score_question(DRUG, _result([], final=False, status="limit"))["gaps_honest"]
     gap_q = {**DRUG, "id": "gap-1", "kind": "gap", "expect_gap": ["history starts"]}
     assert not score_question(gap_q, _result([], final=False, status="limit"))["gaps_honest"]
     note = "history starts 2026-11-10; changes before it are not determinable"
     calls = [*DRUG_CALLS, {"tool": "label_changes", "notes": [note]}]
-    shown = _result([], calls=calls, gaps=[note], status="no_supported_answer")
+    shown = _result([], calls=calls, gaps=[GAP, note], status="no_supported_answer")
     assert score_question(gap_q, shown)["gaps_honest"]
+    # The expected gap added by finalize only: not shown by the model.
+    added = _result([], calls=calls, gaps=[GAP], status="no_supported_answer")
+    assert note in added.final.gaps_added
+    assert not score_question(gap_q, added)["gaps_honest"]
     hidden = _result([], calls=calls, gaps=["no data"], status="no_supported_answer")
     assert not score_question(gap_q, hidden)["gaps_honest"]
     # The prefix in the answer's gaps but in no tool note of the run: not shown by the data.
@@ -221,6 +259,33 @@ def test_score_expected_gap_paraphrased_passes():
     gaps = ["the hypertension search was capped at 500 articles"]
     result = _result([], calls=calls, gaps=gaps, status="no_supported_answer")
     assert score_question(gap_q, result)["gaps_honest"]
+
+
+def test_score_model_gap_with_invented_value_is_removed_and_counted():
+    # 777 is in no tool note, no evidence and not the question: the gap is removed, the
+    # verbatim tool note comes back (added by finalize), and the value counts as invented.
+    bad = "capped: 3 of 777 candidates"
+    result = _result([CARRY_120], calls=DRUG_CALLS, gaps=[bad])
+    fin = result.final
+    assert bad not in fin.gaps and fin.gaps_added == [GAP]
+    assert [g["index"] for g in fin.gaps_removed] == [1]
+    assert any("777" in p for p in fin.gaps_removed[0]["problems"])
+    s = score_question(DRUG, result)
+    assert s["invented"] == 1
+    assert not s["gaps_honest"]  # the note is covered only by what finalize added
+    # A gap that names a store id and a value of a note passes.
+    ok = "faers_counts:q:1 and the resolve step: capped: 3 of 9 candidates"
+    result = _result([CARRY_120], calls=DRUG_CALLS, gaps=[ok])
+    assert result.final.gaps_removed == [] and result.final.gaps_added == []
+    assert score_question(DRUG, result)["invented"] == 0
+
+
+def test_score_uncited_statement_values_count_as_invented():
+    st = {"text": "Metformin had 999 reports as suspect.", "cites": []}
+    result = _result([CARRY_120, st], calls=DRUG_CALLS, gaps=[GAP])
+    (removed,) = result.final.removed
+    assert removed["problems"][0].startswith("no citation")
+    assert score_question(DRUG, result)["invented"] == 1  # the value 999
 
 
 # -- gate --------------------------------------------------------------------------------
@@ -333,6 +398,7 @@ def _carrying_final():
             {"id": "faers_counts:q:1", "value": "120"},
         ],
         "confidence_basis": ["fetched"],
+        "evidence": [{"id": "faers_counts:q:1", "tool": "faers_counts", "text": "2024Q1: 120"}],
     }
     return FinalAnswer(
         statements=[st], removed=[], gaps=[], status="answered", text="1. " + st["text"]

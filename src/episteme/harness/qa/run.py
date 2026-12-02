@@ -88,6 +88,7 @@ PROBLEM_LABELS: tuple[tuple[str, str], ...] = (
     ("unknown id", "unknown id"),
     ("is written in the text but not cited", "id not cited"),
     ("is not stated by the cited evidence", "value not stated"),
+    ("is not stated by the tool results", "value not stated"),
     ("too short to check support", "too short"),
     ("not supported by the cited evidence", "not supported"),
     ("the negation is not in", "negation"),
@@ -98,7 +99,7 @@ PROBLEM_LABELS: tuple[tuple[str, str], ...] = (
 )
 # Tool names a retry event may keep in ``ask`` mode: ours and the framework's output tool.
 _KNOWN_TOOLS = frozenset({*ALLOWED_TOOLS, "final_result"})
-_STATEMENT_NO = re.compile(r"^statement (\d+) ")
+_FINDING_NO = re.compile(r"^(statement|gap) (\d+) ")
 
 PLAN_INSTRUCTIONS = """\
 You plan how to answer a medical question with read-only tools. Do not answer it yet.
@@ -214,9 +215,10 @@ class _Redactor:
             return list(messages)
         out = []
         for msg in messages:
-            m = _STATEMENT_NO.match(msg)
+            m = _FINDING_NO.match(msg)
             labels = [label for part, label in PROBLEM_LABELS if part in msg] or ["other"]
-            out.append({"statement": int(m.group(1)) if m else None, "problems": labels})
+            where = m.group(1) if m else "statement"
+            out.append({where: int(m.group(2)) if m else None, "problems": labels})
         return out
 
 
@@ -430,6 +432,8 @@ def _trace_final(r: _Run, final: FinalAnswer) -> None:
             statements=final.statements,
             removed=final.removed,
             gaps=final.gaps,
+            gaps_added=final.gaps_added,
+            gaps_removed=final.gaps_removed,
             text=final.text,
         )
         return
@@ -447,6 +451,14 @@ def _trace_final(r: _Run, final: FinalAnswer) -> None:
         statements=[{"cites": s["cites"]} for s in final.statements],
         removed=removed,
         gaps=[red.note(g) if g != REMOVED_GAP else g for g in final.gaps],
+        gaps_added=[red.note(g) if g != REMOVED_GAP else g for g in final.gaps_added],
+        gaps_removed=[
+            {
+                "index": x["index"],
+                "problems": [p["problems"] for p in red.check_messages(x["problems"])],
+            }
+            for x in final.gaps_removed
+        ],
     )
 
 
