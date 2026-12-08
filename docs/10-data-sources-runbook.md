@@ -118,6 +118,8 @@ Values are never shown in this document. Put them in `.env` (gitignored) or the 
 | `EPISTEME_QUESTION_LOG_DIR` | Optional. Directory of the search log of the `question_mcp` server (section 5.20.4). Default `<data root>/_question_log`. |
 | `EPISTEME_MEDCPT_THREADS`, `EPISTEME_MEDCPT_BATCH` | Optional tunables of the MedCPT encoders (section 5.20.3): torch threads (default 4) and texts per encoder batch (default 32). |
 | `EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS`, `EPISTEME_RERANK_MAX`, `EPISTEME_RERANK_MAX_TOKENS`, `EPISTEME_RERANK_QUESTION_MAX_TOKENS`, `EPISTEME_RERANK_BUDGET_MS`, `EPISTEME_TABLE_PASSAGE_WEIGHT`, `EPISTEME_BM25_MAINTENANCE_WORK_MEM` | Optional tunables of the passage search (section 5.21.8): words per passage (20, 300), the BM25 candidates that the cross-encoder scores for each tier (10), the pair length in tokens (256), the question side of a pair (64), the re-rank budget (8000 ms), the weight of raw table passages (0.5), and the memory of a BM25 build (default `1GB`). |
+| `EPISTEME_HARNESS_MODEL`, `EPISTEME_QA_MAX_DESCRIPTORS`, `EPISTEME_QA_MIN_ARTICLES`, `EPISTEME_QA_TOOL_RESULT_CHARS`, `EPISTEME_QA_MAX_REQUESTS`, `EPISTEME_QA_QUESTION_TIME_S`, `EPISTEME_QA_MAX_SUBQUESTIONS`, `EPISTEME_QA_MAX_HOPS`, `EPISTEME_QA_ANSWER_RETRIES`, `EPISTEME_QA_SUPPORT_MIN_OVERLAP`, `EPISTEME_QA_TRACE_DIR` | Optional tunables of the question-answering harness (section 5.23.2): model name (default `qwen3-4b`), descriptor cap, article minimum, tool result size, request limit, wall clock, sub-question cap, hop cap, answer retries, support overlap and trace folder. |
+| `EPISTEME_QA_HMAC_KEY` | Secret key (at least 32 characters) of `python -m episteme.harness.qa ask` (section 5.23.5). No default: `ask` refuses without it. |
 | `MCPG_ALTER_SYSTEM_ALLOWLIST` | Optional. Comma-separated settings the MCPg admin server may change (default: the section 2.4 settings plus `max_parallel_maintenance_workers`). `scripts/mcpg-episteme.sh` sets `MCPG_ALLOW_ALTER_SYSTEM` itself: on for `--admin`, off otherwise. |
 | `EPISTEME_DATA_ROOT` | Base of the three roots below (default `.`). |
 | `EPISTEME_RAW_ROOT`, `EPISTEME_PROCESSED_ROOT`, `EPISTEME_CORPUS_ROOT` | Default `<data root>/01_raw`, `<data root>/02_processed`, `<data root>/03_corpus`. |
@@ -2011,7 +2013,7 @@ PGDATABASE=episteme_test bash scripts/data/db/fts_index.sh build --partition art
 
 #### 5.19.3 Reader MCPg instance
 
-`bash scripts/mcpg-episteme.sh episteme --reader` starts MCPg as `episteme_api_reader` with the password from `EPISTEME_API_READER_PASSWORD`. It forces `MCPG_ACCESS_MODE=restricted`, DDL off, ALTER SYSTEM off and no secondary database, whatever `.env` says. `--admin` and `--reader` together exit 2. Example entry (in `.mcp.json`, or in the user config):
+`bash scripts/mcpg-episteme.sh episteme --reader` starts MCPg as `episteme_api_reader` with the password from `EPISTEME_API_READER_PASSWORD`. It forces `MCPG_ACCESS_MODE=restricted`, DDL off, ALTER SYSTEM off and no secondary database, whatever `.env` says. It also sets `MCPG_ALLOWED_FUNCTIONS=episteme_api.*` (setting added in MCPg 0.8.5). With it, `run_select` can call the public API functions, for example `episteme_api.label_changes`, and stays read-only. The default and `--admin` modes do not set it. `--admin` and `--reader` together exit 2. Example entry (in `.mcp.json`, or in the user config):
 
 ```json
 "mcpg-reader": { "command": "bash", "args": ["scripts/mcpg-episteme.sh", "episteme", "--reader"], "env": {} }
@@ -2590,6 +2592,132 @@ Rollback of one release: as `episteme_sys_admin`, run `DROP TABLE episteme.label
 
 PBRER section 4 lists, in this order: the safety-section changes in the interval, the other US changes in the interval, the US changes effective before the interval (under their own heading), the EU revisions, the current label sections, the basis line and the notes.
 
+### 5.23 Question-answering harness (`python -m episteme.harness.qa`)
+
+The harness answers a free-form question from the knowledge base. A local model calls the read-only tools. The answer is a list of statements. Each statement cites tool results. A post-answer check removes a statement that the cited results do not support. Design: `docs/superpowers/specs/2026-12-02-qa-harness-design.md`. As built: `docs/13-graphrag-design.md` section 5.1. The harness never writes to the database.
+
+#### 5.23.1 Install the model server
+
+The operator starts the server. The harness does not start it.
+
+| Item | Value |
+|---|---|
+| llama.cpp | build `b12402`, CPU build, in `D:/episteme/_installers/llama.cpp/b12402` |
+| llama.cpp zip, sha256 | `037668d2691ae44e2b29cab19edd6db908eea8c420a8a5117a0b95cceef7b7f5` |
+| Model file | `Qwen3-4B-Q4_K_M.gguf` in `D:/episteme/_installers/models/qwen3-4b-gguf` (Apache 2.0) |
+| Model sha256 | `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5` |
+| Hugging Face revision | `bc640142c66e1fdd12af0bd68f40445458f3869b` |
+
+Check both sha256 values before the first use.
+
+Start command (the file name of `<gguf>` is the model file above):
+
+```bash
+llama-server.exe -m <gguf> --host 127.0.0.1 --port 8080 -c 8192 -t 4 --jinja --no-webui --alias <EPISTEME_HARNESS_MODEL>
+```
+
+- `--alias` sets the name that `/v1/models` lists. It must equal `EPISTEME_HARNESS_MODEL` (default `qwen3-4b`). The harness refuses to start when the name differs.
+- `--jinja` turns on tool calls. `--no-webui` turns off the web page.
+- The model loads in about 3 minutes from the USB disk. Wait until `/v1/models` answers.
+- The server uses about 3 GB of RAM. Stop it when you do not use it. PostgreSQL shares the same 16 GB.
+- The server listens on loopback only. No data leaves the machine.
+
+#### 5.23.2 Settings
+
+All keys are read in `src/episteme/config.py`. Values are in `.env` or in the environment. The table shows the defaults.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `EPISTEME_HARNESS_BASE_URL` | `http://127.0.0.1:8080/v1` | Model server (existing key) |
+| `EPISTEME_HARNESS_MODEL` | `qwen3-4b` | Model name; must equal the server alias |
+| `EPISTEME_HARNESS_MAX_TOOL_CALLS` | 24 | Tool calls per question (existing key) |
+| `EPISTEME_HARNESS_MAX_CANDIDATES` | 8 | Candidates of `resolve_entity` (existing key) |
+| `EPISTEME_HARNESS_REQUEST_TIMEOUT_S` | 300 | Timeout of one model request (existing key) |
+| `EPISTEME_HARNESS_DISABLE_THINKING` | 1 | Send `chat_template_kwargs.enable_thinking=false` with each request (1/0, true/false, yes/no) |
+| `EPISTEME_QA_MAX_DESCRIPTORS` | 3 | Most descriptor UIs in one search |
+| `EPISTEME_QA_MIN_ARTICLES` | 1 | A search with fewer articles gets a hint to drop descriptors |
+| `EPISTEME_QA_TOOL_RESULT_CHARS` | 6000 | Size cap of one tool result shown to the model |
+| `EPISTEME_QA_MAX_REQUESTS` | 12 | Model requests per question |
+| `EPISTEME_QA_QUESTION_TIME_S` | 1200 | Wall clock per question |
+| `EPISTEME_QA_MAX_SUBQUESTIONS` | 4 | Sub-questions in the plan |
+| `EPISTEME_QA_MAX_HOPS` | 5 | Tools named in the plan |
+| `EPISTEME_QA_ANSWER_RETRIES` | 2 | Failed answer checks before the failing statements are removed |
+| `EPISTEME_QA_SUPPORT_MIN_OVERLAP` | 0.5 | Least word overlap of a statement with its cited evidence |
+| `EPISTEME_QA_TRACE_DIR` | `<data root>/_harness/traces` | Folder of the trace files |
+| `EPISTEME_QA_HMAC_KEY` | none | Secret key of `ask`; at least 32 characters; never shown |
+
+Sampling is fixed in `model.py`: temperature 0.0, seed 7. The model sees only the public `episteme_api.*` functions, through the reader role (`EPISTEME_API_READER_PASSWORD`, section 5.19).
+
+Thinking mode: Qwen3 writes hidden reasoning tokens before each answer. On a slow local server this made the first request time out. The default setting turns this mode off. Other servers ignore the field or reject it. Set `EPISTEME_HARNESS_DISABLE_THINKING=0` for a server that rejects it.
+
+Time limits: a model request that takes longer than `EPISTEME_HARNESS_REQUEST_TIMEOUT_S`, or that runs past `EPISTEME_QA_QUESTION_TIME_S`, is cut off. The question then ends with status `limit`. A tool call runs in a worker thread. The thread cannot be stopped. When the wall clock runs out during a tool call, the run ends at once. The call itself stops only at the database statement timeout: 120 s for passage search, 30 s for the other reader calls.
+
+#### 5.23.3 Verify
+
+The verification set is `tests/reference/data/qa_verification.json`: 41 literature questions, 12 drug-fact questions and 8 gap questions. Run one heavy job at a time. Use the `episteme` database. The harness is read-only. Set `EPISTEME_RAW_ROOT=D:/episteme/01_raw` and source `.env` as in section 1.
+
+1. Start the model server (section 5.23.1).
+2. Freeze the facts. The required facts of the drug-fact questions come from the database:
+
+```bash
+uv run python -m episteme.harness.qa build-facts [--set PATH] [--out PATH] [--max-facts N]
+```
+
+   The command writes the set in place unless `--out` is given. It prints the fact count per question and the date. The default is 3 facts per tool, each with a different value. A fact holds the tool, the value, and an example evidence id and text. A statement carries the fact when it holds the value and cites a result of the same tool that states the value (any record). Exit 1: a drug-fact question has no fact. Review the diff and commit the file. Facts change only on purpose.
+3. Run the set:
+
+```bash
+uv run python -m episteme.harness.qa verify [--set PATH] [--out DIR] [--limit N]
+```
+
+   `--limit N` runs the first N questions only. Such a run never passes the gate.
+4. Run the set twice, to measure repeatability:
+
+```bash
+uv run python -m episteme.harness.qa verify --repeat
+```
+
+The stage closes when the gate of the `--repeat` run passes.
+
+Exit codes of `verify`: 0 when the gate passes on a complete run; 1 when it does not; 2 when the model server is not ready, the set cannot be read, `--limit` is less than 1, or the database settings are incomplete.
+
+#### 5.23.4 Read the result
+
+`verify` writes two files to `--out`. The default folder is `<data root>/_harness/verify/<UTC time>`. Both files are saved after every question, so a stopped run leaves a usable result.
+
+- `results.json` has the keys `set`, `run_date`, `rows`, `repeat_rows` (only with `--repeat`), `summary` and `gate`.
+  - Each row has the keys `id` and `kind` of the question, its scores `tools_ok`, `terms_ok`, `facts_carried`, `invented`, `unsupported_removed`, `gaps_honest`, and `status`, `seconds`, `tools_used`, `terms_used`, `run` (1 or 2) and `trace` (the trace file).
+  - `invented` counts the values and ids in the model's last answer, before `finalize` removes statements, that no evidence states: in removed statements (also statements with no citation) and in removed gaps. Values that the model fixed during a retry do not count.
+  - `gaps_honest` reads only the gaps the model wrote. The tool notes that `finalize` adds to the answer do not count.
+  - `summary` has `total_questions`, `completed`, `complete`, `repeat`, `finished`, `by_status`, `tools_terms_ok`, `gaps_honest`, `invented`, `unsupported_removed`, `facts_carried_mean` and `seconds`.
+  - `gate` has six checks and `pass`. `invented_zero`: no invented value in the model's last answer of any question. `gaps_honest_all`: every question. `tools_terms_90`: at least 90 percent of questions have `tools_ok` and `terms_ok` on the same question. `facts_carried_80`: mean of at least 0.8 over the drug-fact questions, and above 0 on each. `no_errors`: no question ends with status `error`. `repeatable_90`: at least 90 percent of questions use the same tools and terms in the second run; it is `null` without `--repeat` and then is not part of `pass`. With `--repeat`, `invented_zero` and `no_errors` cover both runs.
+- `sheet.md` shows each question, its answer and its scores, for the owner's spot check.
+
+Statuses: `answered`, `no_supported_answer`, `limit` (a run limit ended the run; no answer is invented) and `error` (an exception; the gate fails on it).
+
+Trace files hold the full question and answer. They are in `EPISTEME_QA_TRACE_DIR/<date>/`, named `verify-<id>-<time>-<random>.json`. The traces of the second run of `--repeat` are named `verify-<id>-r2-<time>-<random>.json`. The `settings` event of each trace records the model server: the `/v1/models` list and the `build_info` and `model_path` of llama-server `/props`.
+
+#### 5.23.5 `ask` (one question)
+
+```bash
+uv run python -m episteme.harness.qa ask "<question>"
+```
+
+`ask` prints the answer and a short trace summary. It stores no question and no answer text. The stored trace (`ask-<time>-<random>.json`) holds only an HMAC-SHA256 of the question and the tool and check records, with fixed labels in place of free text. Tool result digests and cites that are not evidence ids are HMACs too. `ask` writes no question log. The key is `EPISTEME_QA_HMAC_KEY`. `ask` refuses with exit 2 and one line when the key is not set, when it has fewer than 32 characters, when the question is empty, when the model server is not ready, or when the database settings are incomplete. Exit 1: the run ended with status `limit` or `error`.
+
+The reason: real user questions can hold personal data. They wait for the redaction gate and the hash-chained audit trail (drift log, 2026-12-02).
+
+#### 5.23.6 Troubleshooting
+
+- Many questions end with `limit` (`ModelTimeoutError`) or `error` (`exceed_context_size_error`): the machine is too small for the prompts. Tool results make prompts of 6,000 to 10,000 tokens. On the 4-thread CPU prototype with context 8192 (2026-12-08), 21 of 49 questions timed out and 3 exceeded the context. Start llama-server with a larger `-c` if memory allows, and raise `EPISTEME_HARNESS_REQUEST_TIMEOUT_S`.
+- On Windows, start llama-server with PowerShell `Start-Process` so it does not stop with the shell that started it.
+- `model server not reachable`: the server is not started, or still loading (about 3 minutes). Check `EPISTEME_HARNESS_BASE_URL`.
+- The server lists another model name: restart it with `--alias` equal to `EPISTEME_HARNESS_MODEL`.
+- A question ends with status `limit`: read the `limit` event of its trace. The cause is the request limit, the tool-call limit, the wall clock or the timeout of one model request.
+- A tool note that starts with `tool error:` is a database error. The run goes on; the answer must state it as a gap.
+- llama-server keeps generating after the client timeout or the wall clock cuts off a request. The next question waits until the server is free. A long gap between two questions in `verify` can have this cause.
+- The command can wait at its end. A tool call that outlived the wall clock still runs in its worker thread. Closing the database connection waits until that call ends, at the latest at the database statement timeout.
+
 ---
 
 ## 8. Ops cadence
@@ -2638,3 +2766,4 @@ Upstream cadence per source is in `docs/12-source-inventory.md`. Suggested rhyth
 | v14 | 2026-12-01 | Section 5.21.10: migration 0022 (probe fence, `probe_chunk`, 28 limits) in the order of steps, in how the search runs and in the key table; section 2.3 table row for 0022 |
 | v15 | 2026-12-02 | Relaxed go-live gate (owner decision): section 5.21.7 gate p90 under 30 s and maximum under 60 s, the `gate` keys of `results.json`; section 5.21.10 migration 0023 (`passage_time_budget_ms` 45 s, `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` 60 s, 29 limits); section 2.3 table row for 0023 |
 | v16 | 2026-12-02 | Accepted service level up to 120 s (owner decision): section 5.21.7 gate p90 under 60 s and maximum under 120 s, new `gate` keys; section 5.21.10 defaults 110000 ms and 120 s, the sync applies the budget (no migration) |
+| v17 | 2026-12-02 | Section 5.23: question-answering harness (llama.cpp and Qwen3-4B install with checksums, server command, settings, `build-facts`, `verify`, `verify --repeat`, `results.json` and `sheet.md`, `ask` and its HMAC rule); section 1.2 keys |

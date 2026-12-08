@@ -1,0 +1,596 @@
+"""The typed answer of the question-answering harness and its post-answer checks (spec 5.4).
+
+The model returns an ``Answer``: statements with the evidence ids they cite, the gaps,
+and a status. ``check_answer`` runs the deterministic checks and returns retry messages
+for the model (empty = pass). ``finalize`` runs after the last retry: it removes the
+statements that still fail, adds the gaps the answer must carry, attaches the provenance
+and confidence basis of the cited evidence, and renders the text. No model call.
+
+Checks per statement:
+
+1. it cites at least one id, and every id is in the evidence store of this run (an id
+   that differs only in case resolves when exactly one store id matches); an id written
+   in its text is also in its cites;
+2. every number, date and id in it is stated by its cited evidence (its id without a
+   final ``#<n>``, its text, and the provenance fields in ``STATING_FIELDS``) or by the
+   question: the ``check.py`` scanner, plus decimals and single digits with a unit or
+   ``n =`` (ruling R9) and bare MeSH descriptor UIs. A statement with no known cited
+   evidence is scanned against the question only, so its values still count;
+3. it has at least 2 content words, and they overlap the text of its cited evidence by
+   at least ``min_overlap``; a negation in it is also in the cited evidence;
+4. each cited evidence item has a provenance and a ``confidence_basis``.
+
+Checks of the whole answer: every number, date and id of a gap the model wrote is stated
+by the question, a tool note or any evidence of the store (the same scan); every gap note
+of the store is covered by the model's gaps that pass; the status ``no_supported_answer``
+has no statements.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from pydantic import BaseModel, field_validator
+
+from episteme.harness.check import _scan, _stated
+from episteme.harness.qa.evidence import GAP_PREFIXES, Evidence, EvidenceStore
+
+# The harness's gap when ``finalize`` removes a statement (a GAP_PREFIXES entry).
+REMOVED_GAP = "a statement was removed: not supported by the sources"
+
+_PREFIX = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$", re.DOTALL)
+_ID_START = r"[A-Za-z_][A-Za-z0-9_]*\s*:"
+# Split at a comma or semicolon that an id prefix (``word:``) or a bare ``PMC<n>``
+# follows, or at a space that an id prefix follows. A record key that holds a comma (a
+# multi-value key of the regulatory loader) stays whole.
+_SPLIT = re.compile(
+    rf"[,;](?=[\s\[\](){{}}'\"`]*(?:{_ID_START}|PMC\d))|\s+(?=[\[({{'\"`]*{_ID_START})"
+)
+_BARE_PMC = re.compile(r"^PMC\d+$", re.IGNORECASE)
+# A passage ordinal or a claim counter at the end of an id (``#3``): not a stated value.
+_ORD = re.compile(r"#\d+$")
+# The provenance fields that state values (identity, release, year). Scores, ranks and
+# passage ordinals are not stated values: ``ord: 42`` must not let "42 adults" pass.
+STATING_FIELDS: tuple[str, ...] = (
+    "record_key",
+    "release",
+    "value",
+    "article_id",
+    "pmid",
+    "pmcid",
+    "doi",
+    "year",
+    "descriptor_ui",
+)
+# Id prefixes that a statement text may hold (``pmcid:PMC1``, ``trials:NCT…``). The
+# prefixes of the store ids of the run are added at check time.
+ID_PREFIXES: tuple[str, ...] = (
+    "pmid",
+    "pmcid",
+    "doi",
+    "mesh",
+    "translate_question",
+    "search_passages",
+    "literature_by_terms",
+    "literature_by_substance",
+    "resolve_entity",
+    "approval_status",
+    "safety_actions",
+    "current_label",
+    "label_section_text",
+    "label_changes",
+    "trials",
+    "faers_counts",
+)
+_TEXT_ID = re.compile(r"(?<![\w:/.#-])([A-Za-z_][A-Za-z0-9_]*):([^\s\[\](),;]+)")
+_TEXT_PMC = re.compile(r"(?<![\w:/.#-])PMC\d+(?![\w#])")
+_DESCRIPTOR_UI = re.compile(r"(?<![\w:/.#-])[DC]\d{6,9}(?![\w#])")
+# Controller ruling R9: a decimal is always an exact value; a single digit is one when a
+# unit or percent follows it or ``n =`` comes before it. A plain count ("3 studies") is
+# not checked.
+_DECIMAL = re.compile(r"(?<![\w.])\d+\.\d+(?!\w|\.\d)")
+_UNIT_DIGIT = re.compile(
+    r"(?<![\w.,])(\d)\s?(?:mg|mcg|µg|μg|g|kg|ml|mL|l|L|mmol|µmol|μmol|%|h|hours?|days?"
+    r"|weeks?|months?|years?|IU|U)(?![A-Za-z])"
+)
+_N_DIGIT = re.compile(r"\bn\s*=\s*(\d)(?![\d.])", re.IGNORECASE)
+_HAY_DIGIT = re.compile(r"(?<![\d.])\d(?!\d|\.\d)")
+_NEGATION = re.compile(r"\b(?:no|not|nor|without|never|none|cannot)\b|n't\b")
+_STRIP = " \t\r\n[](){}'\"`"
+_WORD = re.compile(r"[a-z]+")
+_TOKEN = re.compile(r"[a-z0-9]+")
+_SIBILANT_ES = ("ses", "xes", "zes", "ches", "shes")
+_SIS_PLURAL = ("yses", "eses", "noses")  # analyses -> analysis, diagnoses -> diagnosis
+_STOP = frozenset(
+    """
+    a about above after again against all also am an and any are as at be because been
+    before being below between both but by can could did do does doing down during each
+    few for from further had has have having he her here hers him his how i if in into is
+    it its itself just may me might more most must my of off on once only or other our
+    ours out over own per same she should so some such than that the their theirs them
+    then there these they this those through to too under until up upon us very was we
+    were what when where which while who whom why will with within would you your
+    """.split()
+)
+_EXCERPT_CHARS = 40
+# Singular words that end like a plural. A suffix rule (-as, -ens) would also catch
+# medical plurals (edemas, carcinomas, specimens), so these are listed.
+_KEEP = frozenset({"bias", "lens", "atlas", "alias", "pancreas", "canvas"})
+
+
+def parse_cites(raw: list[str]) -> list[str]:
+    """The evidence ids of ``raw``, one by one, each once, in order.
+
+    One entry may hold several ids (``"[pmcid:A, pmcid:B]"``, ``"pmcid:A pmcid:B"``). It
+    is split at each comma or semicolon that an id prefix (``word:``) or a bare ``PMC<n>``
+    follows, and at each space that an id prefix follows, so a record key that holds a
+    comma stays whole. Brackets, quotes and spaces around each id are removed. The prefix
+    before the first colon is lower-cased and the space around that colon is removed; the
+    rest of the id keeps its case. A bare ``PMC<n>`` becomes ``pmcid:PMC<n>``."""
+    out: list[str] = []
+    for entry in raw:
+        for part in _SPLIT.split(entry or ""):
+            token = part.strip(_STRIP)
+            if not token:
+                continue
+            m = _PREFIX.match(token)
+            if m:
+                token = f"{m.group(1).lower()}:{m.group(2).strip()}"
+            elif _BARE_PMC.match(token):
+                token = f"pmcid:{token.upper()}"
+            if token not in out:
+                out.append(token)
+    return out
+
+
+class Statement(BaseModel):
+    text: str
+    cites: list[str]
+
+    @field_validator("cites", mode="before")
+    @classmethod
+    def _parse(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            value = [value]
+        if isinstance(value, list) and all(isinstance(v, str) for v in value):
+            return parse_cites(value)
+        return value
+
+
+class Answer(BaseModel):
+    statements: list[Statement]
+    gaps: list[str]
+    status: Literal["answered", "no_supported_answer"]
+
+
+@dataclass
+class StatementFinding:
+    index: int  # 1-based, as the retry message names it
+    problems: list[str]
+
+
+@dataclass
+class FinalAnswer:
+    """The answer after ``finalize``. ``gaps`` holds the model's own gaps that passed the
+    value scan, then ``gaps_added`` (the tool notes the model left out, and
+    ``REMOVED_GAP``). ``gaps_removed`` holds the model's gaps that failed the value scan
+    (``index``, ``text``, ``problems``)."""
+
+    statements: list[dict[str, Any]]
+    removed: list[dict[str, Any]]
+    gaps: list[str]
+    status: str
+    text: str = field(default="")
+    gaps_added: list[str] = field(default_factory=list)
+    gaps_removed: list[dict[str, Any]] = field(default_factory=list)
+
+    def model_gaps(self) -> list[str]:
+        """The gaps the model wrote and that ``finalize`` kept."""
+        return [g for g in self.gaps if g not in self.gaps_added]
+
+
+# -- word handling -------------------------------------------------------------------
+def _undouble(w: str) -> str:
+    """``stopp`` -> ``stop``, ``add`` stays; a double l, s or z stays (``fall``)."""
+    if len(w) > 3 and w[-1] == w[-2] and w[-1] not in "aeioulsz":
+        return w[:-1]
+    return w
+
+
+def _stem(word: str) -> str:
+    """Simple suffix stemming, deterministic. A word of 3 letters or less, and a word that
+    ends in ``us``, ``is`` or ``ss`` (``virus``, ``analysis``, ``class``), or is in
+    ``_KEEP`` (``bias``, ``lens``), stays. Else the
+    first rule that fits:
+
+    * ``yses``/``eses``/``noses`` -> ``-sis`` (``analyses`` -> ``analysis``);
+    * ``ies`` -> ``y``;
+    * ``ing`` (stem of 3 letters or more), then a final double consonant is undoubled;
+    * ``ed`` (stem of 3 letters or more; not ``-eed``, so ``bleed`` and ``exceed`` stay),
+      then the same undoubling (``added`` -> ``add``);
+    * ``es`` after s, x, z, ch, sh (``viruses`` -> ``virus``);
+    * ``s``.
+
+    Then a final ``e`` goes (stem of more than 3 letters), so that ``reduce``,
+    ``reduces``, ``reduced`` and ``reducing`` all give ``reduc``."""
+    w = word
+    if len(w) <= 3 or w.endswith(("us", "is", "ss")) or w in _KEEP:
+        return w
+    if w.endswith(_SIS_PLURAL):
+        return w[:-2] + "is"
+    if w.endswith("ies") and len(w) > 4:
+        w = w[:-3] + "y"
+    elif w.endswith("ing") and len(w) - 3 >= 3:
+        w = _undouble(w[:-3])
+    elif w.endswith("ed") and not w.endswith("eed") and len(w) - 2 >= 3:
+        w = _undouble(w[:-2])
+    elif w.endswith(_SIBILANT_ES) and len(w) > 4:
+        w = w[:-2]
+    elif w.endswith("s"):
+        w = w[:-1]
+    if w.endswith("e") and len(w) > 3:
+        w = w[:-1]
+    return w
+
+
+def _content_words(text: str) -> set[str]:
+    return {_stem(w) for w in _WORD.findall(text.lower()) if w not in _STOP and len(w) > 1}
+
+
+def _key_words(text: str) -> set[str]:
+    """Content words and numbers, for the gap match."""
+    return {_stem(w) for w in _TOKEN.findall(text.lower()) if w not in _STOP}
+
+
+def _negated(text: str) -> bool:
+    return bool(_NEGATION.search(text.lower()))
+
+
+def _excerpt(text: str) -> str:
+    flat = " ".join(text.split())
+    if len(flat) <= _EXCERPT_CHARS:
+        return flat
+    return flat[:_EXCERPT_CHARS].rstrip() + "…"
+
+
+# -- evidence of a statement ---------------------------------------------------------
+def _flat_values(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _flat_values(v)]
+    if isinstance(value, (list, tuple, set)):
+        return [s for v in value for s in _flat_values(v)]
+    return [str(value)]
+
+
+def _has_provenance(e: Evidence) -> bool:
+    return bool(_flat_values(e.provenance))
+
+
+def _resolve(eid: str, store: EvidenceStore) -> Evidence | None:
+    """The evidence of ``eid``; when there is none, the evidence of the one store id that
+    equals ``eid`` but for case (none when no id or several ids match)."""
+    e = store.get(eid)
+    if e is not None:
+        return e
+    folded = eid.lower()
+    matches = [i for i in store.ids() if i.lower() == folded]
+    return store.get(matches[0]) if len(matches) == 1 else None
+
+
+def _cited(statement: Statement, store: EvidenceStore) -> tuple[list[Evidence], list[str]]:
+    """The cited evidence found in the store and the ids not found."""
+    found: list[Evidence] = []
+    unknown: list[str] = []
+    for eid in statement.cites:
+        e = _resolve(eid, store)
+        if e is None:
+            unknown.append(eid)
+        elif e not in found:
+            found.append(e)
+    return found, unknown
+
+
+def _id_prefixes(store: EvidenceStore) -> set[str]:
+    return set(ID_PREFIXES) | {i.split(":", 1)[0].lower() for i in store.ids() if ":" in i}
+
+
+def _blank_known(text: str, known: list[str]) -> tuple[str, list[tuple[int, int]]]:
+    """``text`` with each id of ``known`` (longest first, any case, as a whole token)
+    blanked out, and the blanked spans. A key that holds a comma or a space stays whole
+    this way, which the token scan cannot do."""
+    spans: list[tuple[int, int]] = []
+    for eid in sorted(set(known), key=len, reverse=True):
+        pat = re.compile(rf"(?<![\w:/.#-]){re.escape(eid)}(?![\w#/-]|\.\w)", re.IGNORECASE)
+        for m in pat.finditer(text):
+            spans.append((m.start(), m.end()))
+        text = pat.sub(lambda m: " " * len(m.group(0)), text)
+    return text, spans
+
+
+def _written_ids(
+    text: str, prefixes: set[str], known: tuple[str, ...] | list[str] = ()
+) -> tuple[list[str], str]:
+    """The ids written in ``text`` (``prefix:value`` with a known prefix, or a bare
+    ``PMC<n>``) that are not in ``known``, and the text with all of them (and the ``known``
+    ids) blanked out, so the value scan and the overlap do not read them."""
+    ids: list[str] = []
+    text, spans = _blank_known(text, list(known))
+    for m in _TEXT_ID.finditer(text):
+        if m.group(1).lower() not in prefixes:
+            continue
+        value = m.group(2).rstrip(".:'\"`")
+        if not value:
+            continue
+        ids.append(f"{m.group(1).lower()}:{value}")
+        spans.append((m.start(), m.start() + len(m.group(1)) + 1 + len(value)))
+    for m in _TEXT_PMC.finditer(text):
+        if any(a <= m.start() < b for a, b in spans):
+            continue
+        ids.append(f"pmcid:{m.group(0)}")
+        spans.append((m.start(), m.end()))
+    chars = list(text)
+    for a, b in spans:
+        chars[a:b] = " " * (b - a)
+    return ids, "".join(chars)
+
+
+def _hay(evidence: list[Evidence], question: str) -> str:
+    """What states values for a statement: the question, and per cited evidence its id
+    without a final ``#<n>``, its text and the ``STATING_FIELDS`` of its provenance."""
+    hay = [question]
+    for e in evidence:
+        prov = e.provenance or {}
+        hay.extend(
+            (_ORD.sub("", e.id), e.text, *_flat_values([prov.get(k) for k in STATING_FIELDS]))
+        )
+    return "\n".join(hay)
+
+
+def _unstated(text: str, hay: str) -> list[str]:
+    """The numbers, dates and ids of ``text`` that ``hay`` does not state: the tokens of
+    the ``check.py`` scanner, decimals, single digits with a unit or ``n =`` (ruling R9),
+    and bare MeSH descriptor UIs."""
+    stated = _stated(hay)
+    found: list[tuple[int, str, bool]] = []
+    for _, key, written, start, _ in _scan(text):
+        if key[0] == "dates":
+            ok = any(("date", d) in stated for d in key[1])
+        else:
+            ok = key in stated
+        found.append((start, written, ok))
+    decimals = set(_DECIMAL.findall(hay))
+    for m in _DECIMAL.finditer(text):
+        found.append((m.start(), m.group(0), m.group(0) in decimals))
+    digits = set(_HAY_DIGIT.findall(hay))
+    for pat in (_UNIT_DIGIT, _N_DIGIT):
+        for m in pat.finditer(text):
+            found.append((m.start(1), m.group(1), m.group(1) in digits))
+    uis = set(_DESCRIPTOR_UI.findall(hay))
+    for m in _DESCRIPTOR_UI.finditer(text):
+        found.append((m.start(), m.group(0), m.group(0) in uis))
+    out: list[str] = []
+    for _, written, ok in sorted(found):
+        if not ok and written not in out:
+            out.append(written)
+    return out
+
+
+def _support_words(evidence: list[Evidence]) -> set[str]:
+    words: set[str] = set()
+    for e in evidence:
+        words |= _content_words(e.text)
+    return words
+
+
+def _problems(
+    statement: Statement, store: EvidenceStore, question: str, min_overlap: float
+) -> list[str]:
+    evidence, unknown = _cited(statement, store)
+    problems = [
+        f"unknown id {eid}; cite only ids exactly as the tool results give them" for eid in unknown
+    ]
+    if not statement.cites:
+        problems.append("no citation; cite at least one id from the tool results")
+    known = [*statement.cites, *(e.id for e in evidence)]
+    # A passage suffix (``#<ord>``) does not matter here, in either direction.
+    cited = {_ORD.sub("", c).lower() for c in known}
+    written, text = _written_ids(statement.text, _id_prefixes(store), known)
+    for wid in dict.fromkeys(written):
+        if _ORD.sub("", wid).lower() not in cited:
+            problems.append(f"id {wid} is written in the text but not cited; cite it or remove it")
+    # With no known cited evidence the hay is the question only: the values still count.
+    for value in _unstated(text, _hay(evidence, question)):
+        problems.append(
+            f"value {value} is not stated by the cited evidence; "
+            "write only values that the cited result states"
+        )
+    if not evidence:
+        return problems
+    words = _content_words(text)
+    if len(words) < 2:
+        problems.append(
+            "too short to check support (fewer than 2 content words); write a full statement"
+        )
+    else:
+        support = _support_words(evidence)
+        overlap = len(words & support) / len(words)
+        if overlap < min_overlap:
+            problems.append(
+                f"not supported by the cited evidence (word overlap {overlap:.2f}, "
+                f"needs {min_overlap:.2f}); keep to what the cited result says"
+            )
+    if _negated(text) and not any(_negated(e.text) for e in evidence):
+        problems.append("the negation is not in the cited evidence; keep to what it says")
+    for e in evidence:
+        if not _has_provenance(e):
+            problems.append(f"cited {e.id} has no provenance; cite another result")
+        elif not e.confidence_basis:
+            problems.append(f"cited {e.id} has no confidence basis; cite another result")
+    return problems
+
+
+def statement_findings(
+    answer: Answer, store: EvidenceStore, question: str, min_overlap: float
+) -> list[StatementFinding]:
+    """The problems of each statement that fails a check (statements that pass are not
+    listed)."""
+    out: list[StatementFinding] = []
+    for i, statement in enumerate(answer.statements, start=1):
+        problems = _problems(statement, store, question, min_overlap)
+        if problems:
+            out.append(StatementFinding(i, problems))
+    return out
+
+
+# -- answer level --------------------------------------------------------------------
+def gap_covered(note: str, gaps: list[str]) -> bool:
+    """True when one entry of ``gaps`` holds ``note`` itself or all its key words after
+    the prefix (all key words of the note when nothing follows the prefix)."""
+    flat = " ".join(note.lower().split())
+    if any(flat in " ".join(g.lower().split()) for g in gaps):
+        return True
+    stripped = note.strip()
+    prefix = next((p for p in GAP_PREFIXES if stripped.startswith(p)), "")
+    keys = _key_words(stripped[len(prefix) :]) or _key_words(stripped)
+    return bool(keys) and any(keys <= _key_words(g) for g in gaps)
+
+
+def _missing_gaps(gaps: list[str], store: EvidenceStore) -> list[str]:
+    return [n for n in store.gap_notes() if not gap_covered(n, gaps)]
+
+
+def _gap_hay(store: EvidenceStore, question: str) -> str:
+    """What states values for a gap the model wrote: the question, every tool note, and
+    every evidence item of the store (its id, text and ``STATING_FIELDS``)."""
+    evidence = [e for i in sorted(store.ids()) if (e := store.get(i)) is not None]
+    return "\n".join([_hay(evidence, question), *(note for _, note in store.notes())])
+
+
+def gap_findings(answer: Answer, store: EvidenceStore, question: str) -> list[StatementFinding]:
+    """The gaps of ``answer`` (1-based) with a number, date or id that no tool note, no
+    evidence of the store and not the question states."""
+    if not answer.gaps:
+        return []
+    hay = _gap_hay(store, question)
+    out: list[StatementFinding] = []
+    for i, gap in enumerate(answer.gaps, start=1):
+        values = _unstated(gap, hay)
+        if values:
+            out.append(
+                StatementFinding(
+                    i,
+                    [
+                        f"value {v} is not stated by the tool results or the question; "
+                        "copy the tool note as written"
+                        for v in values
+                    ],
+                )
+            )
+    return out
+
+
+def _passing_gaps(answer: Answer, failing: set[int]) -> list[str]:
+    return [g for i, g in enumerate(answer.gaps, start=1) if i not in failing]
+
+
+def check_answer(
+    answer: Answer, store: EvidenceStore, question: str, min_overlap: float
+) -> list[str]:
+    """The retry messages for ``answer``; empty when it passes every check."""
+    messages = [
+        f'statement {f.index} ("{_excerpt(answer.statements[f.index - 1].text)}"): '
+        + "; ".join(f.problems)
+        for f in statement_findings(answer, store, question, min_overlap)
+    ]
+    bad_gaps = gap_findings(answer, store, question)
+    messages += [
+        f'gap {f.index} ("{_excerpt(answer.gaps[f.index - 1])}"): ' + "; ".join(f.problems)
+        for f in bad_gaps
+    ]
+    passing = _passing_gaps(answer, {f.index for f in bad_gaps})
+    messages += [
+        f"gaps: the tool note {note!r} is missing; list it in gaps"
+        for note in _missing_gaps(passing, store)
+    ]
+    if answer.status == "no_supported_answer" and answer.statements:
+        messages.append(
+            "status: no_supported_answer must have no statements; "
+            "use status answered or remove the statements"
+        )
+    return messages
+
+
+# -- final answer --------------------------------------------------------------------
+def finalize(
+    answer: Answer, store: EvidenceStore, question: str, min_overlap: float
+) -> FinalAnswer:
+    """The answer after the checks: failing statements removed (with the gap
+    ``REMOVED_GAP``), the model's gaps with an unstated value removed, gap notes the
+    model's remaining gaps do not cover added as written (``gaps_added``), provenance,
+    confidence basis and the source tool and text of each cited item attached. The
+    status is ``answered`` when a statement remains."""
+    failing = {
+        f.index: f.problems for f in statement_findings(answer, store, question, min_overlap)
+    }
+    kept: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+    for i, statement in enumerate(answer.statements, start=1):
+        if i in failing:
+            removed.append(
+                {
+                    "index": i,
+                    "text": statement.text,
+                    "cites": list(statement.cites),
+                    "problems": failing[i],
+                }
+            )
+            continue
+        evidence, _ = _cited(statement, store)
+        kept.append(
+            {
+                "text": statement.text,
+                "cites": [e.id for e in evidence],
+                "provenance": [{**e.provenance, "id": e.id} for e in evidence],
+                "confidence_basis": [e.confidence_basis for e in evidence],
+                "evidence": [{"id": e.id, "tool": e.source_tool, "text": e.text} for e in evidence],
+            }
+        )
+    bad_gaps = {f.index: f.problems for f in gap_findings(answer, store, question)}
+    own = _passing_gaps(answer, set(bad_gaps))
+    gaps_removed = [
+        {"index": i, "text": answer.gaps[i - 1], "problems": problems}
+        for i, problems in sorted(bad_gaps.items())
+    ]
+    added = _missing_gaps(own, store)
+    if removed and REMOVED_GAP not in own + added:
+        added.append(REMOVED_GAP)
+    status = "answered" if kept else "no_supported_answer"
+    final = FinalAnswer(
+        statements=kept,
+        removed=removed,
+        gaps=own + added,
+        status=status,
+        gaps_added=added,
+        gaps_removed=gaps_removed,
+    )
+    final.text = render(final)
+    return final
+
+
+def render(final: FinalAnswer) -> str:
+    """The answer as text: numbered statements with their ids in brackets, then the
+    gaps."""
+    if final.statements:
+        lines = [
+            f"{i}. {s['text']} [{', '.join(s['cites'])}]"
+            for i, s in enumerate(final.statements, start=1)
+        ]
+    else:
+        lines = ["No supported answer."]
+    if final.gaps:
+        lines += ["", "Gaps:", *(f"- {g}" for g in final.gaps)]
+    return "\n".join(lines)

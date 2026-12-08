@@ -267,3 +267,108 @@ def test_search_scan_is_a_result_limit_family(clean_settings):
     assert cfg.api_result_limits()["search_scan"] == (5000, 5000)
     clean_settings.setenv("EPISTEME_API_LIMIT_SEARCH_SCAN", "100,100")
     assert cfg.api_result_limits()["search_scan"] == (100, 100)
+
+
+QA_DEFAULTS = {
+    "harness_model": "qwen3-4b",
+    "qa_max_descriptors": 3,
+    "qa_min_articles": 1,
+    "qa_tool_result_chars": 6000,
+    "qa_max_requests": 12,
+    "qa_question_time_s": 1200,
+    "qa_max_subquestions": 4,
+    "qa_max_hops": 5,
+    "qa_answer_retries": 2,
+    "qa_support_min_overlap": 0.5,
+    "qa_hmac_key": None,
+}
+QA_ENV = {
+    "harness_model": "EPISTEME_HARNESS_MODEL",
+    "qa_max_descriptors": "EPISTEME_QA_MAX_DESCRIPTORS",
+    "qa_min_articles": "EPISTEME_QA_MIN_ARTICLES",
+    "qa_tool_result_chars": "EPISTEME_QA_TOOL_RESULT_CHARS",
+    "qa_max_requests": "EPISTEME_QA_MAX_REQUESTS",
+    "qa_question_time_s": "EPISTEME_QA_QUESTION_TIME_S",
+    "qa_max_subquestions": "EPISTEME_QA_MAX_SUBQUESTIONS",
+    "qa_max_hops": "EPISTEME_QA_MAX_HOPS",
+    "qa_answer_retries": "EPISTEME_QA_ANSWER_RETRIES",
+    "qa_support_min_overlap": "EPISTEME_QA_SUPPORT_MIN_OVERLAP",
+    "qa_hmac_key": "EPISTEME_QA_HMAC_KEY",
+}
+
+
+def _clear_qa_env(mp):
+    for key in [*QA_ENV.values(), "EPISTEME_QA_TRACE_DIR", "EPISTEME_DATA_ROOT"]:
+        mp.delenv(key, raising=False)
+    cfg.get_settings.cache_clear()
+
+
+def test_qa_settings_defaults(clean_settings):
+    _clear_qa_env(clean_settings)
+    s = cfg.get_settings()
+    for name, want in QA_DEFAULTS.items():
+        assert getattr(s, name) == want, name
+    assert s.qa_trace_dir == cfg.Path(".") / "_harness" / "traces"
+
+
+def test_qa_settings_env_overrides(clean_settings, tmp_path):
+    _clear_qa_env(clean_settings)
+    values = {
+        "EPISTEME_HARNESS_MODEL": "other-model",
+        "EPISTEME_QA_MAX_DESCRIPTORS": "5",
+        "EPISTEME_QA_MIN_ARTICLES": "2",
+        "EPISTEME_QA_TOOL_RESULT_CHARS": "100",
+        "EPISTEME_QA_MAX_REQUESTS": "7",
+        "EPISTEME_QA_QUESTION_TIME_S": "30",
+        "EPISTEME_QA_MAX_SUBQUESTIONS": "2",
+        "EPISTEME_QA_MAX_HOPS": "9",
+        "EPISTEME_QA_ANSWER_RETRIES": "0",
+        "EPISTEME_QA_SUPPORT_MIN_OVERLAP": "1",
+        "EPISTEME_QA_HMAC_KEY": "k-secret",
+        "EPISTEME_QA_TRACE_DIR": str(tmp_path / "tr"),
+    }
+    for k, v in values.items():
+        clean_settings.setenv(k, v)
+    s = cfg.get_settings()
+    assert s.harness_model == "other-model"
+    assert (s.qa_max_descriptors, s.qa_min_articles, s.qa_tool_result_chars) == (5, 2, 100)
+    assert (s.qa_max_requests, s.qa_question_time_s, s.qa_max_subquestions) == (7, 30, 2)
+    assert (s.qa_max_hops, s.qa_answer_retries, s.qa_support_min_overlap) == (9, 0, 1.0)
+    assert s.qa_hmac_key == "k-secret"
+    assert "k-secret" not in repr(s)
+    assert s.qa_trace_dir == tmp_path / "tr"
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-1"])
+def test_qa_int_settings_bad_value_uses_default(clean_settings, caplog, bad):
+    _clear_qa_env(clean_settings)
+    for name in QA_ENV:
+        if QA_DEFAULTS[name].__class__ is int and name != "qa_answer_retries":
+            clean_settings.setenv(QA_ENV[name], bad)
+    s = cfg.get_settings()
+    for name, want in QA_DEFAULTS.items():
+        if want.__class__ is int and name != "qa_answer_retries":
+            assert getattr(s, name) == want, name
+    assert "using" in caplog.text
+
+
+@pytest.mark.parametrize("bad", ["0", "1.5", "-0.2", "abc", "nan"])
+def test_qa_support_min_overlap_out_of_range_uses_default(clean_settings, caplog, bad):
+    _clear_qa_env(clean_settings)
+    clean_settings.setenv("EPISTEME_QA_SUPPORT_MIN_OVERLAP", bad)
+    assert cfg.get_settings().qa_support_min_overlap == 0.5
+    assert "EPISTEME_QA_SUPPORT_MIN_OVERLAP" in caplog.text
+
+
+def test_qa_answer_retries_zero_ok_negative_default(clean_settings):
+    _clear_qa_env(clean_settings)
+    clean_settings.setenv("EPISTEME_QA_ANSWER_RETRIES", "-1")
+    assert cfg.get_settings().qa_answer_retries == 2
+
+
+def test_env_example_names_every_qa_key():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
+    for key in [*QA_ENV.values(), "EPISTEME_QA_TRACE_DIR"]:
+        assert key in text, key

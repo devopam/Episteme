@@ -596,6 +596,14 @@ def test_log_file_name_uses_the_utc_date(tmp_path):
     assert line["ts"] == "2026-11-24T21:30:00+00:00"
 
 
+def test_no_log_dir_writes_no_log(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    svc = qm.QuestionService(FakeDB(_EXACT), None)
+    out = svc.translate_question("SJS")
+    assert out["terms"]
+    assert not any(p.is_file() for p in tmp_path.rglob("*"))
+
+
 class NotesDB(FakeDB):
     """search_terms and literature_by_mesh give the rows set on the instance."""
 

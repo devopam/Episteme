@@ -19,7 +19,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 FAKE_MCPG = r"""#!/usr/bin/env bash
 for v in MCPG_DATABASE_URL MCPG_SECONDARY_DATABASE_URLS MCPG_ALLOW_ALTER_SYSTEM \
-         MCPG_ALTER_SYSTEM_ALLOWLIST MCPG_ACCESS_MODE MCPG_ALLOW_DDL MCPG_TRANSPORT; do
+         MCPG_ALTER_SYSTEM_ALLOWLIST MCPG_ACCESS_MODE MCPG_ALLOW_DDL MCPG_TRANSPORT \
+         MCPG_ALLOWED_FUNCTIONS; do
     echo "$v=${!v-<unset>}"
 done
 """
@@ -182,6 +183,7 @@ def test_launcher_reader_profile_env(tmp_path):
             "MCPG_ACCESS_MODE": "unrestricted",
             "MCPG_ALLOW_DDL": "true",
             "MCPG_ALLOW_ALTER_SYSTEM": "true",
+            "MCPG_ALLOWED_FUNCTIONS": "public.*",
             **INHERITED,
         },
     )
@@ -196,7 +198,16 @@ def test_launcher_reader_profile_env(tmp_path):
     assert v["MCPG_ALLOW_DDL"] == "false"
     assert v["MCPG_ALLOW_ALTER_SYSTEM"] == "false"
     assert v["MCPG_TRANSPORT"] == "stdio"
+    assert v["MCPG_ALLOWED_FUNCTIONS"] == "episteme_api.*"  # also replaces the inherited value
     assert "sys-admin-pw" not in r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("args", [["episteme"], ["episteme", "--admin"]])
+def test_other_modes_do_not_export_allowed_functions(tmp_path, args):
+    env = {"EPISTEME_SYS_ADMIN_PASSWORD": "pw", "POSTGRES_SUPERUSER_PASSWORD": "pw"}
+    r = _run(tmp_path, args, env)
+    assert r.returncode == 0, r.stderr
+    assert _vars(r.stdout)["MCPG_ALLOWED_FUNCTIONS"] == "<unset>"
 
 
 def test_launcher_reader_on_episteme_test(tmp_path):

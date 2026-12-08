@@ -16,7 +16,9 @@ classifiers = [
 dependencies = [
     "mcp>=2.3.0",
     "numpy>=2.2.6",
+    "openai==3.54.0 ; python_full_version >= '3.11'",
     "psutil>=7.0.0",
+    "pydantic-ai-slim[openai]==2.69.0 ; python_full_version >= '3.11'",
     "python-dotenv>=1.2.4",
     "tqdm>=4.70.1",
 ]
@@ -85,6 +87,7 @@ testpaths = ["tests"]
 markers = [
     "pg: test requires a PostgreSQL database (skipped unless TEST_PG_DSN is set)",
     "slow: test is slow (model downloads, large fixtures)",
+    "live: test needs the local model server (skipped unless it serves the configured model)",
 ]
 
 # uv-native dev toolchain (PEP 735). `uv run <tool>` syncs this group by

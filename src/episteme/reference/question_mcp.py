@@ -161,11 +161,9 @@ class ReaderDB:
         transaction after ``SET LOCAL statement_timeout``."""
         import psycopg
         from psycopg import sql
-        from psycopg.rows import dict_row
 
         with self._lock:
-            if self._conn is None or self._conn.closed:
-                self._conn = psycopg.connect(self._conninfo, autocommit=True, row_factory=dict_row)
+            self._connect()
             try:
                 if statement_timeout_s is None:
                     with self._conn.cursor() as cur:
@@ -178,6 +176,29 @@ class ReaderDB:
                     cur.execute(timeout)
                     cur.execute(query, params)
                     return list(cur.fetchall())
+            except psycopg.OperationalError:
+                self._close_conn()
+                raise
+
+    def _connect(self) -> None:
+        """Open the connection when there is none (the caller holds the lock)."""
+        import psycopg
+        from psycopg.rows import dict_row
+
+        if self._conn is None or self._conn.closed:
+            self._conn = psycopg.connect(self._conninfo, autocommit=True, row_factory=dict_row)
+
+    def call_public(self, function: str, *args: object) -> list[tuple]:
+        """The tuple rows of ``episteme_api.<function>(*args)`` (``_api.call_public``), under
+        the same lock and on the same connection as the other calls."""
+        import psycopg
+
+        from episteme.reference import _api
+
+        with self._lock:
+            self._connect()
+            try:
+                return _api.call_public(self._conn, function, *args)
             except psycopg.OperationalError:
                 self._close_conn()
                 raise
@@ -378,12 +399,13 @@ def _plain(row: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
 
 
 class QuestionService:
-    """The tool logic, free of the MCP transport (tests drive it with fakes)."""
+    """The tool logic, free of the MCP transport (tests drive it with fakes). ``log_dir``
+    takes the question log; ``None`` keeps no log (the ``ask`` mode of the QA harness)."""
 
     def __init__(
         self,
         db: QuestionDB,
-        log_dir: Path,
+        log_dir: Path | None,
         *,
         encoder_factory: Callable[[], Any] = _default_encoder,
         model_revision: Callable[[], str] = _default_doc_revision,
@@ -395,7 +417,7 @@ class QuestionService:
         limits: Callable[[], dict[str, tuple[int, int]]] = config.api_result_limits,
     ) -> None:
         self._db = db
-        self._log_dir = Path(log_dir)
+        self._log_dir = Path(log_dir) if log_dir is not None else None
         self._encoder_factory = encoder_factory
         self._model_revision = model_revision
         self._model_name = model_name
@@ -951,6 +973,8 @@ class QuestionService:
         error: str | None = None,
         extra: dict[str, Any] | None = None,
     ) -> None:
+        if self._log_dir is None:
+            return  # no question log
         ts = self._now().astimezone(timezone.utc)
         record = {
             "event": event,

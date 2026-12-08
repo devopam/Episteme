@@ -22,10 +22,12 @@ from collections.abc import Callable, Sequence
 
 import psycopg
 from psycopg import sql
+from psycopg.rows import tuple_row
 
 from episteme.reference.claims import Claim, Coverage, LookupResult, Method, Provenance
 
 INTERNAL_SCHEMA = "episteme_api_internal"
+PUBLIC_SCHEMA = "episteme_api"
 
 # Every internal lookup function the API layer defines. ``call`` runs only these.
 # ``label_changes`` (migration 0020) returns one row with one jsonb value, not ``claim_row``
@@ -44,6 +46,25 @@ INTERNAL_FUNCTIONS: frozenset[str] = frozenset(
         "graph_neighbours",
         "search_text",
         "lookup_code",
+        "label_changes",
+    }
+)
+
+# The public functions the question-answering harness calls as the reader role
+# (``call_public`` runs only these). ``literature_by_mesh`` and ``search_terms`` return
+# ``article_row`` rows; ``label_changes`` returns one row with one jsonb value; the others
+# return ``claim_row`` rows.
+PUBLIC_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        "resolve_entity",
+        "approval_status",
+        "safety_actions",
+        "current_label",
+        "label_section_text",
+        "trials",
+        "faers_counts",
+        "literature_by_mesh",
+        "search_terms",
         "label_changes",
     }
 )
@@ -99,6 +120,21 @@ def call(conn: psycopg.Connection, function: str, *args: object) -> list[tuple]:
         sql.SQL(", ").join([sql.Placeholder()] * len(args)),
     )
     with conn.cursor() as cur:
+        cur.execute(query, args)
+        return cur.fetchall()
+
+
+def call_public(conn: psycopg.Connection, function: str, *args: object) -> list[tuple]:
+    """All rows of ``episteme_api.<function>(*args)`` as tuples, whatever the row factory
+    of ``conn``. ``function`` must be in ``PUBLIC_FUNCTIONS``; it is quoted as an
+    identifier and the arguments are bound as parameters."""
+    if function not in PUBLIC_FUNCTIONS:
+        raise ValueError(f"unknown public API function {function!r}")
+    query = sql.SQL("SELECT * FROM {}({})").format(
+        sql.Identifier(PUBLIC_SCHEMA, function),
+        sql.SQL(", ").join([sql.Placeholder()] * len(args)),
+    )
+    with conn.cursor(row_factory=tuple_row) as cur:
         cur.execute(query, args)
         return cur.fetchall()
 

@@ -1,0 +1,395 @@
+"""Command line of the question-answering harness.
+
+``python -m episteme.harness.qa ask "<question>"`` runs one question and prints the
+answer and a short trace summary. The stored trace holds no question or answer text: only
+an HMAC of the question and the tool and check records (spec 5.6), and no question log is
+written. ``ask`` refuses (exit 2, one line) without ``EPISTEME_QA_HMAC_KEY`` (or with one
+shorter than 32 characters), for an empty question, when the model server is not ready,
+and when the database settings are incomplete.
+
+``verify [--set PATH] [--out DIR] [--repeat] [--limit N]`` runs the verification set
+(spec 6) and keeps the full trace of each question under ``qa_trace_dir/<date>/``. It
+writes ``results.json`` (rows, summary, gate) and ``sheet.md`` to ``--out`` after every
+question (each file to ``<name>.tmp``, then renamed). ``--repeat`` runs the set a second
+time and compares the tools and terms per question. Exit 0 only when the gate passes on a
+complete run (no ``--limit``); exit 2 when the model server is not ready.
+
+``build-facts [--set PATH] [--out PATH] [--max-facts N]`` fills the required facts of the
+drug-fact questions from the database (read-only) and writes the set (default: in place).
+Exit 1 when a drug-fact question gets no fact.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import uuid
+from collections.abc import Callable
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, TextIO
+
+import pydantic_ai
+
+from episteme import config
+from episteme.harness.qa.build_facts import DEFAULT_SET, MAX_FACTS, build_facts, dump_set, load_set
+from episteme.harness.qa.model import ServerNotReady, build_model, check_server
+from episteme.harness.qa.run import (
+    HMAC_KEY_MIN_CHARS,
+    RunResult,
+    reader_tools_factory,
+    run_question,
+)
+from episteme.harness.qa.score import gate, score_question
+from episteme.harness.qa.tools import PublicReader
+
+_EXIT_OK = 0
+_EXIT_NOT_ANSWERED = 1
+_EXIT_REFUSED = 2
+
+
+def _default_db(settings: Any) -> Any:
+    from episteme.reference.question_mcp import ReaderDB, reader_conninfo
+
+    return ReaderDB(reader_conninfo(settings), settings.passage_statement_timeout_s)
+
+
+def _summary(result: RunResult, path: Path) -> list[str]:
+    calls = result.trace.events("tool_call")
+    status = result.trace.events("status")[-1]
+    lines = [
+        f"status: {result.status}; {result.seconds:.1f} s; "
+        f"{status['requests']} model requests; {len(calls)} tool calls",
+    ]
+    lines += [f"  {c['tool']} ({c['tool_ms']:.0f} ms, {len(c['notes'])} notes)" for c in calls]
+    if result.final is not None and result.final.removed:
+        lines.append(f"removed statements: {len(result.final.removed)}")
+    for kind in ("limit", "error"):
+        for e in result.trace.events(kind):
+            lines.append(f"{kind}: {e.get('reason') or e.get('type')}")
+    lines.append(f"trace: {path}")
+    return lines
+
+
+def _ask(
+    question: str,
+    settings: Any,
+    *,
+    check: Callable[[Any], dict[str, Any] | None],
+    model_factory: Callable[[Any], Any],
+    db_factory: Callable[[Any], Any],
+    run: Callable[..., RunResult],
+    today: date,
+    now: Callable[[], datetime],
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    if not settings.qa_hmac_key:
+        print(
+            "ask: EPISTEME_QA_HMAC_KEY is not set; ask stores only a keyed hash of the question",
+            file=err,
+        )
+        return _EXIT_REFUSED
+    if len(settings.qa_hmac_key) < HMAC_KEY_MIN_CHARS:
+        print(
+            f"ask: EPISTEME_QA_HMAC_KEY is shorter than {HMAC_KEY_MIN_CHARS} characters",
+            file=err,
+        )
+        return _EXIT_REFUSED
+    try:
+        server = check(settings)
+    except ServerNotReady as exc:
+        print(f"ask: {exc}", file=err)
+        return _EXIT_REFUSED
+    try:
+        db = db_factory(settings)
+    except config.ConfigError as exc:
+        print(f"ask: {exc}", file=err)
+        return _EXIT_REFUSED
+    try:
+        # No question log for translate_question: ask keeps no question text (R7).
+        factory = reader_tools_factory(db, settings, today, None)
+        result = run(
+            question,
+            settings=settings,
+            model=model_factory(settings),
+            tools_factory=factory,
+            today=today,
+            mode="ask",
+            server=server,
+        )
+    finally:
+        # A tool call that outlived the wall clock still holds the reader lock in its
+        # worker thread: close() can wait until the database statement timeout ends it.
+        db.close()
+    # The folder date and the file stamp come from one UTC time.
+    stamp = now().astimezone(timezone.utc)
+    name = f"ask-{stamp:%H%M%S}-{uuid.uuid4().hex[:8]}.json"
+    path = Path(settings.qa_trace_dir) / f"{stamp:%Y-%m-%d}" / name
+    result.trace.write(path)
+    if result.final is not None:
+        print(result.final.text, file=out)
+    else:
+        print(f"No answer: the run ended with status {result.status}.", file=out)
+    print("", file=out)
+    print("\n".join(_summary(result, path)), file=out)
+    return _EXIT_OK if result.status in ("answered", "no_supported_answer") else _EXIT_NOT_ANSWERED
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+def _summary_of(
+    rows: list[dict[str, Any]], total: int, limited: bool, repeat: bool, done: bool
+) -> dict[str, Any]:
+    drug = [r["facts_carried"] for r in rows if r["kind"] == "drug_fact"]
+    by_status: dict[str, int] = {}
+    for r in rows:
+        by_status[r["status"]] = by_status.get(r["status"], 0) + 1
+    return {
+        "total_questions": total,
+        "completed": len(rows),
+        "complete": not limited and len(rows) == total,
+        "repeat": repeat,
+        "finished": done,
+        "by_status": by_status,
+        "tools_terms_ok": sum(1 for r in rows if r["tools_ok"] and r["terms_ok"]),
+        "gaps_honest": sum(1 for r in rows if r["gaps_honest"]),
+        "invented": sum(r["invented"] for r in rows),
+        "unsupported_removed": sum(r["unsupported_removed"] for r in rows),
+        "facts_carried_mean": round(sum(drug) / len(drug), 4) if drug else None,
+        "seconds": round(sum(r["seconds"] for r in rows), 1),
+    }
+
+
+def _sheet_entry(entry: dict[str, Any], row: dict[str, Any], result: RunResult) -> str:
+    facts = row["facts_carried"]
+    lines = [
+        f"## {row['id']} ({row['kind']}){' - repeat' if row['run'] == 2 else ''}",
+        "",
+        f"Question: {entry['question']}",
+        f"Status: {row['status']}; {row['seconds']:.1f} s",
+        f"Scores: tools_ok {row['tools_ok']}, terms_ok {row['terms_ok']}, "
+        f"facts_carried {facts if facts is None else round(facts, 2)}, "
+        f"invented {row['invented']}, unsupported_removed {row['unsupported_removed']}, "
+        f"gaps_honest {row['gaps_honest']}",
+        f"Tools: {', '.join(row['tools_used']) or 'none'}",
+        f"Terms: {', '.join(row['terms_used']) or 'none'}",
+        "",
+    ]
+    if result.final is not None:
+        lines += ["```text", result.final.text, "```"]
+    else:
+        lines.append(f"No answer (status {result.status}).")
+    lines += ["", f"Trace: {row['trace']}", ""]
+    return "\n".join(lines)
+
+
+def _verify(
+    args: argparse.Namespace,
+    settings: Any,
+    *,
+    check: Callable[[Any], dict[str, Any] | None],
+    model_factory: Callable[[Any], Any],
+    db_factory: Callable[[Any], Any],
+    run: Callable[..., RunResult],
+    today: date,
+    now: Callable[[], datetime],
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    try:
+        entries = load_set(args.set)
+    except (OSError, ValueError) as exc:
+        print(f"verify: cannot read the set {args.set}: {exc}", file=err)
+        return _EXIT_REFUSED
+    if not isinstance(entries, list) or not entries:
+        print(f"verify: the set {args.set} has no questions", file=err)
+        return _EXIT_REFUSED
+    if args.limit is not None and args.limit < 1:
+        print(f"verify: --limit must be 1 or more, not {args.limit}", file=err)
+        return _EXIT_REFUSED
+    try:
+        server = check(settings)
+    except ServerNotReady as exc:
+        print(f"verify: {exc}", file=err)
+        return _EXIT_REFUSED
+    start = now().astimezone(timezone.utc)
+    out_dir = (
+        Path(args.out)
+        if args.out
+        else Path(settings.data_root) / "_harness" / "verify" / f"{start:%Y-%m-%dT%H%M%S}"
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        db = db_factory(settings)
+    except config.ConfigError as exc:
+        print(f"verify: {exc}", file=err)
+        return _EXIT_REFUSED
+    selected = entries[: args.limit] if args.limit is not None else entries
+    limited = args.limit is not None
+    runs: list[list[dict[str, Any]]] = [[], []]
+    sheet = ["# QA verification sheet", "", f"Set: {args.set}", f"Run date: {today}", ""]
+
+    def write(done: bool) -> dict[str, Any]:
+        rows, repeat_rows = runs
+        results = {
+            "set": str(args.set),
+            "run_date": today.isoformat(),
+            "rows": rows,
+            "repeat_rows": repeat_rows if args.repeat else None,
+            "summary": _summary_of(rows, len(entries), limited, args.repeat, done),
+            "gate": gate(rows, repeat_rows if args.repeat else None),
+        }
+        _atomic_write(out_dir / "sheet.md", "\n".join(sheet))
+        _atomic_write(
+            out_dir / "results.json",
+            json.dumps(results, indent=2, ensure_ascii=False, default=str) + "\n",
+        )
+        return results
+
+    try:
+        write(False)
+        factory = reader_tools_factory(db, settings, today, out_dir / "_question_log")
+        for n in range(2 if args.repeat else 1):
+            for entry in selected:
+                # A new model per question: run_question runs its own event loop, and the
+                # HTTP client of the model is bound to the loop it first runs in.
+                result = run(
+                    entry["question"],
+                    settings=settings,
+                    model=model_factory(settings),
+                    tools_factory=factory,
+                    today=today,
+                    mode="verify",
+                    server=server,
+                )
+                stamp = now().astimezone(timezone.utc)
+                suffix = "-r2" if n == 1 else ""
+                name = f"verify-{entry['id']}{suffix}-{stamp:%H%M%S}-{uuid.uuid4().hex[:8]}.json"
+                path = Path(settings.qa_trace_dir) / f"{stamp:%Y-%m-%d}" / name
+                result.trace.write(path)
+                row = {**score_question(entry, result), "run": n + 1, "trace": str(path)}
+                runs[n].append(row)
+                sheet.append(_sheet_entry(entry, row, result))
+                write(False)
+                print(f"verify: {row['id']} {row['status']} {row['seconds']:.1f} s", file=out)
+    finally:
+        db.close()
+    results = write(True)
+    g = results["gate"]
+    print(f"verify: gate {g}; out={out_dir}", file=out)
+    return _EXIT_OK if g["pass"] and results["summary"]["complete"] else _EXIT_NOT_ANSWERED
+
+
+def _build_facts(
+    args: argparse.Namespace,
+    settings: Any,
+    *,
+    db_factory: Callable[[Any], Any],
+    today: date,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    try:
+        entries = load_set(args.set)
+    except (OSError, ValueError) as exc:
+        print(f"build-facts: cannot read the set {args.set}: {exc}", file=err)
+        return _EXIT_REFUSED
+    try:
+        db = db_factory(settings)
+    except config.ConfigError as exc:
+        print(f"build-facts: {exc}", file=err)
+        return _EXIT_REFUSED
+    try:
+        built = build_facts(
+            entries, PublicReader(db), today, settings=settings, max_facts=args.max_facts
+        )
+    finally:
+        db.close()
+    target = Path(args.out or args.set)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(target, dump_set(built))
+    empty = 0
+    for e in built:
+        if e.get("kind") == "drug_fact":
+            n = len(e["required_facts"])
+            empty += n == 0
+            print(f"{e['id']}: {n} facts ({e['substance']})", file=out)
+    print(f"build-facts: facts as of {today}; wrote {target}", file=out)
+    if empty:
+        print(f"build-facts: {empty} drug-fact questions have no fact", file=out)
+    return _EXIT_NOT_ANSWERED if empty else _EXIT_OK
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    settings: Any = None,
+    check: Callable[[Any], dict[str, Any] | None] = check_server,
+    model_factory: Callable[[Any], Any] = build_model,
+    db_factory: Callable[[Any], Any] = _default_db,
+    run: Callable[..., RunResult] = run_question,
+    today: date | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    out: TextIO | None = None,
+    err: TextIO | None = None,
+) -> int:
+    parser = argparse.ArgumentParser(prog="python -m episteme.harness.qa")
+    sub = parser.add_subparsers(dest="command", required=True)
+    ask = sub.add_parser("ask", help="answer one question; the stored trace has no text")
+    ask.add_argument("question")
+    verify = sub.add_parser("verify", help="run the verification set; full traces")
+    verify.add_argument("--set", default=str(DEFAULT_SET))
+    verify.add_argument("--out", default=None)
+    verify.add_argument("--repeat", action="store_true", help="run the set twice")
+    verify.add_argument("--limit", type=int, default=None)
+    facts = sub.add_parser("build-facts", help="freeze the required facts (read-only)")
+    facts.add_argument("--set", default=str(DEFAULT_SET))
+    facts.add_argument("--out", default=None, help="default: write the set in place")
+    facts.add_argument("--max-facts", type=int, default=MAX_FACTS)
+    args = parser.parse_args(argv)
+    pydantic_ai.BANNER_ENABLED = False  # the output of this command is the answer
+    out = out or sys.stdout
+    err = err or sys.stderr
+    resolved = settings if settings is not None else config.get_settings()
+    run_date = today or date.today()
+    if args.command == "build-facts":
+        return _build_facts(args, resolved, db_factory=db_factory, today=run_date, out=out, err=err)
+    if args.command == "verify":
+        return _verify(
+            args,
+            resolved,
+            check=check,
+            model_factory=model_factory,
+            db_factory=db_factory,
+            run=run,
+            today=run_date,
+            now=now,
+            out=out,
+            err=err,
+        )
+    if not args.question.strip():
+        print("ask: the question is empty", file=err)
+        return _EXIT_REFUSED
+    return _ask(
+        args.question,
+        resolved,
+        check=check,
+        model_factory=model_factory,
+        db_factory=db_factory,
+        run=run,
+        today=run_date,
+        now=now,
+        out=out,
+        err=err,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

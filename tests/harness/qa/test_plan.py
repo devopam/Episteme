@@ -1,0 +1,66 @@
+"""The typed plan and its limit check."""
+
+from __future__ import annotations
+
+import inspect
+
+from episteme.harness.qa.plan import ALLOWED_TOOLS, Plan, SubQuestion, check_plan
+from episteme.harness.qa.tools import QATools
+
+ALLOWED = set(ALLOWED_TOOLS)
+
+
+def _plan(*subs):
+    return Plan(
+        subquestions=[SubQuestion(text=t, kind=k, tools=list(tools)) for t, k, tools in subs]
+    )
+
+
+def test_allowed_tools_are_the_qatools_methods():
+    public = {
+        n for n, m in inspect.getmembers(QATools, inspect.isfunction) if not n.startswith("_")
+    }
+    assert set(ALLOWED_TOOLS) == public
+    assert len(ALLOWED_TOOLS) == 12
+    assert "translate_question" in ALLOWED_TOOLS and "faers_counts" in ALLOWED_TOOLS
+    # An explicit tuple: every name is a QATools method, each named once.
+    assert isinstance(ALLOWED_TOOLS, tuple) and len(set(ALLOWED_TOOLS)) == 12
+    for name in ALLOWED_TOOLS:
+        assert inspect.isfunction(getattr(QATools, name, None)), name
+
+
+def test_good_plan_passes():
+    plan = _plan(
+        ("liver harm", "literature", ["translate_question", "search_passages"]),
+        ("approval", "drug_fact", ["resolve_entity", "approval_status"]),
+    )
+    assert check_plan(plan, ALLOWED, max_sub=4, max_hops=5) == []
+
+
+def test_unknown_tool_named():
+    plan = _plan(("x", "literature", ["translate_question", "run_sql"]))
+    problems = check_plan(plan, ALLOWED, 4, 5)
+    assert len(problems) == 1 and "unknown tool run_sql" in problems[0]
+
+
+def test_too_many_subquestions_and_hops():
+    subs = [(f"q{i}", "trial", ["resolve_entity", "trials"]) for i in range(5)]
+    problems = check_plan(_plan(*subs), ALLOWED, max_sub=4, max_hops=5)
+    assert any("at most 4 sub-questions, not 5" in p for p in problems)
+    assert any("names 10 tools" in p and "at most 5" in p for p in problems)
+
+
+def test_hops_count_all_tools():
+    plan = _plan(
+        ("a", "drug_fact", ["resolve_entity", "approval_status", "trials"]),
+        ("b", "safety", ["safety_actions", "faers_counts", "label_changes"]),
+    )
+    assert any("names 6 tools" in p for p in check_plan(plan, ALLOWED, 4, 5))
+    assert check_plan(plan, ALLOWED, 4, 6) == []
+
+
+def test_empty_plan_and_empty_parts_rejected():
+    assert check_plan(Plan(subquestions=[]), ALLOWED, 4, 5) == ["give 1 to 4 sub-questions"]
+    problems = check_plan(_plan((" ", "trial", [])), ALLOWED, 4, 5)
+    assert "sub-question 1: write its text" in problems
+    assert "sub-question 1: name the tools it needs" in problems
