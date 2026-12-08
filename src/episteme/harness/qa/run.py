@@ -127,6 +127,9 @@ Rules:
 - Never write a number, date or id that the cited result does not state. Keep each
   statement to what its cited result says.
 - List every gap note of the tool results in gaps. A gap note starts with one of: {gaps}.
+- Put general medical knowledge that no tool result states in background, without ids,
+  quotes or numbers from tool results. Background is never cited and never replaces a
+  cited statement.
 - When the tool results do not answer the question, give status no_supported_answer, no
   statements, and the gaps."""
 
@@ -435,6 +438,8 @@ def _trace_final(r: _Run, final: FinalAnswer) -> None:
             gaps=final.gaps,
             gaps_added=final.gaps_added,
             gaps_removed=final.gaps_removed,
+            background=final.background,
+            background_removed=final.background_removed,
             text=final.text,
         )
         return
@@ -461,6 +466,9 @@ def _trace_final(r: _Run, final: FinalAnswer) -> None:
             }
             for x in final.gaps_removed
         ],
+        # Background is model text: only counts are stored in ask mode.
+        background_count=len(final.background),
+        background_removed=len(final.background_removed),
     )
 
 

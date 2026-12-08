@@ -23,6 +23,8 @@ Decisions (builder's calls, spec section 8):
   unknown id, value not stated and id not cited of the removed statements (also those
   with no citation), and the unstated values of the gaps ``finalize`` removed. Kept
   statements passed these checks.
+* ``background_removed``: the background items that ``finalize`` removed (not scored in
+  the gate; ``fact_carried`` reads the statements only);
 * ``unsupported_removed``: the removed statements that failed the support check (word
   overlap, too short, negation).
 * ``gaps_honest``: scored on the model's own gaps, not the notes ``finalize`` adds
@@ -181,6 +183,7 @@ def score_question(entry: dict[str, Any], result: RunResult) -> dict[str, Any]:
         "facts_carried": facts,
         "invented": invented,
         "unsupported_removed": unsupported,
+        "background_removed": len(final.background_removed) if final is not None else 0,
         "gaps_honest": _gaps_honest(entry, result, calls),
         "status": result.status,
         "seconds": result.seconds,

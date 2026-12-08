@@ -162,6 +162,7 @@ def _summary_of(
         "gaps_honest": sum(1 for r in rows if r["gaps_honest"]),
         "invented": sum(r["invented"] for r in rows),
         "unsupported_removed": sum(r["unsupported_removed"] for r in rows),
+        "background_removed": sum(r.get("background_removed", 0) for r in rows),
         "facts_carried_mean": round(sum(drug) / len(drug), 4) if drug else None,
         "seconds": round(sum(r["seconds"] for r in rows), 1),
     }
@@ -177,6 +178,7 @@ def _sheet_entry(entry: dict[str, Any], row: dict[str, Any], result: RunResult) 
         f"Scores: tools_ok {row['tools_ok']}, terms_ok {row['terms_ok']}, "
         f"facts_carried {facts if facts is None else round(facts, 2)}, "
         f"invented {row['invented']}, unsupported_removed {row['unsupported_removed']}, "
+        f"background_removed {row.get('background_removed', 0)}, "
         f"gaps_honest {row['gaps_honest']}",
         f"Tools: {', '.join(row['tools_used']) or 'none'}",
         f"Terms: {', '.join(row['terms_used']) or 'none'}",

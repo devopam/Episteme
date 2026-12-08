@@ -280,6 +280,25 @@ def test_score_model_gap_with_invented_value_is_removed_and_counted():
     assert score_question(DRUG, result)["invented"] == 0
 
 
+def test_score_background_does_not_carry_a_fact_and_is_counted():
+    answer = Answer(
+        statements=[],
+        gaps=[GAP],
+        status="no_supported_answer",
+        background=["120 reports exist.", "Metformin is a biguanide."],
+    )
+    trace = Trace()
+    trace.event("tool_call", tool="resolve_entity", args={}, notes=[GAP])
+    store = _store()
+    fin = finalize(answer, store, QUESTION, 0.5)
+    result = RunResult(status=fin.status, final=fin, trace=trace, seconds=1.0)
+    assert fin.background == ["Metformin is a biguanide."]
+    assert not fact_carried(FACTS[0], fin.statements)
+    s = score_question(DRUG, result)
+    assert s["background_removed"] == len(fin.background_removed) == 1
+    assert s["facts_carried"] == 0.0
+
+
 def test_score_uncited_statement_values_count_as_invented():
     st = {"text": "Metformin had 999 reports as suspect.", "cites": []}
     result = _result([CARRY_120, st], calls=DRUG_CALLS, gaps=[GAP])
