@@ -99,3 +99,42 @@ def test_check_server_refuses():
 
     with pytest.raises(qa_model.ServerNotReady):
         qa_model.check_server(_settings(), get=lambda u, t: {"unexpected": 1})
+
+
+TEACHER_KEY = "sk-teacher-secret-abcdef0123456789"
+
+
+def _teacher(**kw):
+    base = {
+        "teacher_base_url": "http://teacher.invalid/v1",
+        "teacher_api_key": TEACHER_KEY,
+        "teacher_model": "t1",
+        "teacher_request_timeout_s": 55,
+    }
+    return _settings(**{**base, **kw})
+
+
+def test_build_teacher_model_needs_key():
+    with pytest.raises(ValueError) as exc:
+        qa_model.build_teacher_model(_teacher(teacher_api_key=None))
+    assert "EPISTEME_TEACHER_API_KEY" in str(exc.value)
+    with pytest.raises(ValueError) as exc:
+        qa_model.build_teacher_model(_teacher(teacher_api_key=""))
+    assert "EPISTEME_TEACHER_API_KEY" in str(exc.value)
+    with pytest.raises(ValueError) as exc:
+        qa_model.build_teacher_model(_teacher(teacher_base_url=None))
+    assert "TEACHER_BASE_URL" in str(exc.value)
+    assert TEACHER_KEY not in str(exc.value)
+
+
+def test_build_teacher_model_no_thinking_body():
+    # The harness switch must not reach the teacher: no extra_body, whatever it says.
+    m = qa_model.build_teacher_model(_teacher(harness_disable_thinking=True))
+    assert m.model_name == "t1"
+    assert str(m.client.base_url).rstrip("/") == "http://teacher.invalid/v1"
+    assert "extra_body" not in m.settings
+    assert m.settings["temperature"] == 0.0
+    assert m.settings["seed"] == 7
+    assert m.settings["timeout"] == 55.0
+    assert m.client.max_retries == 0
+    assert TEACHER_KEY not in repr(m) and TEACHER_KEY not in str(m)

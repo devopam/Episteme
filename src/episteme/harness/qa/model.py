@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import urllib.request
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from openai import AsyncOpenAI
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from episteme.config import Settings
+
+if TYPE_CHECKING:
+    import httpx
 
 # Fixed sampling: same question, same model, same answer.
 TEMPERATURE = 0.0
@@ -44,6 +47,32 @@ def build_model(settings: Settings) -> OpenAIChatModel:
     if settings.harness_disable_thinking:
         model_settings["extra_body"] = {"chat_template_kwargs": dict(THINKING_OFF)}
     return OpenAIChatModel(settings.harness_model, provider=provider, settings=model_settings)
+
+
+def build_teacher_model(
+    settings: Settings, *, http_client: httpx.AsyncClient | None = None
+) -> OpenAIChatModel:
+    """The teacher (``teacher_base_url``, ``teacher_api_key``, ``teacher_model``) as the
+    agent model of a capture run. The same fixed sampling as the harness, no
+    ``extra_body`` (the thinking switch is for the local server only), no client retry,
+    and ``teacher_request_timeout_s`` per request. The key goes into the client and
+    nowhere else; errors name env keys, never values. ``http_client`` is for tests."""
+    if not settings.teacher_base_url:
+        raise ValueError("TEACHER_BASE_URL is not set (scripts/data/_lib/sources.env)")
+    if not settings.teacher_api_key:
+        raise ValueError("EPISTEME_TEACHER_API_KEY is not set")
+    client = AsyncOpenAI(
+        base_url=settings.teacher_base_url,
+        api_key=settings.teacher_api_key,
+        max_retries=0,
+        http_client=http_client,
+    )
+    provider = OpenAIProvider(openai_client=client)
+    model_settings: dict[str, Any] = {
+        **MODEL_SETTINGS,
+        "timeout": float(settings.teacher_request_timeout_s),
+    }
+    return OpenAIChatModel(settings.teacher_model, provider=provider, settings=model_settings)
 
 
 def _http_get(url: str, timeout: float) -> dict:
