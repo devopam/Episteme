@@ -22,6 +22,19 @@ REF = "pmcid:PMC1#2"
 
 gqa = GroundedQA(QUESTION, PASSAGE, REF, f'"{PASSAGE}" [{REF}]')
 LINEAGE = {"row": REF}
+TERMS_REPLY = {
+    "tool": "translate_question",
+    "terms": [
+        {"descriptor_ui": "D005234", "name": "Fatty Liver", "basis": "exact", "score": 1.0},
+        {"descriptor_ui": "D008687", "name": "Metformin", "basis": "exact", "score": 1.0},
+    ],
+    "notes": [],
+}
+TERMS = {"reply": TERMS_REPLY, "descriptor_uis": ["D005234", "D008687"]}
+
+
+def _gqa_record(**kw) -> dict:
+    return to_training_record(gqa, kind="grounded_qa", lineage=LINEAGE, terms=TERMS, **kw)
 
 
 def _final(rec: dict) -> dict:
@@ -33,7 +46,7 @@ def _final(rec: dict) -> dict:
 
 
 def test_render_grounded_qa_is_harness_shape():
-    rec = to_training_record(gqa, kind="grounded_qa", lineage={"row": "pmcid:PMC1#2"})
+    rec = to_training_record(gqa, kind="grounded_qa", lineage={"row": "pmcid:PMC1#2"}, terms=TERMS)
     final = rec["messages"][-1]["tool_calls"][0]
     assert final["function"]["name"] == "final_result"
     assert json.loads(final["function"]["arguments"])["statements"][0]["cites"] == ["pmcid:PMC1#2"]
@@ -42,18 +55,26 @@ def test_render_grounded_qa_is_harness_shape():
 
 
 def test_grounded_qa_turns_match_capture():
-    rec = to_training_record(gqa, kind="grounded_qa", lineage=LINEAGE)
+    rec = _gqa_record()
     msgs = rec["messages"]
-    assert [m["role"] for m in msgs] == ["system", "user", "assistant", "tool", "assistant"]
+    roles = [m["role"] for m in msgs]
+    assert roles == ["system", "user", "assistant", "tool", "assistant", "tool", "assistant"]
     system = msgs[0]["content"]
     assert "Follow this plan" in system and '"search_passages"' in system
+    assert '"translate_question"' in system
     assert '"literature"' in system and "{plan}" not in system
     assert msgs[1] == {"role": "user", "content": QUESTION}
-    (call,) = msgs[2]["tool_calls"]
-    assert call["type"] == "function" and call["function"]["name"] == "search_passages"
-    json.loads(call["function"]["arguments"])  # a JSON argument string
-    assert msgs[3]["tool_call_id"] == call["id"]
-    reply = json.loads(msgs[3]["content"])
+    calls = [c for m in msgs for c in m.get("tool_calls") or []]
+    names = [c["function"]["name"] for c in calls]
+    assert names == ["translate_question", "search_passages", "final_result"]
+    translate, search = calls[0], calls[1]
+    assert json.loads(translate["function"]["arguments"]) == {"question": QUESTION}
+    assert msgs[3]["tool_call_id"] == translate["id"]
+    assert json.loads(msgs[3]["content"]) == TERMS_REPLY
+    assert json.loads(search["function"]["arguments"]) == {"descriptor_uis": ["D005234", "D008687"]}
+    assert msgs[5]["tool_call_id"] == search["id"]
+    assert len({c["id"] for c in calls}) == 3
+    reply = json.loads(msgs[5]["content"])
     assert reply["tool"] == "search_passages" and reply["notes"] == []
     (article,) = reply["items"]
     assert article["id"] == "pmcid:PMC1"
@@ -67,12 +88,12 @@ def test_grounded_qa_turns_match_capture():
 
 
 def test_tools_are_the_answer_step_schemas():
-    rec = to_training_record(gqa, kind="grounded_qa", lineage=LINEAGE)
+    rec = _gqa_record()
     assert rec["tools"] == harness_tool_schemas("answer", model_name=RENDER_MODEL)
     assert {t["function"]["name"] for t in rec["tools"]} == {*ALLOWED_TOOLS, "final_result"}
     assert RENDER_MODEL == "qwen3-4b"
     rec["tools"].clear()  # a caller's change does not leak into the next record
-    assert to_training_record(gqa, kind="grounded_qa", lineage=LINEAGE)["tools"]
+    assert _gqa_record()["tools"]
 
 
 def test_render_medquad_plain_chat():
@@ -85,8 +106,8 @@ def test_render_medquad_plain_chat():
 @pytest.mark.parametrize(
     ("reason", "gap"),
     [
-        (MAH_MARKER, f"company data needed: {MAH_MARKER}"),
-        ("unverified", "no source confirms this: unverified"),
+        (MAH_MARKER, "MAH data required: the answer needs company data, which is not available"),
+        ("unverified", "unverified: no source confirms this"),
     ],
 )
 def test_render_abstain_status(reason, gap):
@@ -114,13 +135,13 @@ def test_render_background():
 
 def test_rendered_answer_validates():
     examples = [
-        (gqa, "grounded_qa"),
-        (Abstain("Q about company data?", MAH_MARKER), "abstain"),
-        (Abstain("Q nobody can confirm?", "unverified"), "abstain"),
-        (Background("Why?", ("Kidneys clear the drug.",), REF), "background"),
+        (gqa, "grounded_qa", TERMS),
+        (Abstain("Q about company data?", MAH_MARKER), "abstain", None),
+        (Abstain("Q nobody can confirm?", "unverified"), "abstain", None),
+        (Background("Why?", ("Kidneys clear the drug.",), REF), "background", None),
     ]
-    for ex, kind in examples:
-        rec = to_training_record(ex, kind=kind, lineage={})
+    for ex, kind, terms in examples:
+        rec = to_training_record(ex, kind=kind, lineage={}, terms=terms)
         for m in rec["messages"]:
             for call in m.get("tool_calls") or []:
                 if call["function"]["name"] == "final_result":
@@ -131,4 +152,39 @@ def test_render_refuses_mismatch_and_unknown_kind():
     with pytest.raises(ValueError):
         to_training_record(gqa, kind="abstain", lineage={})
     with pytest.raises(ValueError):
+        to_training_record(gqa, kind="grounded_qa", lineage={})  # no terms
+    with pytest.raises(ValueError):
         to_training_record(ToolQuestion("Q?", "literature", "x"), kind="tool_question", lineage={})
+
+
+def test_grounded_qa_terms_reply_as_json_text_is_sent_unchanged():
+    text = json.dumps(TERMS_REPLY, separators=(",", ":"))
+    rec = to_training_record(
+        gqa,
+        kind="grounded_qa",
+        lineage={},
+        terms={"reply": text, "descriptor_uis": ["D008687"]},
+    )
+    assert rec["messages"][3]["content"] == text
+
+
+@pytest.mark.parametrize(
+    "terms",
+    [
+        {"reply": TERMS_REPLY, "descriptor_uis": []},
+        {"reply": TERMS_REPLY, "descriptor_uis": ["D999999"]},
+        {"reply": TERMS_REPLY},
+        {"descriptor_uis": ["D008687"]},
+        {"reply": {"terms": []}, "descriptor_uis": ["D008687"]},
+        {"reply": "not json", "descriptor_uis": ["D008687"]},
+        {
+            "reply": {
+                "terms": [{"descriptor_ui": f"D00000{i}"} for i in range(1, 5)],
+            },
+            "descriptor_uis": [f"D00000{i}" for i in range(1, 5)],
+        },
+    ],
+)
+def test_grounded_qa_refuses_bad_terms(terms):
+    with pytest.raises(ValueError):
+        to_training_record(gqa, kind="grounded_qa", lineage={}, terms=terms)

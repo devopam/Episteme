@@ -122,6 +122,10 @@ def licence_reason(
     kind: str, row: dict, excluded: tuple[str, ...], lookup_subsets: dict[str, str]
 ) -> tuple[str, str] | None:
     """``(reason, detail)`` when the row may not reach the teacher, else None."""
+    if kind == "tool_question":
+        # A seed row holds a topic name, not source text; the licence of the facts is
+        # checked later, on the tool results of the captured trajectory.
+        return None
     if kind == "tool_draft":
         return _lookup_reason(row, lookup_subsets)
     source, subset = row.get("source"), row.get("subset")

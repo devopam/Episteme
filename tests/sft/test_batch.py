@@ -565,3 +565,12 @@ def test_resume_refuses_another_kind(fakes, tmp_path):
             tmp_path,
             excluded=(),
         )
+
+
+def test_tool_question_seed_rows_pass_the_licence_check():
+    from episteme.sft.batch import licence_reason
+
+    seed = {"id": "seed:1", "kind": "drug_fact", "topic": "metformin"}
+    assert licence_reason("tool_question", seed, ("pmc",), {}) is None
+    # Other kinds still need a commercial subset.
+    assert licence_reason("background", seed, ("pmc",), {}) is not None
