@@ -18,6 +18,7 @@
 #                  EPISTEME_API_READER_PASSWORD), which may only call the episteme_api
 #                  functions (grants/0015_api_roles.sql). Access mode restricted, DDL
 #                  and ALTER SYSTEM off, no secondary database, whatever ./.env says.
+#                  Also MCPG_ALLOWED_FUNCTIONS=episteme_api.* (MCPg 0.8.5+).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -89,6 +90,9 @@ elif [ "$mode" = "--reader" ]; then
   export MCPG_ALLOW_ALTER_SYSTEM=false
   export MCPG_ACCESS_MODE=restricted
   export MCPG_ALLOW_DDL=false
+  # MCPg 0.8.5+: run_select may call these functions (still read-only). The role can
+  # execute only the public API functions, e.g. episteme_api.label_changes.
+  export MCPG_ALLOWED_FUNCTIONS="episteme_api.*"
 else
   pw="${EPISTEME_SYS_ADMIN_PASSWORD:?EPISTEME_SYS_ADMIN_PASSWORD not set (put it in ./.env)}"
   pw_enc="$(urlenc "$pw")"

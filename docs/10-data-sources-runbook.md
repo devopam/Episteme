@@ -2013,7 +2013,7 @@ PGDATABASE=episteme_test bash scripts/data/db/fts_index.sh build --partition art
 
 #### 5.19.3 Reader MCPg instance
 
-`bash scripts/mcpg-episteme.sh episteme --reader` starts MCPg as `episteme_api_reader` with the password from `EPISTEME_API_READER_PASSWORD`. It forces `MCPG_ACCESS_MODE=restricted`, DDL off, ALTER SYSTEM off and no secondary database, whatever `.env` says. `--admin` and `--reader` together exit 2. Example entry (in `.mcp.json`, or in the user config):
+`bash scripts/mcpg-episteme.sh episteme --reader` starts MCPg as `episteme_api_reader` with the password from `EPISTEME_API_READER_PASSWORD`. It forces `MCPG_ACCESS_MODE=restricted`, DDL off, ALTER SYSTEM off and no secondary database, whatever `.env` says. It also sets `MCPG_ALLOWED_FUNCTIONS=episteme_api.*` (setting added in MCPg 0.8.5). With it, `run_select` can call the public API functions, for example `episteme_api.label_changes`, and stays read-only. The default and `--admin` modes do not set it. `--admin` and `--reader` together exit 2. Example entry (in `.mcp.json`, or in the user config):
 
 ```json
 "mcpg-reader": { "command": "bash", "args": ["scripts/mcpg-episteme.sh", "episteme", "--reader"], "env": {} }
