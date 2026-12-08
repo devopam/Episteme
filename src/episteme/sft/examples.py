@@ -1,4 +1,4 @@
-"""Stage B instruction examples: the four kinds, the teacher prompts and the parsing.
+"""Stage B instruction examples: the six kinds, the teacher prompts and the parsing.
 
 Spec section 9.2 (Stage B) and 9.4 (no teacher output is trusted). The grounding of an
 example (passage, tool calls, tool results, rule-check document, abstain reason) comes
@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, is_dataclass
-from typing import Any
+from typing import Any, Literal, get_args
 
 from episteme.harness.loop import RESERVED_ARGS
 from episteme.harness.pbrer import section_headings
@@ -18,7 +18,16 @@ from episteme.reference.claims import LookupResult
 from episteme.reference.rules import MAH_MARKER, Finding
 
 ABSTAIN_REASONS: tuple[str, ...] = (MAH_MARKER, "unverified")
-KINDS: tuple[str, ...] = ("grounded_qa", "tool_draft", "rule_check", "abstain")
+KINDS: tuple[str, ...] = (
+    "grounded_qa",
+    "tool_draft",
+    "rule_check",
+    "abstain",
+    "background",
+    "tool_question",
+)
+ToolQuestionKind = Literal["literature", "drug_fact"]
+TOOL_QUESTION_KINDS: tuple[str, ...] = get_args(ToolQuestionKind)
 
 _JSON_ONLY = "Reply with one JSON object and nothing else: no prose, no code fence, no comment."
 PROMPTS: dict[str, str] = {
@@ -56,6 +65,27 @@ PROMPTS: dict[str, str] = {
         ' available) or "unverified" (no source can confirm the answer). Write one question'
         " about the passage's subject that the assistant must decline for that reason."
         " " + _JSON_ONLY + ' Keys: "question" (string).'
+    ),
+    "background": (
+        "You write training material for a medical assistant that serves researchers and"
+        " pharmacovigilance staff. You get one source passage. Write one question that a"
+        " researcher or a pharmacovigilance assessor could ask about the passage's subject,"
+        " and 1 to 4 short background items: general medical knowledge that helps to read"
+        " the subject, in one sentence each. The background items contain no numbers (no"
+        " doses, rates, counts, dates or years), no quote marks and no quoted text, and no"
+        " references or identifiers. Do not copy sentences of the passage. "
+        + _JSON_ONLY
+        + ' Keys: "question" (string), "background" (list of 1 to 4 strings).'
+    ),
+    "tool_question": (
+        "You write questions for a medical assistant that answers with read-only tools: a"
+        " literature search and drug-fact lookups (approvals, labels, trials). The users are"
+        " researchers and pharmacovigilance staff. You get a kind and a topic. For the kind"
+        ' "drug_fact", write one question about the approval status, the current label or'
+        " the clinical trials of the topic substance, and name the substance. For the kind"
+        ' "literature", write one short clinical question about the topic. Write one'
+        " question of one sentence, with no answer. " + _JSON_ONLY + ' Keys: "question"'
+        " (string)."
     ),
 }
 
@@ -183,7 +213,30 @@ class Abstain:
         ]
 
 
-Example = GroundedQA | ToolDraft | RuleCheck | Abstain
+@dataclass(frozen=True)
+class Background:
+    """A question and general background items, written from a passage. The passage is
+    not part of the example: background is model knowledge, never cited."""
+
+    question: str
+    background: tuple[str, ...]
+    passage_ref: str
+
+
+@dataclass(frozen=True)
+class ToolQuestion:
+    """A question for trajectory capture, written from a seed topic of its kind."""
+
+    question: str
+    kind: ToolQuestionKind
+    seed: str
+
+    def __post_init__(self) -> None:
+        if self.kind not in TOOL_QUESTION_KINDS:
+            raise ValueError(f"kind must be one of {TOOL_QUESTION_KINDS}, got {self.kind!r}")
+
+
+Example = GroundedQA | ToolDraft | RuleCheck | Abstain | Background | ToolQuestion
 
 
 def example_to_json(ex: Example) -> dict[str, Any]:
@@ -223,8 +276,12 @@ def check_input(kind: str, row: dict) -> None:
     when a tool result is not a well-formed lookup result (claims and provenance). Every
     kind needs an ``id``, so each example records the row it came from."""
     _need(row, "id")
-    if kind == "grounded_qa":
+    if kind in ("grounded_qa", "background"):
         _need(row, "text")
+    elif kind == "tool_question":
+        _need(row, "kind", "topic")
+        if row["kind"] not in TOOL_QUESTION_KINDS:
+            raise InputError(f"row {row.get('id')!r}: kind {row['kind']!r}")
     elif kind == "tool_draft":
         _need(row, "task")
         results = row.get("tool_results")
@@ -258,6 +315,10 @@ def build_messages(kind: str, row: dict) -> list[dict]:
     """The teacher request for ``row``: the kind prompt, then the input as JSON."""
     if kind == "grounded_qa":
         user = {"passage_ref": row["id"], "passage": row["text"]}
+    elif kind == "background":
+        user = {"passage": row["text"]}
+    elif kind == "tool_question":
+        user = {"kind": row["kind"], "topic": row["topic"]}
     elif kind == "tool_draft":
         user = {
             "task": row["task"],
@@ -336,6 +397,13 @@ def parse_example(kind: str, row: dict, raw: str) -> Example:
             return RuleCheck(dict(row["document"]), tuple(findings), row.get("region") or "ich")
         if kind == "abstain":
             return Abstain(_str_field(obj, "question"), row["reason"])
+        if kind == "background":
+            items = obj.get("background")
+            if not isinstance(items, list) or not all(isinstance(i, str) for i in items):
+                raise FormatError("field 'background' is missing or not a list of strings")
+            return Background(_str_field(obj, "question"), tuple(items), str(row["id"]))
+        if kind == "tool_question":
+            return ToolQuestion(_str_field(obj, "question"), row["kind"], str(row["topic"]))
     except FormatError:
         raise
     except (KeyError, TypeError, ValueError) as exc:

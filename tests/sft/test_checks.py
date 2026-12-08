@@ -1,17 +1,27 @@
 import json
 from datetime import date
 
+import pytest
+
 from episteme.harness.pbrer import PbrerFacts, gate, skeleton
 from episteme.reference.claims import Claim, Coverage, LookupResult, Provenance
 from episteme.reference.rules import MAH_MARKER, Finding
 from episteme.sft.checks import (
+    check_background,
     check_citation_quotes_passage,
     check_exact_values,
     check_format,
     check_structure,
     run_checks,
 )
-from episteme.sft.examples import Abstain, GroundedQA, RuleCheck, ToolDraft
+from episteme.sft.examples import (
+    Abstain,
+    Background,
+    GroundedQA,
+    RuleCheck,
+    ToolDraft,
+    ToolQuestion,
+)
 
 PASSAGE = (
     "In the trial, 412 patients   received the drug.\n"
@@ -186,3 +196,44 @@ def test_duplicate_heading_in_string_answer_is_rejected():
     problems = check_format(ex)
     assert problems and "not a JSON object" in problems[0]
     assert run_checks(ex)
+
+
+# --- background ---------------------------------------------------------------
+
+
+def _bg(*items: str) -> Background:
+    return Background("Why adjust metformin in renal impairment?", items, "pmcid:PMC1#2")
+
+
+def test_background_check_passes_plain_items():
+    assert check_background(_bg("Clearance falls with kidney function.")) == []
+    assert run_checks(_bg("Clearance falls with kidney function.")) == []
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "Dose below 30 mL/min.",
+        'It says "stop".',
+        "It says “stop”.",
+        "See PMC123.",
+        "See pmcid:PMCx.",
+        "Indexed under D008687.",
+        "x" * 401,
+        "",
+    ],
+)
+def test_background_check_rejects(item):
+    assert check_background(_bg(item))
+    assert run_checks(_bg(item))
+
+
+def test_background_check_counts_items():
+    assert check_background(_bg())
+    assert check_background(_bg(*["Kidneys clear the drug."] * 5))
+    assert check_background(_bg(*["Kidneys clear the drug."] * 4)) == []
+
+
+def test_tool_question_format():
+    assert check_format(ToolQuestion("Is metformin approved?", "drug_fact", "metformin")) == []
+    assert check_format(ToolQuestion(" ", "drug_fact", "metformin"))
