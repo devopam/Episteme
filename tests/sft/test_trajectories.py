@@ -1,0 +1,338 @@
+"""Trajectory capture (``tool_use``): scripted harness runs, no model server, no database."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from datetime import date
+
+import pytest
+from pydantic_ai.messages import ModelResponse, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
+
+import episteme.config as cfg
+from episteme.config import LOOKUP_SOURCE_SUBSETS
+from episteme.harness.qa.tools import QATools
+from episteme.sft.examples import ToolQuestion
+from episteme.sft.trajectories import capture_trajectories, question_id, too_close
+
+TODAY = date(2026, 12, 8)
+PASSAGE = "Metformin reduced liver fat in adults with steatosis."
+GOOD = {"text": "Metformin reduced liver fat in adults.", "cites": ["pmcid:PMC1#2"]}
+UNKNOWN = {"text": "Metformin reduced liver fat in adults.", "cites": ["pmcid:PMC9#1"]}
+VERIFICATION = [
+    {"id": "lit-01", "kind": "literature", "question": "SJS", "expected_terms": ["D013262"]},
+    {
+        "id": "drug-01",
+        "kind": "drug_fact",
+        "question": "What is the approval status of metformin?",
+        "substance": "metformin",
+    },
+    {
+        "id": "drug-08",
+        "kind": "drug_fact",
+        "question": "Valproic acid?",
+        "substance": "valproic acid",
+    },
+]
+PLAN = {
+    "subquestions": [
+        {
+            "text": "liver fat",
+            "kind": "literature",
+            "tools": ["translate_question", "search_passages"],
+        }
+    ]
+}
+
+
+def _settings(**kw):
+    base = dataclasses.replace(
+        cfg.get_settings(),
+        harness_model="m1",
+        harness_base_url="http://127.0.0.1:9/v1",
+        harness_max_tool_calls=24,
+        harness_max_candidates=8,
+        qa_max_requests=12,
+        qa_question_time_s=1200,
+        qa_max_subquestions=4,
+        qa_max_hops=5,
+        qa_answer_retries=0,
+        qa_support_min_overlap=0.5,
+        qa_max_descriptors=3,
+        qa_min_articles=1,
+        qa_tool_result_chars=6000,
+        qa_hmac_key=None,
+    )
+    return dataclasses.replace(base, **kw)
+
+
+def _article(source: str = "pmc") -> dict:
+    return {
+        "article_id": "pmcid:PMC1",
+        "source": source,
+        "pmid": "11",
+        "pmcid": "PMC1",
+        "title": "Metformin and the liver",
+        "year": 2021,
+        "passages": [
+            {
+                "ord": 2,
+                "section_path": "Results",
+                "kind": "paragraph",
+                "text": PASSAGE,
+                "score": 0.9,
+                "scored_by": "cross_encoder",
+            }
+        ],
+    }
+
+
+class FakeService:
+    def __init__(self, source: str = "pmc"):
+        self.source = source
+
+    def translate_question(self, question):
+        return {
+            "terms": [
+                {"descriptor_ui": "D1", "descriptor_name": "Fatty Liver", "basis": "exact"},
+            ],
+            "notes": [],
+        }
+
+    def _search_passages_for(self, uis, question, include_narrower, max_articles):
+        return {
+            "status": "searched",
+            "articles": [_article(self.source)],
+            "provenance": {"notes": [], "rerank_model": "m"},
+        }
+
+
+class FakeReader:
+    def call(self, function, *args):
+        return []
+
+
+def _factory(settings, source: str = "pmc"):
+    def make(store):
+        return QATools(FakeReader(), FakeService(source), store, settings, TODAY)
+
+    return make
+
+
+def _final(**args):
+    def turn(messages, info):
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    return turn
+
+
+def _call(name, args):
+    return ModelResponse(parts=[ToolCallPart(name, args)])
+
+
+def _clean_turns(answer=None):
+    return [
+        _final(**PLAN),
+        _call("translate_question", {"question": "q"}),
+        _call("search_passages", {"descriptor_uis": ["D1"]}),
+        _final(**(answer or {"statements": [GOOD], "gaps": [], "status": "answered"})),
+    ]
+
+
+class Turns:
+    """A scripted model: each question takes the next list of turns."""
+
+    def __init__(self, *runs):
+        self.turns = [t for run in runs for t in run]
+        self.requests = 0
+
+    def __call__(self, messages, info):
+        self.requests += 1
+        turn = self.turns.pop(0)
+        return turn(messages, info) if callable(turn) else turn
+
+    def model(self):
+        return FunctionModel(self, model_name="teacher-x")
+
+
+def _questions(*texts):
+    return [ToolQuestion(t, "literature", f"seed {i}") for i, t in enumerate(texts)]
+
+
+def _capture(tmp_path, questions, turns, *, source="pmc", budget=10**9, settings=None):
+    settings = settings or _settings()
+    return capture_trajectories(
+        questions,
+        tmp_path,
+        settings=settings,
+        model=turns.model(),
+        tools_factory=_factory(settings, source),
+        verification=VERIFICATION,
+        budget_tokens=budget,
+        today=TODAY,
+    )
+
+
+def _lines(path):
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text("utf-8").splitlines() if line.strip()]
+
+
+@pytest.fixture
+def pmc_commercial(monkeypatch):
+    monkeypatch.setitem(LOOKUP_SOURCE_SUBSETS, "pmc", "commercial")
+
+
+# -- too_close ---------------------------------------------------------------------------
+def test_too_close_substance():
+    q = ToolQuestion("Is Metformin approved in the EU?", "drug_fact", "metformin")
+    assert too_close(q, VERIFICATION) is True
+    lit = ToolQuestion("What do trials say about metformin and liver fat?", "literature", "x")
+    assert too_close(lit, VERIFICATION) is True  # a substance match counts for any kind
+    two_words = ToolQuestion("Does valproic acid cause pancreatitis?", "drug_fact", "x")
+    assert too_close(two_words, VERIFICATION) is True
+    assert too_close(ToolQuestion("Is metformins a word?", "drug_fact", "x"), VERIFICATION) is False
+    other = ToolQuestion("Is lisinopril approved in the US?", "drug_fact", "lisinopril")
+    assert too_close(other, VERIFICATION) is False
+
+
+def test_too_close_descriptor_same_kind():
+    lit = ToolQuestion("Papers indexed with D013262 on skin reactions?", "literature", "x")
+    assert too_close(lit, VERIFICATION) is True
+    drug = ToolQuestion("Labels indexed with D013262 on skin reactions?", "drug_fact", "x")
+    assert too_close(drug, VERIFICATION) is False  # the descriptor belongs to a literature entry
+    other_ui = ToolQuestion("Papers indexed with D000001?", "literature", "x")
+    assert too_close(other_ui, VERIFICATION) is False
+
+
+# -- capture -----------------------------------------------------------------------------
+def test_capture_keeps_clean_run(tmp_path, pmc_commercial):
+    q = _questions("Does it reduce liver fat in adults with steatosis?")
+    out = _capture(tmp_path, q, Turns(_clean_turns()))
+    assert out["kept"] == 1 and out["stopped"] is None
+    records = _lines(tmp_path / "examples.jsonl")
+    assert [r["lineage"]["step"] for r in records] == ["plan", "answer"]
+    qid = question_id(q[0])
+    for r in records:
+        assert r["kind"] == "tool_use"
+        assert set(r) == {"kind", "messages", "tools", "lineage"}
+        lin = r["lineage"]
+        assert lin["row"] == qid and lin["source"] == "tool_use"
+        assert lin["teacher"] == "teacher-x"
+        assert lin["sources"] == ["pmc"]
+        assert lin["question_kind"] == "literature" and lin["seed"] == "seed 0"
+        assert r["messages"][0]["role"] == "system"
+        assert r["messages"][-1]["role"] == "assistant"
+        assert any(t["function"]["name"] == "final_result" for t in r["tools"])
+    names = {t["function"]["name"] for t in records[1]["tools"]}
+    assert {"translate_question", "search_passages"} <= names
+    plan_names = {t["function"]["name"] for t in records[0]["tools"]}
+    assert plan_names == {"final_result"}
+    assert PASSAGE in json.dumps(records[1]["messages"])
+    ledger = _lines(tmp_path / "requests.jsonl")
+    paid = [e for e in ledger if e["event"] == "paid"]
+    assert len(paid) == 1 and paid[0]["id"] == qid
+    assert paid[0]["input_tokens"] > 0 and paid[0]["output_tokens"] > 0
+    assert [e["outcome"] for e in ledger if e["event"] == "outcome"] == ["kept"]
+    manifest = json.loads((tmp_path / "manifest.json").read_text("utf-8"))
+    assert manifest["kind"] == "batch" and manifest["teacher"] == "teacher-x"
+    assert manifest["budget_used"] == paid[0]["tokens"] > 0
+    assert manifest["counts"]["kept"] == 1
+
+
+def test_capture_drops_non_commercial_source(tmp_path, monkeypatch):
+    monkeypatch.setitem(LOOKUP_SOURCE_SUBSETS, "faers", "pending")
+    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns()), source="faers")
+    assert out["kept"] == 0 and out["rejected"]["licence"] == 1
+    assert _lines(tmp_path / "examples.jsonl") == []
+    outcome = [e for e in _lines(tmp_path / "requests.jsonl") if e["event"] == "outcome"]
+    assert outcome[0]["reason"] == "licence"
+
+
+def test_capture_drops_source_missing_from_subsets(tmp_path):
+    # "pmc" is not in LOOKUP_SOURCE_SUBSETS: missing counts as not commercial.
+    assert "pmc" not in LOOKUP_SOURCE_SUBSETS
+    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns()))
+    assert out["rejected"]["licence"] == 1 and out["kept"] == 0
+
+
+def test_capture_drops_removed_statement(tmp_path, pmc_commercial):
+    # qa_answer_retries=0: the failing answer is accepted and finalize removes the statement.
+    answer = {"statements": [GOOD, UNKNOWN], "gaps": [], "status": "answered"}
+    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns(answer)))
+    assert out["kept"] == 0 and out["rejected"]["statements_removed"] == 1
+    assert _lines(tmp_path / "examples.jsonl") == []
+
+
+def test_capture_drops_no_supported_answer_without_gap(tmp_path, pmc_commercial):
+    answer = {"statements": [], "gaps": [], "status": "no_supported_answer"}
+    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns(answer)))
+    assert out["rejected"]["no_supported_answer_without_gap"] == 1 and out["kept"] == 0
+
+
+def test_capture_too_close_runs_nothing(tmp_path, pmc_commercial):
+    turns = Turns(_clean_turns())
+    q = [ToolQuestion("Is metformin approved?", "drug_fact", "metformin")]
+    out = _capture(tmp_path, q, turns)
+    assert out["rejected"]["too_close"] == 1 and turns.requests == 0
+    assert not any(e["event"] == "paid" for e in _lines(tmp_path / "requests.jsonl"))
+
+
+def test_capture_status_limit(tmp_path, pmc_commercial):
+    settings = _settings(qa_max_requests=2)
+    turns = Turns(
+        [
+            _final(**PLAN),
+            _call("translate_question", {"question": "q"}),
+            _call("search_passages", {"descriptor_uis": ["D1"]}),
+        ]
+    )
+    out = _capture(tmp_path, _questions("Liver fat?"), turns, settings=settings)
+    assert out["rejected"]["status_limit"] == 1 and out["kept"] == 0
+
+
+def test_capture_budget_stop(tmp_path, pmc_commercial):
+    qs = _questions("Liver fat one?", "Liver fat two?", "Liver fat three?")
+    first = _capture(tmp_path / "probe", qs[:1], Turns(_clean_turns()))
+    one_run = first["budget_used"]
+    assert one_run > 0
+    # Room for one run, not for one more of the same mean size.
+    turns = Turns(_clean_turns(), _clean_turns(), _clean_turns())
+    out = _capture(tmp_path / "b", qs, turns, budget=one_run + one_run // 2)
+    assert out["stopped"] == "budget"
+    assert out["kept"] == 1
+    records = _lines(tmp_path / "b" / "examples.jsonl")
+    assert len(records) == 2  # one whole pair, no partial record
+    assert {r["lineage"]["row"] for r in records} == {question_id(qs[0])}
+    manifest = json.loads((tmp_path / "b" / "manifest.json").read_text("utf-8"))
+    assert manifest["stopped"] == "budget"
+
+
+def test_capture_resume_skips_ledger_ids(tmp_path, pmc_commercial):
+    qs = _questions("Liver fat one?", "Liver fat two?")
+    first = _capture(tmp_path, qs[:1], Turns(_clean_turns()))
+    assert first["kept"] == 1
+    turns = Turns(_clean_turns())
+    second = _capture(tmp_path, qs, turns)
+    assert second["skipped_done"] == 1 and second["kept"] == 1
+    assert second["kept_before"] == 1
+    records = _lines(tmp_path / "examples.jsonl")
+    assert len(records) == 4
+    assert [r["lineage"]["row"] for r in records] == [question_id(q) for q in qs for _ in (0, 1)]
+    paid = [e for e in _lines(tmp_path / "requests.jsonl") if e["event"] == "paid"]
+    assert [e["id"] for e in paid] == [question_id(q) for q in qs]
+    assert (tmp_path / "manifest.run-001.json").exists()
+
+
+def test_capture_refuses_out_dir_of_another_kind(tmp_path):
+    (tmp_path / "examples.jsonl").write_text(json.dumps({"kind": "grounded_qa"}) + "\n", "utf-8")
+    with pytest.raises(ValueError, match="grounded_qa"):
+        _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns()))
+
+
+def test_question_id_is_stable():
+    a = ToolQuestion("Q?", "literature", "s")
+    assert question_id(a) == question_id(ToolQuestion("Q?", "literature", "s"))
+    assert question_id(a) != question_id(ToolQuestion("Q?", "drug_fact", "s"))
