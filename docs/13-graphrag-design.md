@@ -164,6 +164,8 @@ Whole answer: every gap note of the run is in `gaps` (a tool note that starts wi
 
 **Trace and personal data.** One JSON file per question under `EPISTEME_QA_TRACE_DIR/<date>/`. `verify` stores full traces (the questions are ours). `ask` stores only an HMAC-SHA256 of the question (key `EPISTEME_QA_HMAC_KEY`, at least 32 characters) and the tool and check records with fixed labels; tool result digests and cites that are not evidence ids are HMACs too; `translate_question` writes no question log in `ask` mode (`QuestionService(log_dir=None)`). The hash-chained audit trail of `11-gxp-data-integrity.md` comes with the redaction gate, before any real user question.
 
+**Stage result (2026-12-08).** On the prototype machine (Qwen3-4B, CPU, context 8192) the gate did not pass for capacity reasons: 21 of 49 questions hit the model request timeout and 3 exceeded the context; gaps were honest on every question, and the checks removed the one cited id that no tool gave. The owner accepted this as the prototype baseline; the gate is rerun on larger hardware. Details: drift log, `project-incubation-baseline.md`.
+
 **Limits of this stage.** A running tool call is bounded only by the database statement timeout (passage search 120 s, other reader calls 30 s); a thread cannot be stopped. The `label_changes` questions of the verification set (gap-2, gap-6, gap-7, gap-8) cannot have change facts: `episteme` holds one DailyMed snapshot (2026-11-10), so they are gap questions until a second snapshot exists (ruling R13).
 
 ## 6. Literature retrieval without vectors

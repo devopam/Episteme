@@ -2709,6 +2709,8 @@ The reason: real user questions can hold personal data. They wait for the redact
 
 #### 5.23.6 Troubleshooting
 
+- Many questions end with `limit` (`ModelTimeoutError`) or `error` (`exceed_context_size_error`): the machine is too small for the prompts. Tool results make prompts of 6,000 to 10,000 tokens. On the 4-thread CPU prototype with context 8192 (2026-12-08), 21 of 49 questions timed out and 3 exceeded the context. Start llama-server with a larger `-c` if memory allows, and raise `EPISTEME_HARNESS_REQUEST_TIMEOUT_S`.
+- On Windows, start llama-server with PowerShell `Start-Process` so it does not stop with the shell that started it.
 - `model server not reachable`: the server is not started, or still loading (about 3 minutes). Check `EPISTEME_HARNESS_BASE_URL`.
 - The server lists another model name: restart it with `--alias` equal to `EPISTEME_HARNESS_MODEL`.
 - A question ends with status `limit`: read the `limit` event of its trace. The cause is the request limit, the tool-call limit, the wall clock or the timeout of one model request.
