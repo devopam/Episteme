@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Document id="0000001" source="CancerGov" url="https://example.invalid/fixture/1">
+<Focus>Fixture Cancer</Focus>
+<FocusAnnotations><UMLS><CUIs><CUI>C0000000</CUI></CUIs></UMLS></FocusAnnotations>
+<QAPairs>
+<QAPair pid="1"><Question qid="0000001_1-1" qtype="information">What is Fixture Cancer?</Question>
+<Answer>
+  Fixture Cancer is a made-up disease for tests.
+</Answer></QAPair>
+<QAPair pid="2"><Question qid="0000001_1-2" qtype="symptoms">What are the symptoms of Fixture Cancer?</Question>
+<Answer>   </Answer></QAPair>
+<QAPair pid="3"><Question qid="0000001_1-3" qtype="treatment">How is Fixture Cancer treated?</Question>
+<Answer>Fixture Cancer is treated with fixtures.</Answer></QAPair>
+</QAPairs>
+</Document>

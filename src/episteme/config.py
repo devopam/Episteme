@@ -876,6 +876,9 @@ class Settings:
     ucum_essence_url: str = ""
     ucum_license_url: str = ""
     iso639_2_url: str = ""
+    # MedQuAD (SFT source), pinned commit. Both default in sources.env.
+    medquad_repo_url: str = ""
+    medquad_commit: str = ""
     edqm_stapi_base: str = ""
     edqm_stapi_login: str | None = field(default=None, repr=False)
     edqm_stapi_secret_key: str | None = field(default=None, repr=False)
@@ -1254,6 +1257,8 @@ def get_settings() -> Settings:
         ucum_essence_url=_get("UCUM_ESSENCE_URL") or "",
         ucum_license_url=_get("UCUM_LICENSE_URL") or "",
         iso639_2_url=_get("ISO639_2_URL") or "",
+        medquad_repo_url=_get("MEDQUAD_REPO_URL") or "",
+        medquad_commit=_get("MEDQUAD_COMMIT") or "",
         edqm_stapi_base=_get("EDQM_STAPI_BASE") or "",
         edqm_stapi_login=_get("EDQM_STAPI_LOGIN"),
         edqm_stapi_secret_key=_get("EDQM_STAPI_SECRET_KEY"),
