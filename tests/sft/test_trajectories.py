@@ -12,8 +12,10 @@ from pydantic_ai.models.function import FunctionModel
 
 import episteme.config as cfg
 from episteme.config import LOOKUP_SOURCE_SUBSETS
+from episteme.harness.qa.capture import harness_tool_schemas
 from episteme.harness.qa.tools import QATools
 from episteme.sft.examples import ToolQuestion
+from episteme.sft.render import RENDER_MODEL
 from episteme.sft.trajectories import capture_trajectories, question_id, too_close
 
 TODAY = date(2026, 12, 8)
@@ -67,10 +69,11 @@ def _settings(**kw):
     return dataclasses.replace(base, **kw)
 
 
-def _article(source: str = "pmc") -> dict:
+def _article(source: str = "pmc", license: str | None = "CC BY") -> dict:
     return {
         "article_id": "pmcid:PMC1",
         "source": source,
+        "license": license,
         "pmid": "11",
         "pmcid": "PMC1",
         "title": "Metformin and the liver",
@@ -89,8 +92,9 @@ def _article(source: str = "pmc") -> dict:
 
 
 class FakeService:
-    def __init__(self, source: str = "pmc"):
+    def __init__(self, source: str = "pmc", license: str | None = "CC BY"):
         self.source = source
+        self.license = license
 
     def translate_question(self, question):
         return {
@@ -103,19 +107,41 @@ class FakeService:
     def _search_passages_for(self, uis, question, include_narrower, max_articles):
         return {
             "status": "searched",
-            "articles": [_article(self.source)],
+            "articles": [_article(self.source, self.license)],
             "provenance": {"notes": [], "rerank_model": "m"},
         }
 
 
+def _claim_row(text, value, record_key, source):
+    return (
+        "claim",
+        1,
+        0,
+        text,
+        value,
+        "mapped",
+        1.0,
+        "b",
+        source,
+        "r1",
+        "f.json",
+        record_key,
+        "US",
+        "lic",
+    )
+
+
 class FakeReader:
+    def __init__(self, rows=None):
+        self.rows = rows or {}
+
     def call(self, function, *args):
-        return []
+        return list(self.rows.get(function, []))
 
 
-def _factory(settings, source: str = "pmc"):
+def _factory(settings, source: str = "pmc", license: str | None = "CC BY", rows=None):
     def make(store):
-        return QATools(FakeReader(), FakeService(source), store, settings, TODAY)
+        return QATools(FakeReader(rows), FakeService(source, license), store, settings, TODAY)
 
     return make
 
@@ -160,14 +186,24 @@ def _questions(*texts):
     return [ToolQuestion(t, "literature", f"seed {i}") for i, t in enumerate(texts)]
 
 
-def _capture(tmp_path, questions, turns, *, source="pmc", budget=10**9, settings=None):
+def _capture(
+    tmp_path,
+    questions,
+    turns,
+    *,
+    source="pmc",
+    license="CC BY",
+    rows=None,
+    budget=10**9,
+    settings=None,
+):
     settings = settings or _settings()
     return capture_trajectories(
         questions,
         tmp_path,
         settings=settings,
         model=turns.model(),
-        tools_factory=_factory(settings, source),
+        tools_factory=_factory(settings, source, license, rows),
         verification=VERIFICATION,
         budget_tokens=budget,
         today=TODAY,
@@ -178,11 +214,6 @@ def _lines(path):
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text("utf-8").splitlines() if line.strip()]
-
-
-@pytest.fixture
-def pmc_commercial(monkeypatch):
-    monkeypatch.setitem(LOOKUP_SOURCE_SUBSETS, "pmc", "commercial")
 
 
 # -- too_close ---------------------------------------------------------------------------
@@ -208,7 +239,7 @@ def test_too_close_descriptor_same_kind():
 
 
 # -- capture -----------------------------------------------------------------------------
-def test_capture_keeps_clean_run(tmp_path, pmc_commercial):
+def test_capture_keeps_clean_run(tmp_path):
     q = _questions("Does it reduce liver fat in adults with steatosis?")
     out = _capture(tmp_path, q, Turns(_clean_turns()))
     assert out["kept"] == 1 and out["stopped"] is None
@@ -226,6 +257,9 @@ def test_capture_keeps_clean_run(tmp_path, pmc_commercial):
         assert r["messages"][0]["role"] == "system"
         assert r["messages"][-1]["role"] == "assistant"
         assert any(t["function"]["name"] == "final_result" for t in r["tools"])
+    for r in records:
+        step = r["lineage"]["step"]
+        assert r["tools"] == harness_tool_schemas(step, model_name=RENDER_MODEL)
     names = {t["function"]["name"] for t in records[1]["tools"]}
     assert {"translate_question", "search_passages"} <= names
     plan_names = {t["function"]["name"] for t in records[0]["tools"]}
@@ -242,23 +276,69 @@ def test_capture_keeps_clean_run(tmp_path, pmc_commercial):
     assert manifest["counts"]["kept"] == 1
 
 
+DRUG_PLAN = {"subquestions": [{"text": "x", "kind": "drug_fact", "tools": ["resolve_entity"]}]}
+
+
 def test_capture_drops_non_commercial_source(tmp_path, monkeypatch):
+    # A reference lookup keeps the LOOKUP_SOURCE_SUBSETS rule: "faers" is not commercial.
     monkeypatch.setitem(LOOKUP_SOURCE_SUBSETS, "faers", "pending")
-    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns()), source="faers")
+    rows = {"resolve_entity": [_claim_row("Liver drug", "1", "unii:U1", "faers")]}
+    turns = Turns(
+        [
+            _final(**DRUG_PLAN),
+            _call("resolve_entity", {"text": "liver drug"}),
+            _final(statements=[], gaps=["unverified: no source"], status="no_supported_answer"),
+        ]
+    )
+    out = _capture(tmp_path, _questions("Liver fat?"), turns, rows=rows)
     assert out["kept"] == 0 and out["rejected"]["licence"] == 1
     assert _lines(tmp_path / "examples.jsonl") == []
     outcome = [e for e in _lines(tmp_path / "requests.jsonl") if e["event"] == "outcome"]
     assert outcome[0]["reason"] == "licence"
 
 
-def test_capture_drops_source_missing_from_subsets(tmp_path):
-    # "pmc" is not in LOOKUP_SOURCE_SUBSETS: missing counts as not commercial.
-    assert "pmc" not in LOOKUP_SOURCE_SUBSETS
-    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns()))
+def test_capture_drops_lookup_source_missing_from_subsets(tmp_path):
+    assert "nowhere_src" not in LOOKUP_SOURCE_SUBSETS
+    rows = {"resolve_entity": [_claim_row("Liver drug", "1", "unii:U1", "nowhere_src")]}
+    turns = Turns(
+        [
+            _final(**DRUG_PLAN),
+            _call("resolve_entity", {"text": "liver drug"}),
+            _final(statements=[], gaps=["unverified: no source"], status="no_supported_answer"),
+        ]
+    )
+    out = _capture(tmp_path, _questions("Liver fat?"), turns, rows=rows)
     assert out["rejected"]["licence"] == 1 and out["kept"] == 0
 
 
-def test_capture_drops_removed_statement(tmp_path, pmc_commercial):
+def test_capture_literature_licence_is_per_row(tmp_path):
+    # "pmc" is not in LOOKUP_SOURCE_SUBSETS: article evidence is licensed by its row licence.
+    assert "pmc" not in LOOKUP_SOURCE_SUBSETS
+    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns()), license="CC0")
+    assert out["kept"] == 1
+    lineage = _lines(tmp_path / "examples.jsonl")[0]["lineage"]
+    assert lineage["licenses"] == ["CC0"]
+
+
+def test_capture_drops_open_metadata_abstract(tmp_path):
+    out = _capture(
+        tmp_path, _questions("Liver fat?"), Turns(_clean_turns()), source="pubmed", license="NLM"
+    )
+    assert out["rejected"]["licence"] == 1 and out["kept"] == 0
+
+
+def test_capture_drops_non_commercial_passage_licence(tmp_path):
+    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns()), license="CC BY-NC")
+    assert out["rejected"]["licence"] == 1 and out["kept"] == 0
+
+
+@pytest.mark.parametrize("license", [None, ""])
+def test_capture_drops_passage_without_licence(tmp_path, license):
+    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns()), license=license)
+    assert out["rejected"]["licence"] == 1 and out["kept"] == 0
+
+
+def test_capture_drops_removed_statement(tmp_path):
     # qa_answer_retries=0: the failing answer is accepted and finalize removes the statement.
     answer = {"statements": [GOOD, UNKNOWN], "gaps": [], "status": "answered"}
     out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns(answer)))
@@ -266,13 +346,13 @@ def test_capture_drops_removed_statement(tmp_path, pmc_commercial):
     assert _lines(tmp_path / "examples.jsonl") == []
 
 
-def test_capture_drops_no_supported_answer_without_gap(tmp_path, pmc_commercial):
+def test_capture_drops_no_supported_answer_without_gap(tmp_path):
     answer = {"statements": [], "gaps": [], "status": "no_supported_answer"}
     out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns(answer)))
     assert out["rejected"]["no_supported_answer_without_gap"] == 1 and out["kept"] == 0
 
 
-def test_capture_too_close_runs_nothing(tmp_path, pmc_commercial):
+def test_capture_too_close_runs_nothing(tmp_path):
     turns = Turns(_clean_turns())
     q = [ToolQuestion("Is metformin approved?", "drug_fact", "metformin")]
     out = _capture(tmp_path, q, turns)
@@ -280,7 +360,7 @@ def test_capture_too_close_runs_nothing(tmp_path, pmc_commercial):
     assert not any(e["event"] == "paid" for e in _lines(tmp_path / "requests.jsonl"))
 
 
-def test_capture_status_limit(tmp_path, pmc_commercial):
+def test_capture_status_limit(tmp_path):
     settings = _settings(qa_max_requests=2)
     turns = Turns(
         [
@@ -293,7 +373,7 @@ def test_capture_status_limit(tmp_path, pmc_commercial):
     assert out["rejected"]["status_limit"] == 1 and out["kept"] == 0
 
 
-def test_capture_budget_stop(tmp_path, pmc_commercial):
+def test_capture_budget_stop(tmp_path):
     qs = _questions("Liver fat one?", "Liver fat two?", "Liver fat three?")
     first = _capture(tmp_path / "probe", qs[:1], Turns(_clean_turns()))
     one_run = first["budget_used"]
@@ -310,7 +390,7 @@ def test_capture_budget_stop(tmp_path, pmc_commercial):
     assert manifest["stopped"] == "budget"
 
 
-def test_capture_resume_skips_ledger_ids(tmp_path, pmc_commercial):
+def test_capture_resume_skips_ledger_ids(tmp_path):
     qs = _questions("Liver fat one?", "Liver fat two?")
     first = _capture(tmp_path, qs[:1], Turns(_clean_turns()))
     assert first["kept"] == 1

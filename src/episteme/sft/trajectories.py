@@ -3,7 +3,8 @@
 Each ``ToolQuestion`` runs through ``run_question`` in ``verify`` mode with ``capture``
 on, the teacher as the agent model. A run that passes every rule gives two training
 records (``to_training_record`` shape): the ``plan`` step and the ``answer`` step, with
-the same ``lineage.row``.
+the same ``lineage.row``. Their ``tools`` lists are rendered with ``RENDER_MODEL``, the
+profile of every other training record.
 
 The question id is ``tq-`` and the first 16 hex digits of the sha256 of the question's
 kind, seed and text: ``ToolQuestion`` holds no id, and assembly splits by this id.
@@ -16,11 +17,14 @@ Rejection reasons, in the order they are checked:
 - ``statements_removed``: ``finalize`` removed a statement, a gap or a background item.
   This also drops a run whose last allowed attempt still failed the checks: its
   captured ``final_result`` holds the answer before ``finalize``.
-- ``licence``: a provenance source is not ``commercial`` in
-  ``config.LOOKUP_SOURCE_SUBSETS`` (``pending`` included), or is missing from it. The
-  sources are those of the kept statements and of every evidence item the tools
-  returned (the tool replies are in the training messages). MeSH term items carry no
-  source and are not checked; any other item with no source fails the check.
+- ``licence``: checked on the kept statements and on every evidence item the tools
+  returned (the tool replies are in the training messages). An article or passage item
+  (from a literature tool, or with an article source such as ``pmc`` or ``pubmed``) is
+  licensed per row: its provenance ``license`` must map to ``commercial`` by
+  ``subset_from_license``; a missing or empty licence fails. Any other item keeps the
+  lookup rule: its source must be ``commercial`` in ``config.LOOKUP_SOURCE_SUBSETS``
+  (``pending`` included in the refusal), and a missing source fails. MeSH term items
+  carry no source and are not checked.
 - ``no_supported_answer_without_gap``: status ``no_supported_answer`` and no gap.
 
 Ledger and restart (as ``generate_batch``): ``requests.jsonl`` and ``examples.jsonl``
@@ -42,11 +46,13 @@ import logging
 import os
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 from episteme.config import LOOKUP_SOURCE_SUBSETS
+from episteme.data.article_schema import subset_from_license
 from episteme.harness.qa.answer import _DESCRIPTOR_UI
 from episteme.harness.qa.capture import harness_tool_schemas
 from episteme.harness.qa.evidence import EvidenceStore
@@ -62,6 +68,7 @@ from episteme.sft.batch import (
 )
 from episteme.sft.examples import ToolQuestion
 from episteme.sft.manifest import write_manifest
+from episteme.sft.render import RENDER_MODEL
 
 log = logging.getLogger(__name__)
 
@@ -156,25 +163,77 @@ def question_id(question: ToolQuestion) -> str:
 
 
 # -- one run -------------------------------------------------------------------------------
-def _provenance_row(result: RunResult, store: EvidenceStore | None) -> dict:
-    """The run's provenance dicts as a ``tool_results`` row, for ``lookup_sources``."""
-    provs: list[Any] = []
+# Tools whose evidence is articles or passages, and the article sources: licensed per
+# row by the provenance ``license``, not per source.
+LITERATURE_TOOLS = frozenset({"search_passages", "literature_by_terms", "literature_by_substance"})
+ARTICLE_SOURCES = frozenset({"pmc", "pubmed", "openalex", "bookshelf"})
+
+
+@dataclass
+class _Licence:
+    """The provenance of a run, split by licence rule."""
+
+    lookup_row: dict  # reference lookups, as a ``tool_results`` row for ``lookup_sources``
+    article_licenses: list[Any]  # the ``license`` of each article or passage item
+    article_sources: set[str]  # the sources of the article and passage items
+
+    def sources(self) -> list[str]:
+        """Every provenance source: the lookups' and the articles'."""
+        found = {str(s) for s in lookup_sources(self.lookup_row)} | self.article_sources
+        return sorted(found)
+
+    def refusal(self, lookup_subsets: dict[str, str]) -> str | None:
+        bad = sorted(
+            {
+                str(lic)
+                for lic in self.article_licenses
+                if not isinstance(lic, str)
+                or not lic.strip()
+                or subset_from_license(lic.strip()) != "commercial"
+            }
+        )
+        if bad:
+            return f"article licences not commercial: {bad}"
+        if lookup_sources(self.lookup_row):
+            refusal = _lookup_reason(self.lookup_row, lookup_subsets)
+            if refusal is not None:
+                return refusal[1]
+        return None
+
+
+def _licence_of(result: RunResult, store: EvidenceStore | None) -> _Licence:
+    """The provenance of the kept statements and of every evidence item the tools
+    returned. Article and passage items (a literature tool, or an article source) go by
+    their ``license``; other items by their source. MeSH term items carry neither."""
+    items: list[tuple[str | None, Any]] = []
     if result.final is not None:
         for statement in result.final.statements:
-            provs += list(statement.get("provenance") or [])
+            tools = [e.get("tool") for e in statement.get("evidence") or []]
+            for i, prov in enumerate(statement.get("provenance") or []):
+                items.append((tools[i] if i < len(tools) else None, prov))
     if store is not None:
         for eid in sorted(store.ids()):
             e = store.get(eid)
             if e is None or e.kind == "term":
                 continue  # MeSH terms carry no source
+            items.append((e.source_tool, e.provenance))
+    claims: list[dict] = []
+    licenses: list[Any] = []
+    article_sources: set[str] = set()
+    for tool, prov in items:
+        prov = prov if isinstance(prov, dict) else {}
+        if tool in LITERATURE_TOOLS or prov.get("source") in ARTICLE_SOURCES:
+            licenses.append(prov.get("license"))
+            if prov.get("source"):
+                article_sources.add(str(prov["source"]))
+        else:
             # No source key gives None, which no subset holds: the check fails closed.
-            provs.append({"source": (e.provenance or {}).get("source")})
-    claims = [{"provenance": p if isinstance(p, dict) else {"source": None}} for p in provs]
-    return {"tool_results": [{"claims": claims}]}
+            claims.append({"provenance": {"source": prov.get("source")}})
+    return _Licence({"tool_results": [{"claims": claims}]}, licenses, article_sources)
 
 
 def _reject_reason(
-    result: RunResult, row: dict, lookup_subsets: dict[str, str]
+    result: RunResult, licence: _Licence, lookup_subsets: dict[str, str]
 ) -> tuple[str, str] | None:
     if result.status == "limit":
         return "status_limit", "the run ended at a limit"
@@ -185,10 +244,8 @@ def _reject_reason(
         return "status_error", "the run captured no messages of both steps"
     if final.removed or final.gaps_removed or final.background_removed:
         return "statements_removed", "finalize removed a statement, gap or background item"
-    if lookup_sources(row):
-        refusal = _lookup_reason(row, lookup_subsets)
-        if refusal is not None:
-            return "licence", refusal[1]
+    if (detail := licence.refusal(lookup_subsets)) is not None:
+        return "licence", detail
     if final.status == "no_supported_answer" and not final.gaps:
         return "no_supported_answer_without_gap", "no supported answer and no gap"
     return None
@@ -262,7 +319,8 @@ def capture_trajectories(
 
     def tools_of(step: str) -> list[dict]:
         if step not in schemas:
-            schemas[step] = harness_tool_schemas(step, settings=settings)  # type: ignore[arg-type]
+            # One PydanticAI profile for every training record: the student's.
+            schemas[step] = harness_tool_schemas(step, model_name=RENDER_MODEL)  # type: ignore[arg-type]
         return json.loads(json.dumps(schemas[step]))
 
     def note(q: ToolQuestion, qid: str, outcome: str, ledger=None, detail: str = "") -> None:
@@ -324,8 +382,8 @@ def capture_trajectories(
                 },
             )
             paid_ids.add(qid)
-            row = _provenance_row(result, stores[0] if stores else None)
-            refusal = _reject_reason(result, row, lookup_subsets)
+            licence = _licence_of(result, stores[0] if stores else None)
+            refusal = _reject_reason(result, licence, lookup_subsets)
             if refusal is not None:
                 note(q, qid, refusal[0], ledger, refusal[1])
                 continue
@@ -337,7 +395,8 @@ def capture_trajectories(
                 "seed": q.seed,
                 "teacher": teacher,
                 "status": result.final.status,
-                "sources": [str(s) for s in lookup_sources(row)],
+                "sources": licence.sources(),
+                "licenses": sorted({str(x) for x in licence.article_licenses}),
             }
             records = [
                 {
@@ -371,6 +430,7 @@ def capture_trajectories(
             "budget_tokens": budget_tokens,
             "teacher_model": teacher,
             "harness_model": getattr(settings, "harness_model", None),
+            "render_model": RENDER_MODEL,
             "lookup_subsets": dict(sorted(lookup_subsets.items())),
             "verification_ids": sorted(str(e.get("id")) for e in verification),
             "today": today.isoformat(),
