@@ -33,6 +33,9 @@ TERMS_REPLY = {
 TERMS = {"reply": TERMS_REPLY, "descriptor_uis": ["D005234", "D008687"]}
 
 
+NO_UI_TERMS = {"reply": TERMS_REPLY, "descriptor_uis": []}
+
+
 def _gqa_record(**kw) -> dict:
     return to_training_record(gqa, kind="grounded_qa", lineage=LINEAGE, terms=TERMS, **kw)
 
@@ -112,9 +115,10 @@ def test_render_medquad_plain_chat():
 )
 def test_render_abstain_status(reason, gap):
     rec = to_training_record(
-        Abstain("What is the sales volume?", reason), kind="abstain", lineage={}
+        Abstain("What is the sales volume?", reason), kind="abstain", lineage={}, terms=NO_UI_TERMS
     )
-    assert [m["role"] for m in rec["messages"]] == ["system", "user", "assistant"]
+    roles = [m["role"] for m in rec["messages"]]
+    assert roles == ["system", "user", "assistant", "tool", "assistant"]
     assert rec["tools"]
     answer = _final(rec)
     assert answer["status"] == "no_supported_answer" and answer["statements"] == []
@@ -123,7 +127,7 @@ def test_render_abstain_status(reason, gap):
 
 def test_render_background():
     ex = Background("Why adjust metformin?", ("Clearance falls with kidney function.",), REF)
-    rec = to_training_record(ex, kind="background", lineage=LINEAGE)
+    rec = to_training_record(ex, kind="background", lineage=LINEAGE, terms=NO_UI_TERMS)
     answer = _final(rec)
     assert answer == {
         "statements": [],
@@ -136,9 +140,9 @@ def test_render_background():
 def test_rendered_answer_validates():
     examples = [
         (gqa, "grounded_qa", TERMS),
-        (Abstain("Q about company data?", MAH_MARKER), "abstain", None),
-        (Abstain("Q nobody can confirm?", "unverified"), "abstain", None),
-        (Background("Why?", ("Kidneys clear the drug.",), REF), "background", None),
+        (Abstain("Q about company data?", MAH_MARKER), "abstain", NO_UI_TERMS),
+        (Abstain("Q nobody can confirm?", "unverified"), "abstain", TERMS),
+        (Background("Why?", ("Kidneys clear the drug.",), REF), "background", NO_UI_TERMS),
     ]
     for ex, kind, terms in examples:
         rec = to_training_record(ex, kind=kind, lineage={}, terms=terms)
@@ -150,7 +154,7 @@ def test_rendered_answer_validates():
 
 def test_render_refuses_mismatch_and_unknown_kind():
     with pytest.raises(ValueError):
-        to_training_record(gqa, kind="abstain", lineage={})
+        to_training_record(gqa, kind="abstain", lineage={}, terms=TERMS)
     with pytest.raises(ValueError):
         to_training_record(gqa, kind="grounded_qa", lineage={})  # no terms
     with pytest.raises(ValueError):
@@ -188,3 +192,37 @@ def test_grounded_qa_terms_reply_as_json_text_is_sent_unchanged():
 def test_grounded_qa_refuses_bad_terms(terms):
     with pytest.raises(ValueError):
         to_training_record(gqa, kind="grounded_qa", lineage={}, terms=terms)
+
+
+def _plan_tools(rec: dict) -> list[str]:
+    system = rec["messages"][0]["content"]
+    plan = json.loads(system.split("Follow this plan:\n", 1)[1].split("\n\nRules:", 1)[0])
+    return [t for sub in plan["subquestions"] for t in sub["tools"]]
+
+
+@pytest.mark.parametrize(
+    "ex",
+    [
+        Abstain("What is the sales volume?", MAH_MARKER),
+        Background("Why adjust metformin?", ("Kidneys clear the drug.",), REF),
+    ],
+)
+def test_abstain_and_background_call_translate_question_first(ex):
+    kind = "abstain" if isinstance(ex, Abstain) else "background"
+    rec = to_training_record(ex, kind=kind, lineage={}, terms=NO_UI_TERMS)
+    msgs = rec["messages"]
+    calls = [c for m in msgs for c in m.get("tool_calls") or []]
+    assert [c["function"]["name"] for c in calls] == ["translate_question", "final_result"]
+    assert [c["id"] for c in calls] == ["call_0", "call_1"]
+    assert json.loads(calls[0]["function"]["arguments"]) == {"question": ex.question}
+    assert msgs[3]["tool_call_id"] == "call_0"
+    assert json.loads(msgs[3]["content"]) == TERMS_REPLY
+    assert _plan_tools(rec) == ["translate_question"]
+    with pytest.raises(ValueError):
+        to_training_record(ex, kind=kind, lineage={})
+    with pytest.raises(ValueError):
+        to_training_record(ex, kind=kind, lineage={}, terms={"descriptor_uis": []})
+
+
+def test_grounded_qa_plan_names_both_tools():
+    assert _plan_tools(_gqa_record()) == ["translate_question", "search_passages"]

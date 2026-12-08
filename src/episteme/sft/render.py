@@ -13,9 +13,13 @@ the harness model gets. A tuned model then works with the harness unchanged.
   reply holds the passage as the one passage of one article, in the shape
   ``QATools.search_passages`` returns. The answer is one statement that cites the
   passage.
-- ``abstain``: no tool call; ``final_result`` with no statements and one gap
-  (``ABSTAIN_GAPS``).
-- ``background``: no tool call; ``final_result`` with no statements and the background.
+- ``abstain``: a ``translate_question`` call and its reply, then ``final_result`` with
+  no statements and one gap (``ABSTAIN_GAPS``).
+- ``background``: a ``translate_question`` call and its reply, then ``final_result``
+  with no statements and the background.
+
+Each record's plan names exactly the tools its messages call, so no record teaches the
+model to leave a planned tool uncalled.
 - ``medquad``: plain chat (user, assistant), no system message and no tools.
 """
 
@@ -67,10 +71,10 @@ def _tools(model_name: str) -> list[dict]:
     return harness_tool_schemas("answer", model_name=model_name)
 
 
-def _instructions(question: str) -> str:
+def _instructions(question: str, tools: list[str]) -> str:
     """The answer instructions as ``_answer_agent`` formats them, with a one-step
-    literature plan."""
-    sub = SubQuestion(text=question, kind="literature", tools=[TRANSLATE_TOOL, SEARCH_TOOL])
+    literature plan that names ``tools``."""
+    sub = SubQuestion(text=question, kind="literature", tools=tools)
     return ANSWER_INSTRUCTIONS.format(
         plan=Plan(subquestions=[sub]).model_dump_json(indent=1),
         max_descriptors=get_settings().qa_max_descriptors,
@@ -78,20 +82,25 @@ def _instructions(question: str) -> str:
     )
 
 
+def _checked_reply(terms: dict | None) -> Any:
+    """The ``translate_question`` reply content of ``terms``; ``ValueError`` when absent."""
+    if not isinstance(terms, dict) or terms.get("reply") is None:
+        raise ValueError("terms need the translate_question reply")
+    return terms["reply"]
+
+
 def _checked_terms(terms: dict | None) -> tuple[Any, list[str]]:
     """The ``translate_question`` reply content and the descriptor UIs of ``terms``.
     Raises ``ValueError`` unless the UIs are 1 to ``qa_max_descriptors`` UIs that the
     reply's terms give. A reply given as JSON text is sent unchanged."""
-    if not isinstance(terms, dict) or "reply" not in terms:
-        raise ValueError("grounded_qa needs terms: the translate_question reply and its UIs")
-    reply = terms["reply"]
+    reply = _checked_reply(terms)
     try:
         parsed = json.loads(reply) if isinstance(reply, str) else reply
     except ValueError:
         raise ValueError("terms reply is not JSON") from None
     items = parsed.get("terms") if isinstance(parsed, dict) else None
     known = {t.get("descriptor_ui") for t in items or [] if isinstance(t, dict)}
-    uis = terms.get("descriptor_uis")
+    uis = (terms or {}).get("descriptor_uis")
     if not isinstance(uis, list) or not uis or not all(isinstance(u, str) for u in uis):
         raise ValueError("terms need 1 or more descriptor UIs")
     cap = get_settings().qa_max_descriptors
@@ -124,8 +133,11 @@ def _answer(
     return out
 
 
-def _harness_messages(example: Example, terms: dict | None) -> tuple[str, list[ModelMessage]]:
-    """The question and the PydanticAI messages of the answer step of ``example``."""
+def _harness_messages(
+    example: Example, terms: dict | None
+) -> tuple[str, list[str], list[ModelMessage]]:
+    """The question, the planned tools and the PydanticAI messages of the answer step of
+    ``example``."""
     question = example.question
     msgs: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(question)])]
     n = 0
@@ -146,17 +158,20 @@ def _harness_messages(example: Example, terms: dict | None) -> tuple[str, list[M
             {"descriptor_uis": uis},
             _search_reply(example.passage_ref, example.passage),
         )
+        planned = [TRANSLATE_TOOL, SEARCH_TOOL]
         statement = {"text": example.answer, "cites": [example.passage_ref]}
         answer = _answer([statement], [], "answered")
-    elif isinstance(example, Abstain):
-        gap = ABSTAIN_GAPS[example.reason]
-        answer = _answer([], [gap], "no_supported_answer")
-    elif isinstance(example, Background):
-        answer = _answer([], [], "no_supported_answer", list(example.background))
+    elif isinstance(example, Abstain | Background):
+        call(TRANSLATE_TOOL, {"question": question}, _checked_reply(terms))
+        planned = [TRANSLATE_TOOL]
+        if isinstance(example, Abstain):
+            answer = _answer([], [ABSTAIN_GAPS[example.reason]], "no_supported_answer")
+        else:
+            answer = _answer([], [], "no_supported_answer", list(example.background))
     else:  # pragma: no cover - guarded by to_training_record
         raise ValueError(f"no harness rendering for {type(example).__name__}")
     msgs.append(ModelResponse(parts=[ToolCallPart(OUTPUT_TOOL, answer, f"call_{n}")]))
-    return question, msgs
+    return question, planned, msgs
 
 
 def to_training_record(
@@ -170,8 +185,10 @@ def to_training_record(
     """``{"kind", "messages", "tools", "lineage"}`` for ``example``: OpenAI chat messages
     and the OpenAI ``tools`` list (``[]`` for plain chat). ``grounded_qa`` needs ``terms``:
     ``{"reply": <translate_question reply content>, "descriptor_uis": [<1 to
-    qa_max_descriptors UIs of that reply>]}``. Raises ``ValueError`` for a kind with no
-    rendering, an example of another kind, or missing or bad ``terms``."""
+    qa_max_descriptors UIs of that reply>]}``. ``abstain`` and ``background`` need
+    ``terms`` with the reply; their ``descriptor_uis`` may be empty. Raises
+    ``ValueError`` for a kind with no rendering, an example of another kind, or missing
+    or bad ``terms``."""
     expected = _TYPES.get(kind)
     if expected is None:
         raise ValueError(f"no training record for kind {kind!r}; expected one of {list(_TYPES)}")
@@ -179,7 +196,7 @@ def to_training_record(
         raise ValueError(f"kind {kind!r} needs a {expected.__name__}, not {type(example).__name__}")
     if isinstance(example, MedQuADExample):
         return {"kind": kind, "messages": example.to_chat(), "tools": [], "lineage": lineage}
-    question, msgs = _harness_messages(example, terms)
-    messages = to_openai_messages(_instructions(question), msgs, model_name=model_name)
+    question, planned, msgs = _harness_messages(example, terms)
+    messages = to_openai_messages(_instructions(question, planned), msgs, model_name=model_name)
     tools = copy.deepcopy(_tools(model_name))
     return {"kind": kind, "messages": messages, "tools": tools, "lineage": lineage}
