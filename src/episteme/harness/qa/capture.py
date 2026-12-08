@@ -148,11 +148,12 @@ def harness_tool_schemas(
     step: Literal["plan", "answer"],
     *,
     settings: Any = None,
-    model_name: str = DEFAULT_HARNESS_MODEL,
+    model_name: str | None = None,
 ) -> list[dict]:
     """The OpenAI ``tools`` list that ``step`` sends, with the ``final_result`` output tool.
     A ``FunctionModel`` records the request parameters of the step's agent (no network);
-    ``OpenAIChatModel`` prepares and maps them as it does for a request."""
+    ``OpenAIChatModel`` prepares and maps them as it does for a request. ``model_name``
+    defaults to ``settings.harness_model``, the name ``run_question`` renders messages with."""
     from datetime import date
 
     from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -167,6 +168,7 @@ def harness_tool_schemas(
     if step not in ("plan", "answer"):
         raise ValueError(f"step must be plan or answer, not {step!r}")
     settings = settings if settings is not None else get_settings()
+    model_name = model_name or settings.harness_model
     seen: list[ModelRequestParameters] = []
 
     def record(messages: list[ModelMessage], info: AgentInfo) -> Any:

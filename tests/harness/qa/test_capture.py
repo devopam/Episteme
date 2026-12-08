@@ -344,6 +344,10 @@ def test_tool_schemas_include_final_result():
     plan = harness_tool_schemas("plan")
     assert [t["function"]["name"] for t in plan] == ["final_result"]
     assert all(t["type"] == "function" for t in plan)
+    # The same schemas from the settings the run uses (harness_model names the profile).
+    assert harness_tool_schemas("answer", settings=_settings()) == harness_tool_schemas(
+        "answer", model_name="m1"
+    )
 
 
 # -- fidelity against the wire ------------------------------------------------------------------
