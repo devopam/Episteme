@@ -16,7 +16,12 @@ from episteme.harness.qa.capture import harness_tool_schemas
 from episteme.harness.qa.tools import QATools
 from episteme.sft.examples import ToolQuestion
 from episteme.sft.render import RENDER_MODEL
-from episteme.sft.trajectories import capture_trajectories, question_id, too_close
+from episteme.sft.trajectories import (
+    capture_trajectories,
+    names_substance,
+    question_id,
+    too_close,
+)
 
 TODAY = date(2026, 12, 8)
 PASSAGE = "Metformin reduced liver fat in adults with steatosis."
@@ -92,16 +97,17 @@ def _article(source: str = "pmc", license: str | None = "CC BY") -> dict:
 
 
 class FakeService:
-    def __init__(self, source: str = "pmc", license: str | None = "CC BY"):
+    def __init__(self, source: str = "pmc", license: str | None = "CC BY", notes=None):
         self.source = source
         self.license = license
+        self.notes = list(notes or [])
 
     def translate_question(self, question):
         return {
             "terms": [
                 {"descriptor_ui": "D1", "descriptor_name": "Fatty Liver", "basis": "exact"},
             ],
-            "notes": [],
+            "notes": list(self.notes),
         }
 
     def _search_passages_for(self, uis, question, include_narrower, max_articles):
@@ -139,9 +145,10 @@ class FakeReader:
         return list(self.rows.get(function, []))
 
 
-def _factory(settings, source: str = "pmc", license: str | None = "CC BY", rows=None):
+def _factory(settings, source="pmc", license="CC BY", rows=None, notes=None):
     def make(store):
-        return QATools(FakeReader(rows), FakeService(source, license), store, settings, TODAY)
+        service = FakeService(source, license, notes)
+        return QATools(FakeReader(rows), service, store, settings, TODAY)
 
     return make
 
@@ -194,6 +201,7 @@ def _capture(
     source="pmc",
     license="CC BY",
     rows=None,
+    notes=None,
     budget=10**9,
     settings=None,
 ):
@@ -203,7 +211,7 @@ def _capture(
         tmp_path,
         settings=settings,
         model=turns.model(),
-        tools_factory=_factory(settings, source, license, rows),
+        tools_factory=_factory(settings, source, license, rows, notes),
         verification=VERIFICATION,
         budget_tokens=budget,
         today=TODAY,
@@ -416,3 +424,51 @@ def test_question_id_is_stable():
     a = ToolQuestion("Q?", "literature", "s")
     assert question_id(a) == question_id(ToolQuestion("Q?", "literature", "s"))
     assert question_id(a) != question_id(ToolQuestion("Q?", "drug_fact", "s"))
+
+
+def test_capture_drops_run_whose_model_left_out_a_gap(tmp_path):
+    # The tool gives a gap note; the model's answer omits it, finalize adds it. The
+    # captured messages hold the answer without it, so the run is dropped.
+    out = _capture(
+        tmp_path,
+        _questions("Liver fat?"),
+        Turns(_clean_turns()),
+        notes=["unmatched: steatosis"],
+    )
+    assert out["rejected"]["gaps_missing"] == 1 and out["kept"] == 0
+    assert _lines(tmp_path / "examples.jsonl") == []
+    manifest = json.loads((tmp_path / "manifest.json").read_text("utf-8"))
+    assert manifest["counts"]["rejected_gaps_missing"] == 1
+
+
+def test_capture_keeps_run_whose_model_names_the_gap(tmp_path):
+    answer = {"statements": [GOOD], "gaps": ["unmatched: steatosis"], "status": "answered"}
+    out = _capture(
+        tmp_path,
+        _questions("Liver fat?"),
+        Turns(_clean_turns(answer)),
+        notes=["unmatched: steatosis"],
+    )
+    assert out["kept"] == 1
+
+
+def test_no_supported_answer_with_only_added_gap_is_gaps_missing(tmp_path):
+    answer = {"statements": [], "gaps": [], "status": "no_supported_answer"}
+    out = _capture(
+        tmp_path,
+        _questions("Liver fat?"),
+        Turns(_clean_turns(answer)),
+        notes=["unmatched: steatosis"],
+    )
+    assert out["rejected"]["gaps_missing"] == 1
+    assert out["rejected"]["no_supported_answer_without_gap"] == 0
+
+
+def test_names_substance_whole_word():
+    excluded = {"metformin", "valproic acid"}
+    assert names_substance("Metformin Hydrochloride", excluded)
+    assert names_substance("METFORMIN", excluded)
+    assert names_substance("Valproic Acid Sodium", excluded)
+    assert not names_substance("Metforminol", excluded)
+    assert not names_substance("Valproic", excluded)
+    assert not names_substance("Lisinopril", excluded)

@@ -17,6 +17,9 @@ Rejection reasons, in the order they are checked:
 - ``statements_removed``: ``finalize`` removed a statement, a gap or a background item.
   This also drops a run whose last allowed attempt still failed the checks: its
   captured ``final_result`` holds the answer before ``finalize``.
+- ``gaps_missing``: ``finalize`` added a gap (``gaps_added``): the model left out a tool
+  gap note. The captured answer holds the model's answer without it, so it would teach
+  the omission.
 - ``licence``: checked on the kept statements and on every evidence item the tools
   returned (the tool replies are in the training messages). An article or passage item
   (from a literature tool, or with an article source such as ``pmc`` or ``pubmed``) is
@@ -25,7 +28,8 @@ Rejection reasons, in the order they are checked:
   lookup rule: its source must be ``commercial`` in ``config.LOOKUP_SOURCE_SUBSETS``
   (``pending`` included in the refusal), and a missing source fails. MeSH term items
   carry no source and are not checked.
-- ``no_supported_answer_without_gap``: status ``no_supported_answer`` and no gap.
+- ``no_supported_answer_without_gap``: status ``no_supported_answer`` and no gap of the
+  model's own (``FinalAnswer.model_gaps``).
 
 Ledger and restart (as ``generate_batch``): ``requests.jsonl`` and ``examples.jsonl``
 are append-only. After each run a ``paid`` line with the question id and its input and
@@ -80,6 +84,7 @@ REJECT_REASONS: tuple[str, ...] = (
     "status_limit",
     "status_error",
     "statements_removed",
+    "gaps_missing",
     "licence",
     "no_supported_answer_without_gap",
 )
@@ -101,11 +106,19 @@ SELECT s.preferred_name
  WHERE s.preferred_name IS NOT NULL
    AND btrim(s.preferred_name) <> ''
    AND EXISTS (SELECT 1 FROM episteme.label_substance l WHERE l.unii = s.unii)
-   AND NOT (lower(s.preferred_name) = ANY(%s::text[]))
  GROUP BY s.preferred_name
  ORDER BY md5(s.preferred_name || %s::text), s.preferred_name
- LIMIT %s
 """
+# Rows fetched per round trip while the seed names are filtered.
+_SEED_FETCH = 1000
+
+
+def names_substance(name: str, excluded: set[str]) -> bool:
+    """True when ``name`` holds one of ``excluded`` as a whole word or phrase,
+    case-insensitive ("Metformin Hydrochloride" holds "metformin")."""
+    return any(
+        re.search(rf"(?<!\w){re.escape(x)}(?!\w)", name, re.IGNORECASE) for x in excluded if x
+    )
 
 
 def _seed_id(prefix: str, topic: str) -> str:
@@ -118,16 +131,24 @@ def tool_question_seeds(
     """Seed rows ``{id, kind, topic}`` for the ``tool_question`` batch.
 
     Drug rows: ``n_drug`` distinct ``episteme.substance.preferred_name`` of substances with
-    a row in ``episteme.label_substance`` (joined on ``unii``), none in
-    ``exclude_substances`` (case-insensitive), ordered by ``md5(preferred_name || seed)``.
+    a row in ``episteme.label_substance`` (joined on ``unii``), ordered by
+    ``md5(preferred_name || seed)``. A name that holds a name of ``exclude_substances`` as
+    a whole word (case-insensitive, ``names_substance``) is skipped; the filter runs in
+    Python on the ordered rows, so the ``n_drug`` rows are the first that pass.
     Literature rows: the caller's topics (titles of the Stage A slice), in order, each
     once. ``db`` is a psycopg connection."""
     rows: list[dict] = []
     if n_drug > 0:
-        excluded = sorted({s.strip().lower() for s in exclude_substances if s and s.strip()})
+        excluded = {s.strip().lower() for s in exclude_substances if s and s.strip()}
+        names: list[str] = []
         with db.cursor() as cur:
-            cur.execute(_SEED_SQL, (excluded, str(seed), n_drug))
-            names = [r[0] for r in cur.fetchall()]
+            cur.execute(_SEED_SQL, (str(seed),))
+            while len(names) < n_drug and (batch := cur.fetchmany(_SEED_FETCH)):
+                for (name,) in batch:
+                    if not names_substance(name, excluded):
+                        names.append(name)
+                        if len(names) == n_drug:
+                            break
         rows += [{"id": _seed_id("drug", n), "kind": "drug_fact", "topic": n} for n in names]
     seen: set[str] = set()
     for topic in n_lit_topics:
@@ -144,9 +165,8 @@ def too_close(question: ToolQuestion, verification: list[dict]) -> bool:
     word match, any kind), or holds a descriptor UI (``_DESCRIPTOR_UI``) that is in the
     ``expected_terms`` of a verification entry of the same kind."""
     text = question.question
-    for name in verification_substances(verification):
-        if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text, re.IGNORECASE):
-            return True
+    if names_substance(text, verification_substances(verification)):
+        return True
     uis = set(_DESCRIPTOR_UI.findall(text))
     if not uis:
         return False
@@ -244,9 +264,11 @@ def _reject_reason(
         return "status_error", "the run captured no messages of both steps"
     if final.removed or final.gaps_removed or final.background_removed:
         return "statements_removed", "finalize removed a statement, gap or background item"
+    if final.gaps_added:
+        return "gaps_missing", f"finalize added {len(final.gaps_added)} gap(s) the model left out"
     if (detail := licence.refusal(lookup_subsets)) is not None:
         return "licence", detail
-    if final.status == "no_supported_answer" and not final.gaps:
+    if final.status == "no_supported_answer" and not final.model_gaps():
         return "no_supported_answer_without_gap", "no supported answer and no gap"
     return None
 

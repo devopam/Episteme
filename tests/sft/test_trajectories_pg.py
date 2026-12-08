@@ -32,8 +32,9 @@ def _seed_rows(conn) -> None:
             "VALUES (%s, %s, %s, %s)",
             [(k, unii, name, k) for k, unii, name in rows],
         )
-        # Metformin (from ref_db, UNIIMET01) gets a label too; it is excluded below.
-        labels = [*(unii for unii, _ in _LABELLED.values()), "UNIIMET01"]
+        # Metformin and Metformin Hydrochloride (from ref_db) get labels too; both are
+        # excluded below ("metformin" as a whole word).
+        labels = [*(unii for unii, _ in _LABELLED.values()), "UNIIMET01", "UNIIMET02"]
         cur.executemany(
             "INSERT INTO episteme.label_substance (article_id, unii, ndc_product) "
             "VALUES (%s, %s, NULL)",
@@ -59,7 +60,7 @@ def test_tool_question_seeds_drug_rows(ref_db):  # noqa: F811
     assert len(set(names)) == 3
     labelled = {name for _, name in _LABELLED.values()}
     assert set(names) <= labelled - {"Warfarin"}
-    assert not {n.lower() for n in names} & {"metformin", "warfarin"}
+    assert not any("metformin" in n.lower() or "warfarin" in n.lower() for n in names)
     assert "Unlabelled Substance" not in names and "Aspirin" not in names
     assert len({r["id"] for r in rows}) == len(rows)
     assert [r["topic"] for r in lit] == ["A title", "Other"]
@@ -76,4 +77,6 @@ def test_tool_question_seeds_drug_rows(ref_db):  # noqa: F811
         )
         expected = [r[0] for r in cur.fetchall()]
     assert [r["topic"] for r in every] == expected
-    assert len(every) == 4  # 5 labelled + Metformin, minus the two excluded
+    # 5 labelled + Metformin + Metformin Hydrochloride, minus Warfarin and both Metformins.
+    assert len(every) == 4
+    assert not any("metformin" in r["topic"].lower() for r in every)
