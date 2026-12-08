@@ -109,6 +109,21 @@ def _get_non_negative_int_or_default(name: str, default: int, maximum: int | Non
     return value
 
 
+def _get_bool_or_default(name: str, default: bool) -> bool:
+    """A boolean setting: 1/0, true/false, yes/no (any case). Any other value logs a
+    warning and returns ``default``."""
+    raw = _get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes"):
+        return True
+    if value in ("0", "false", "no"):
+        return False
+    _LOG.warning("%s must be 1/0, true/false or yes/no, got %r; using %s", name, raw, default)
+    return default
+
+
 def _get_positive_int_or_default(name: str, default: int) -> int:
     """Like ``_get_int`` but never raises: a non-integer or a value below 1
     logs a warning and returns ``default`` (a bad worker count must not stop
@@ -223,6 +238,7 @@ DEFAULT_MEDCPT_THREADS = 4
 DEFAULT_MEDCPT_BATCH = 32
 DEFAULT_HARNESS_MAX_CANDIDATES = 8
 DEFAULT_HARNESS_REQUEST_TIMEOUT_S = 300
+DEFAULT_HARNESS_DISABLE_THINKING = True
 DEFAULT_BENCH_TENANT = "bench"
 DEFAULT_BENCH_CALLER = "bench-runner"
 # Seconds the FAERS loader waits for the lock of its generation swap, and of the drops
@@ -852,6 +868,7 @@ class Settings:
     table_passage_weight: float = DEFAULT_TABLE_PASSAGE_WEIGHT
     harness_max_candidates: int = DEFAULT_HARNESS_MAX_CANDIDATES
     harness_request_timeout_s: int = DEFAULT_HARNESS_REQUEST_TIMEOUT_S
+    harness_disable_thinking: bool = DEFAULT_HARNESS_DISABLE_THINKING
     bench_tenant: str = DEFAULT_BENCH_TENANT
     bench_caller: str = DEFAULT_BENCH_CALLER
     # Reference code lists. URLs default in scripts/data/_lib/sources.env.
@@ -1228,6 +1245,9 @@ def get_settings() -> Settings:
         ),
         harness_request_timeout_s=_get_positive_int_or_default(
             "EPISTEME_HARNESS_REQUEST_TIMEOUT_S", DEFAULT_HARNESS_REQUEST_TIMEOUT_S
+        ),
+        harness_disable_thinking=_get_bool_or_default(
+            "EPISTEME_HARNESS_DISABLE_THINKING", DEFAULT_HARNESS_DISABLE_THINKING
         ),
         bench_tenant=_get("EPISTEME_BENCH_TENANT") or DEFAULT_BENCH_TENANT,
         bench_caller=_get("EPISTEME_BENCH_CALLER") or DEFAULT_BENCH_CALLER,

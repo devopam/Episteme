@@ -238,6 +238,7 @@ def test_happy_path_translate_search_answer():
     snap = result.trace.events("settings")[0]
     assert snap["framework"].startswith("pydantic-ai 2.69")
     assert snap["settings"]["qa_max_requests"] == 12
+    assert snap["settings"]["harness_disable_thinking"] is True
     assert snap["sampling"] == {"temperature": 0.0, "seed": 7}
     assert "qa_hmac_key" not in snap["settings"] and "api_reader_password" not in snap["settings"]
     assert snap["server"] is None  # no check_server result given

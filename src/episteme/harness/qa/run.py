@@ -64,6 +64,7 @@ SNAPSHOT_FIELDS: tuple[str, ...] = (
     "harness_model",
     "harness_base_url",
     "harness_request_timeout_s",
+    "harness_disable_thinking",
     "harness_max_tool_calls",
     "harness_max_candidates",
     "qa_max_requests",

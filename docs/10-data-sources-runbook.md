@@ -2633,6 +2633,7 @@ All keys are read in `src/episteme/config.py`. Values are in `.env` or in the en
 | `EPISTEME_HARNESS_MAX_TOOL_CALLS` | 24 | Tool calls per question (existing key) |
 | `EPISTEME_HARNESS_MAX_CANDIDATES` | 8 | Candidates of `resolve_entity` (existing key) |
 | `EPISTEME_HARNESS_REQUEST_TIMEOUT_S` | 300 | Timeout of one model request (existing key) |
+| `EPISTEME_HARNESS_DISABLE_THINKING` | 1 | Send `chat_template_kwargs.enable_thinking=false` with each request (1/0, true/false, yes/no) |
 | `EPISTEME_QA_MAX_DESCRIPTORS` | 3 | Most descriptor UIs in one search |
 | `EPISTEME_QA_MIN_ARTICLES` | 1 | A search with fewer articles gets a hint to drop descriptors |
 | `EPISTEME_QA_TOOL_RESULT_CHARS` | 6000 | Size cap of one tool result shown to the model |
@@ -2646,6 +2647,8 @@ All keys are read in `src/episteme/config.py`. Values are in `.env` or in the en
 | `EPISTEME_QA_HMAC_KEY` | none | Secret key of `ask`; at least 32 characters; never shown |
 
 Sampling is fixed in `model.py`: temperature 0.0, seed 7. The model sees only the public `episteme_api.*` functions, through the reader role (`EPISTEME_API_READER_PASSWORD`, section 5.19).
+
+Thinking mode: Qwen3 writes hidden reasoning tokens before each answer. On a slow local server this made the first request time out. The default setting turns this mode off. Other servers ignore the field or reject it. Set `EPISTEME_HARNESS_DISABLE_THINKING=0` for a server that rejects it.
 
 Time limits: a model request that takes longer than `EPISTEME_HARNESS_REQUEST_TIMEOUT_S`, or that runs past `EPISTEME_QA_QUESTION_TIME_S`, is cut off. The question then ends with status `limit`. A tool call runs in a worker thread. The thread cannot be stopped. When the wall clock runs out during a tool call, the run ends at once. The call itself stops only at the database statement timeout: 120 s for passage search, 30 s for the other reader calls.
 

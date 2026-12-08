@@ -18,6 +18,10 @@ TEMPERATURE = 0.0
 SEED = 7
 MODEL_SETTINGS: dict[str, Any] = {"temperature": TEMPERATURE, "seed": SEED}
 
+# Sent in the request body when ``harness_disable_thinking`` is true. Qwen3 on llama.cpp
+# reads it and skips the hidden reasoning. Other servers ignore it or reject it.
+THINKING_OFF: dict[str, Any] = {"enable_thinking": False}
+
 # A local server needs no key, but the client library needs a non-empty one.
 _API_KEY = "none"
 _CHECK_TIMEOUT_S = 10.0
@@ -33,11 +37,13 @@ def build_model(settings: Settings) -> OpenAIChatModel:
     that times out is not sent again."""
     client = AsyncOpenAI(base_url=settings.harness_base_url, api_key=_API_KEY, max_retries=0)
     provider = OpenAIProvider(openai_client=client)
-    return OpenAIChatModel(
-        settings.harness_model,
-        provider=provider,
-        settings={**MODEL_SETTINGS, "timeout": float(settings.harness_request_timeout_s)},
-    )
+    model_settings: dict[str, Any] = {
+        **MODEL_SETTINGS,
+        "timeout": float(settings.harness_request_timeout_s),
+    }
+    if settings.harness_disable_thinking:
+        model_settings["extra_body"] = {"chat_template_kwargs": dict(THINKING_OFF)}
+    return OpenAIChatModel(settings.harness_model, provider=provider, settings=model_settings)
 
 
 def _http_get(url: str, timeout: float) -> dict:

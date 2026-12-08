@@ -29,6 +29,20 @@ def test_build_model_uses_settings():
     assert qa_model.MODEL_SETTINGS == {"temperature": 0.0, "seed": 7}
 
 
+def test_build_model_sends_thinking_off_when_enabled():
+    m = qa_model.build_model(_settings(harness_disable_thinking=True))
+    assert m.settings["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert m.settings["temperature"] == 0.0
+    assert m.settings["seed"] == 7
+    assert m.settings["timeout"] == 77.0
+
+
+def test_build_model_has_no_extra_body_when_disabled():
+    m = qa_model.build_model(_settings(harness_disable_thinking=False))
+    assert "extra_body" not in m.settings
+    assert m.settings["timeout"] == 77.0
+
+
 def test_check_server_accepts_and_returns_the_server_snapshot():
     seen = []
     models = {"object": "list", "data": [{"id": "other"}, {"id": "m1"}]}

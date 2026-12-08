@@ -373,3 +373,23 @@ def test_passage_settings_reject_non_positive(fresh_config, field, bad):
     cfg = fresh_config(f"{_PASSAGE_ENV[field]}={bad}\n")
     with pytest.raises(cfg.ConfigError):
         cfg.get_settings()
+
+
+def test_harness_disable_thinking_defaults_to_true(fresh_config):
+    assert fresh_config("").get_settings().harness_disable_thinking is True
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("0", False), ("false", False), ("No", False), ("1", True), ("TRUE", True), ("Yes", True)],
+)
+def test_harness_disable_thinking_override(fresh_config, raw, expected):
+    cfg = fresh_config(f"EPISTEME_HARNESS_DISABLE_THINKING={raw}\n")
+    assert cfg.get_settings().harness_disable_thinking is expected
+
+
+def test_harness_disable_thinking_bad_value_warns_and_uses_default(fresh_config, caplog):
+    cfg = fresh_config("EPISTEME_HARNESS_DISABLE_THINKING=maybe\n")
+    with caplog.at_level("WARNING"):
+        assert cfg.get_settings().harness_disable_thinking is True
+    assert "EPISTEME_HARNESS_DISABLE_THINKING" in caplog.text
