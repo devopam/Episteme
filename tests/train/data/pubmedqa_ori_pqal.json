@@ -1,0 +1,4 @@
+{
+  "10000001": {"QUESTION": "Does drug X reduce mortality?", "CONTEXTS": ["Background sentence.", "Results sentence."], "LABELS": ["BACKGROUND", "RESULTS"], "MESHES": [], "YEAR": "2001", "reasoning_required_pred": "yes", "reasoning_free_pred": "yes", "final_decision": "yes", "LONG_ANSWER": "SECRET-LONG-ANSWER drug X reduced mortality."},
+  "10000002": {"QUESTION": "Is marker Y linked to outcome Z?", "CONTEXTS": ["Only context."], "LABELS": ["METHODS"], "MESHES": [], "YEAR": "2002", "reasoning_required_pred": "maybe", "reasoning_free_pred": "maybe", "final_decision": "maybe", "LONG_ANSWER": "SECRET-LONG-ANSWER unclear."}
+}
