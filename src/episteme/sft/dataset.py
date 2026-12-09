@@ -10,15 +10,16 @@
   ``error`` is dropped (``tool_error``).
 - ``assemble`` takes training records per kind (``tool_use`` records of
   ``episteme.sft.trajectories`` are training records already). It samples each kind
-  down to its target, splits by ``lineage.row`` (``split_of``) and writes
+  down to its target, splits by ``lineage.row`` without a passage ordinal
+  (``split_of(split_key(row))``) and writes
   ``train.jsonl``, ``validation.jsonl``, ``test.jsonl``, ``cpt_chat.jsonl`` and
   ``manifest.json`` (kind ``round``).
 
 Sampling unit: one example is one ``lineage.row`` of a kind. A ``tool_use`` question
 has two records (plan and answer) on one row; a target counts questions, and the two
 records stay together in sampling and in the split. A row that is in two kinds (for
-example ``grounded_qa`` and ``background`` from one passage) is in the same split in
-both, so no split sees a passage of another.
+example a ``grounded_qa`` passage ``<article id>#<ord>`` and a ``background`` row of
+that article) is in the same split in both, so no split sees a passage of another.
 
 No record whose ``lineage.source`` (or an entry of ``lineage.sources``) is an
 evaluation-only source (``EVAL_ONLY_SOURCES``) may enter a round: ``assemble`` refuses
@@ -31,6 +32,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -58,6 +60,7 @@ MAX_UIS = 3
 CONVERT_KINDS: tuple[str, ...] = ("grounded_qa", "abstain", "background", "medquad")
 CONVERT_MANIFEST = "convert_manifest.json"
 _STEP_ORDER = {"plan": 0, "answer": 1}
+_ORD = re.compile(r"#\d+$")
 
 
 class NoTerms(ValueError):
@@ -83,6 +86,13 @@ def split_of(row_id: str) -> Literal["train", "validation", "test"]:
     if value < 95:
         return "validation"
     return "test"
+
+
+def split_key(row_id: str) -> str:
+    """The row id that picks the split: the id without a passage ordinal ``#<n>``, so
+    every passage of an article (``<article id>#<ord>``) and the article row itself
+    land in one split."""
+    return _ORD.sub("", row_id)
 
 
 # --- conversion ---------------------------------------------------------------------
@@ -368,7 +378,7 @@ def assemble(
         for split in SPLITS:
             counts[f"{kind}_{split}"] = 0
         for row in chosen:
-            split = split_of(row)
+            split = split_of(split_key(row))
             group = sorted(by_row[row], key=_record_key)
             split_groups[split].append(group)
             counts[f"{kind}_{split}"] += len(group)
@@ -394,7 +404,9 @@ def assemble(
         "cpt_chat_share": cpt_chat_share,
         "cpt_tokens": cpt_tokens,
         "sampling_unit": "lineage.row",
-        "split_rule": "sha256(row)[:8] % 100: <90 train, <95 validation, else test",
+        "split_rule": (
+            "sha256(row without #<ord>)[:8] % 100: <90 train, <95 validation, else test"
+        ),
         "token_count": "whitespace words of message texts and tool-call arguments",
         "eval_only_sources": list(EVAL_ONLY_SOURCES),
     }

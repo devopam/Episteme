@@ -10,9 +10,10 @@ the harness model gets. A tuned model then works with the harness unchanged.
 
 - ``grounded_qa``: a ``translate_question`` call with the question and its real reply
   (``terms``), then a ``search_passages`` call with descriptor UIs of that reply; its
-  reply holds the passage as the one passage of one article, in the shape
-  ``QATools.search_passages`` returns. The answer is one statement that cites the
-  passage.
+  reply holds the passage as the one passage of one article, in the shape and within
+  the size cap of ``QATools.search_passages``. The passage is one chunk of a slice row
+  (``episteme.sft.passages.passage_rows``, id ``<article id>#<ord>``). The answer is one
+  statement that cites the passage.
 - ``abstain``: a ``translate_question`` call and its reply, then ``final_result`` with
   no statements and one gap (``ABSTAIN_GAPS``).
 - ``background``: a ``translate_question`` call and its reply, then ``final_result``
@@ -47,6 +48,7 @@ from episteme.harness.qa.capture import OUTPUT_TOOL, harness_tool_schemas, to_op
 from episteme.harness.qa.evidence import GAP_PREFIXES, EvidenceStore
 from episteme.harness.qa.plan import Plan, SubQuestion
 from episteme.harness.qa.run import ANSWER_INSTRUCTIONS
+from episteme.harness.qa.tools import compact
 from episteme.reference.rules import MAH_MARKER
 from episteme.sft.examples import Abstain, Background, Example, GroundedQA
 from episteme.sft.medquad import MedQuADExample
@@ -137,16 +139,34 @@ def tool_gaps(replies: list[tuple[str, Any]]) -> list[str]:
     return store.gap_notes()
 
 
-def _search_reply(passage_ref: str, passage: str) -> dict[str, Any]:
-    """The ``search_passages`` reply that holds one passage: one article (the passage id
-    without its ordinal) with that passage, no notes."""
+def _search_reply(passage_ref: str, passage: str, uis: list[str]) -> dict[str, Any]:
+    """The ``search_passages`` reply that holds one passage, as ``QATools._run`` returns
+    it: one article (the passage id without its ordinal) with that passage, the thin
+    result note of ``QATools._few_results`` when one article is below
+    ``qa_min_articles``, and the size cap ``qa_tool_result_chars``. Raises
+    ``ValueError`` when the cap would cut the passage: the teacher quoted it whole."""
+    settings = get_settings()
     article = {
         "id": _ORD.sub("", passage_ref),
         "title": "",
         "year": None,
         "passages": [{"id": passage_ref, "section": None, "text": passage}],
     }
-    return {"tool": SEARCH_TOOL, "status": "searched", "items": [article], "notes": []}
+    notes: list[str] = []
+    if settings.qa_min_articles > 1:
+        notes.append(
+            f"few results: drop {uis[-1]}"
+            if len(uis) >= 2
+            else "few results: try other descriptors from translate_question"
+        )
+    reply = {"tool": SEARCH_TOOL, "status": "searched", "items": [article], "notes": notes}
+    out, dropped = compact(reply, settings.qa_tool_result_chars)
+    if dropped is not None or out != reply:
+        raise ValueError(
+            f"the search_passages reply of {passage_ref!r} is over qa_tool_result_chars "
+            f"({settings.qa_tool_result_chars}): the passage would be cut"
+        )
+    return reply
 
 
 def _answer(
@@ -183,7 +203,7 @@ def _harness_messages(
         call(
             SEARCH_TOOL,
             {"descriptor_uis": uis},
-            _search_reply(example.passage_ref, example.passage),
+            _search_reply(example.passage_ref, example.passage, uis),
         )
         planned = [TRANSLATE_TOOL, SEARCH_TOOL]
         statement = {"text": example.answer, "cites": [example.passage_ref]}

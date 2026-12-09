@@ -161,6 +161,18 @@ def _merge_short(texts: list[str], min_words: int) -> list[str]:
     return merged
 
 
+def chunk_paragraphs(paragraphs: list[str], *, min_words: int, max_words: int) -> list[str]:
+    """The passage texts of a run of body paragraphs, as passage search cuts them: a
+    short paragraph is merged into the next one (``min_words``), then each text is split
+    at sentence ends into pieces of at most ``max_words`` words. Paragraphs are given
+    whitespace-normalised."""
+    return [
+        piece
+        for merged in _merge_short(paragraphs, min_words)
+        for piece in _split_text(merged, max_words)
+    ]
+
+
 class _Collector:
     """Collects raw items in document order, then applies merge/split."""
 
@@ -189,9 +201,10 @@ class _Collector:
                 while j < len(items) and items[j][0] == path and items[j][1] == "paragraph":
                     run.append(items[j][2])
                     j += 1
-                for merged in _merge_short(run, self.min_words):
-                    for piece in _split_text(merged, self.max_words):
-                        emit(path, "paragraph", piece)
+                for piece in chunk_paragraphs(
+                    run, min_words=self.min_words, max_words=self.max_words
+                ):
+                    emit(path, "paragraph", piece)
                 i = j
                 continue
             if kind == "table":

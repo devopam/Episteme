@@ -17,6 +17,7 @@ from episteme.sft.dataset import (
     assemble,
     convert,
     record_from_batch,
+    split_key,
     split_of,
 )
 
@@ -107,7 +108,25 @@ def test_same_row_across_kinds_lands_in_one_split(tmp_path):
     assemble({"grounded_qa": a, "background": b}, out, targets=DEFAULT_TARGETS, seed=0)
     for split in ("train", "validation", "test"):
         for r in _read(out / f"{split}.jsonl"):
-            assert split_of(r["lineage"]["row"]) == split
+            assert split_of(split_key(r["lineage"]["row"])) == split
+
+
+def test_passages_of_one_article_land_in_its_split(tmp_path):
+    from episteme.sft.dataset import split_key
+
+    assert split_key("pmcid:PMC7#12") == "pmcid:PMC7" and split_key("q-1") == "q-1"
+    arts = [f"pmcid:PMC{i}" for i in range(300)]
+    a = _write(
+        tmp_path / "gqa.jsonl", [_rec("grounded_qa", f"{r}#{i % 7}") for i, r in enumerate(arts)]
+    )
+    b = _write(tmp_path / "bg.jsonl", [_rec("background", r) for r in arts])
+    out = tmp_path / "out"
+    assemble({"grounded_qa": a, "background": b}, out, targets=DEFAULT_TARGETS, seed=0)
+    where: dict[str, set[str]] = {}
+    for split in ("train", "validation", "test"):
+        for r in _read(out / f"{split}.jsonl"):
+            where.setdefault(split_key(r["lineage"]["row"]), set()).add(split)
+    assert len(where) == 300 and all(len(s) == 1 for s in where.values())
 
 
 # --- targets ------------------------------------------------------------------------

@@ -1936,13 +1936,14 @@ build_slice(s.corpus_root, Path("D:/episteme/sft_r1"), target_tokens=<words>,
 
 | Kind | Input rows | Ask for (n) |
 |---|---|---|
-| `grounded_qa` | rows of the Stage A parts (`id`, `text`, `source`, `subset`) | 5,000 or a little more |
+| `grounded_qa` | one passage of each row of the Stage A parts: `passage_rows` (below) | 5,000 or a little more |
 | `background` | rows of the Stage A parts | 2,000 or a little more |
 | `abstain` | rows of the Stage A parts, each with `reason` (`MAH data required` or `unverified`) | 2,000 or a little more |
 | `tool_question` | the seed rows of `tool_question_seeds` (below) | about 1,500 (the capture drops some) |
 
 - The budget check reads the ledger of the job's own folder. Give each teacher job (these four and step 5) its share of USD 35, and set `EPISTEME_TEACHER_BUDGET_TOKENS` to that share in tokens before the job.
 - After each job, add the `budget_used` of all batch manifests and write the sum in the round notes.
+- `grounded_qa` rows: `episteme.sft.passages.passage_rows(<slice rows>, seed=1)` cuts each slice row with the passage search chunker (`EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS`) and keeps one passage, with the id `<article id>#<n>`. The teacher sees that passage and cites its id. The rendered `search_passages` reply holds it within `qa_tool_result_chars`; `convert` refuses a record whose passage the cap would cut (`invalid`). The passages of an article and the article row go to one split.
 - `tool_question` seed rows: drug names from the database and literature topics (titles of the slice). Substances of the verification set are left out.
 
 ```python

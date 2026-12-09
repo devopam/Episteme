@@ -292,3 +292,13 @@ def test_rendered_gaps_read_a_reply_given_as_json_text():
     ex = Background("Why?", ("Kidneys clear it.",), REF)
     rec = to_training_record(ex, kind="background", lineage={}, terms={"reply": text})
     assert _final(rec)["gaps"] == [NOTE]
+
+
+def test_search_reply_over_the_tool_cap_is_refused(monkeypatch):
+    from episteme.config import get_settings
+
+    cap = get_settings().qa_tool_result_chars
+    long_passage = "word " * cap
+    ex = GroundedQA(QUESTION, long_passage, REF, f'"{long_passage[:40]}" [{REF}]')
+    with pytest.raises(ValueError, match="qa_tool_result_chars"):
+        to_training_record(ex, kind="grounded_qa", lineage={}, terms=TERMS)
