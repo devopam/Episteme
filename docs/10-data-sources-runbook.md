@@ -1873,7 +1873,7 @@ Budget (spec section 8):
 
 Stop rules:
 
-- Every paid job has a hard time limit at the pod level: run each command under `timeout`, and stop the pod when the job ends. The config value `max_hours` is the soft limit inside training: the run saves and stops at it.
+- Every paid job has a hard time limit at the pod level: each command runs under `timeout`, and the job chain ends with `runpodctl stop pod`, so the pod stops itself, also after a failure (step 9). The config value `max_hours` is the soft limit inside training: the run saves and stops at it.
 - Checkpoints go to the Hub at least every 30 minutes (`checkpoint_every_minutes`; a config with more than 30 is refused). A lost pod costs less than half an hour of training.
 - After the first paid hour, use the measured throughput to estimate the whole round again. If the estimate is above USD 100, cut the 1.7B run first. If it is still above USD 100, cut the Stage A token count.
 - Write the spend into the round notes after each job (step 16).
@@ -2044,19 +2044,20 @@ cd /workspace && git clone --depth 1 --branch main <repository url> Episteme && 
 pip install -r src/episteme/train/requirements-r1.txt
 export PYTHONPATH=src
 hf download <hf user>/episteme-sft-r1-data --repo-type dataset --include "sft_r1/*" --local-dir data
-timeout 12.5h python -m episteme.train cpt --config train/configs/r1-qwen3-4b-cpt.json
-timeout 3.5h python -m episteme.train sft --config train/configs/r1-qwen3-4b-sft.json
-timeout 2h python -m episteme.train export --sft-run train/configs/r1-qwen3-4b-sft.json --card data/sft_r1/card-4b.json
+(timeout 12.5h python -m episteme.train cpt --config train/configs/r1-qwen3-4b-cpt.json   && timeout 3.5h python -m episteme.train sft --config train/configs/r1-qwen3-4b-sft.json   && timeout 2h python -m episteme.train export --sft-run train/configs/r1-qwen3-4b-sft.json --card data/sft_r1/card-4b.json)   2>&1 | tee /workspace/r1-4b.log; runpodctl stop pod "$RUNPOD_POD_ID"
 ```
 
-Then the same three commands with `train/configs/r1-qwen3-1.7b-cpt.json` and `train/configs/r1-qwen3-1.7b-sft.json` (CPT limit `timeout 6.5h`).
+- Start the chain in `tmux` or with `nohup`, so it does not end with the SSH session. The pod stops itself when the chain ends, whatever the result. A failed step stops the chain.
+- Then start the pod again (`/workspace` is kept) and run the same chain with `train/configs/r1-qwen3-1.7b-cpt.json` and `train/configs/r1-qwen3-1.7b-sft.json` (CPT limit `timeout 6.5h`, log `/workspace/r1-1.7b.log`).
 
 - After the first paid hour, read the steps per hour from the log and estimate the round again (stop rules, section 6.5.1).
 - A lost pod: start a new one and run the same command with `--resume`. It downloads the Hub `last-checkpoint` of that stage.
 - A lost volume after CPT: the merged CPT folder is gone. Run `cpt --resume`: it trains again from the last Hub checkpoint (at most 30 minutes) and writes the merged folder again. Then run SFT.
 - After each job, write the wall hours and USD of the job into the round notes.
 
-**10. Serve the GGUF on the pod.** Build llama.cpp `b12402` (the baseline build) with CUDA, and serve one model at a time:
+**10. Serve the GGUF on the pod.** Steps 10 to 13 need no A100: the GGUF files and `merged/` are on the Hub. Use a cheaper GPU pod for them when the price is lower. On a new pod, download `gguf/*` and `merged/*` of each SFT repository (`hf download <hf user>/<repository> --include "gguf/*" "merged/*" --local-dir /workspace/models/<repository>`), and read the paths below from there.
+
+Build llama.cpp `b12402` (the baseline build) with CUDA, and serve one model at a time:
 
 ```bash
 git clone --depth 1 --branch b12402 https://github.com/ggml-org/llama.cpp /workspace/llama.cpp
@@ -2071,7 +2072,7 @@ cmake -S /workspace/llama.cpp -B /workspace/llama.cpp/build -DGGML_CUDA=ON && cm
 | Qwen3-4B tuned | `data/sft_r1/runs/r1-qwen3-4b-sft-export/gguf/<Q4_K_M file>` |
 | Qwen3-1.7B tuned | `data/sft_r1/runs/r1-qwen3-1.7b-sft-export/gguf/<Q4_K_M file>` |
 
-The server listens on loopback only. Give each model its own alias, for example `qwen3-4b-base` and `qwen3-4b-r1`.
+The server listens on loopback only. Give each model its own alias, for example `qwen3-4b-base` and `qwen3-4b-r1`. PydanticAI chooses the tool-schema profile from this name, and the training records use the profile of `qwen3-4b` (`RENDER_MODEL` in `src/episteme/sft/render.py`). So start every alias with `qwen3-`, and do not put `o3`, `4o` or `4.1` in it.
 
 **11. Open the SSH tunnel and set the harness keys.** On the laptop:
 
@@ -2088,13 +2089,13 @@ Then set, for each model:
 
 Only prompts and tool results cross the tunnel. The database stays on the laptop.
 
-**12. Run `verify --repeat` for each model.** Four runs: base and tuned, at both sizes. Use a separate `--out` for each run. The run is bound by the database (passage search up to 120 s), so the pod waits; stop it as soon as the last run ends.
+**12. Run `verify --repeat` for each model.** Four runs: base and tuned, at both sizes. Use a separate `--out` for each run. The run is bound by the database (passage search up to 120 s), so the pod waits for many hours. Time the first run, multiply the pod hours by the hourly rate, and put the result into the estimate of the round (stop rules). Run step 13 on the pod during these runs: the GPU holds the GGUF server and one 16-bit model at the same time.
 
 ```bash
 uv run python -m episteme.harness.qa verify --repeat --out D:/episteme/_runlogs/sft-r1/verify-<model>
 ```
 
-**13. Score the evaluation-only benchmarks on the pod.** Copy the MedQA (4-option test split, JSONL), MedMCQA (dev split, JSONL) and PubMedQA (PQA-L, `ori_pqal.json`) files to `/workspace/mcq/` with `scp`. The operator supplies these files. They are evaluation only: never under `01_raw`, never in training data. Run each benchmark for the four models, with the same data file and the same `--limit` for base and tuned:
+**13. Score the evaluation-only benchmarks on the pod.** Run this step while step 12 runs. Copy the MedQA (4-option test split, JSONL), MedMCQA (dev split, JSONL) and PubMedQA (PQA-L, `ori_pqal.json`) files to `/workspace/mcq/` with `scp`. The operator supplies these files. They are evaluation only: never under `01_raw`, never in training data. Run each benchmark for the four models, with the same data file and the same `--limit` for base and tuned:
 
 ```bash
 python -m episteme.train mcq --model Qwen/Qwen3-4B --revision <commit> --benchmark medqa --data /workspace/mcq/<medqa file> --out /workspace/eval/qwen3-4b-base-medqa.json
@@ -2113,7 +2114,7 @@ uv run python -m episteme.harness.qa compare --base <base verify dir> --tuned <t
 
 Exit 0: the tuned model is kept. Exit 1: it is not kept. Exit 2: an input cannot be read, or the base and tuned benchmark files differ in benchmark, `n` or `limit`. The Markdown table is written next to the JSON.
 
-**15. Stop the pod.** Stop it as soon as the last job ends (`runpodctl stop pod <pod id>`). A stopped pod still pays for its volume: remove the pod when the round is closed and the Hub holds every result.
+**15. Stop the pod.** Stop it as soon as the last `verify --repeat` run and the last `mcq` run end (`runpodctl stop pod <pod id>`). A stopped pod still pays for its volume: remove the pod when the round is closed and the Hub holds every result.
 
 **16. Write the round manifest.** Use `episteme.sft.manifest.write_manifest` with kind `round`. Record:
 
