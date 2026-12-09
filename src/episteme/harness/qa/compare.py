@@ -80,6 +80,10 @@ def _verdict(key: str, base: float, tuned: float) -> str:
     return "equal"
 
 
+# Spec 7.3 rule 3: the forgetting guard needs all three benchmarks on both sides.
+REQUIRED_BENCHMARKS: tuple[str, ...] = ("medmcqa", "medqa", "pubmedqa")
+
+
 def keep_decision(
     base: dict[str, Any],
     tuned: dict[str, Any],
@@ -87,7 +91,9 @@ def keep_decision(
     tuned_mcq: dict[str, float],
 ) -> dict[str, Any]:
     """Apply the keep rule. ``base_mcq`` and ``tuned_mcq`` map a benchmark name to its
-    accuracy in points (``accuracy_percent``)."""
+    accuracy in points (``accuracy_percent``). Without an accuracy of each of
+    ``REQUIRED_BENCHMARKS`` on both sides the model is not kept (reason ``no benchmark
+    evidence: <names>``)."""
     reasons: list[str] = []
     table: dict[str, Any] = {}
     complete = bool(base.get("complete")) and bool(tuned.get("complete"))
@@ -115,6 +121,9 @@ def keep_decision(
         benchmarks[name] = {"base": b, "tuned": t, "shared": shared, "forgetting": drop}
         if drop:
             reasons.append(f"{name}: {t:.2f} is more than {FORGET_POINTS} points below {b:.2f}")
+    missing = [n for n in REQUIRED_BENCHMARKS if not benchmarks.get(n, {}).get("shared")]
+    if missing:
+        reasons.append(f"no benchmark evidence: {', '.join(missing)}")
     table["benchmarks"] = benchmarks
     return {"keep": not reasons, "reasons": reasons, "table": table}
 

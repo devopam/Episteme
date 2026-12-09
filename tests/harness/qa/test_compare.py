@@ -144,7 +144,27 @@ def test_forgetting_guard_reads_shared_benchmarks_only():
     base = _m(10, 10, 0.50)
     tuned = _m(15, 15, 0.70)
     out = keep_decision(base, tuned, {"medqa": 61.0}, {"medqa": 60.0, "pubmedqa": 10.0})
-    assert out["keep"] is True, out["reasons"]
+    # pubmedqa is on one side only: no forgetting reason for it, but no evidence either.
+    assert out["keep"] is False
+    assert out["reasons"] == ["no benchmark evidence: medmcqa, pubmedqa"]
+    assert out["table"]["benchmarks"]["pubmedqa"]["forgetting"] is False
+
+
+@pytest.mark.parametrize(
+    ("base_mcq", "tuned_mcq", "missing"),
+    [
+        ({}, {}, "medmcqa, medqa, pubmedqa"),
+        (MCQ, {}, "medmcqa, medqa, pubmedqa"),
+        ({**MCQ, "pubmedqa": None}, MCQ, "pubmedqa"),
+    ],
+)
+def test_no_keep_without_all_three_benchmarks(base_mcq, tuned_mcq, missing):
+    base = _m(10, 10, 0.50)
+    tuned = _m(15, 15, 0.70)  # better on every measure
+    base_mcq = {k: v for k, v in base_mcq.items() if v is not None}
+    out = keep_decision(base, tuned, base_mcq, tuned_mcq)
+    assert out["keep"] is False
+    assert out["reasons"] == [f"no benchmark evidence: {missing}"]
 
 
 def test_incomplete_run_not_kept():
