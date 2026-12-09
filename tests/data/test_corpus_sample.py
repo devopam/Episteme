@@ -333,3 +333,35 @@ def test_done_source_reindexed_for_cross_source_dedup(tmp_path, monkeypatch, aud
     assert second["pmc"]["status"] == "skipped_done"
     assert second["openalex"]["dropped_dup"] == 1
     assert second["openalex"]["rows_kept"] == 0
+
+
+def test_done_hash_is_per_source(tmp_path, monkeypatch, audit_events):
+    def fake(conn, source, percent, seed, settings):
+        base = 0 if source == "pmc" else 100
+        for i in range(3):
+            yield _row(base + i, " ".join(f"{source}{i}w{j}" for j in range(10)), source)
+
+    monkeypatch.setattr(corpus_sample, "_iter_sample", fake)
+
+    def run(openalex_weight, force=False):
+        return materialize_sample(
+            None,
+            out_root=tmp_path,
+            run_id="t1",
+            budgets=[
+                SourceBudget("pmc", 0.7, 10_000),
+                SourceBudget("openalex", openalex_weight, 10_000),
+            ],
+            eval_grams=set(),
+            eval_hashes={},
+            settings=_settings(),
+            force=force,
+        )
+
+    run(0.3)
+    with pytest.raises(ValueError, match="openalex") as e:
+        run(0.5)
+    assert "pmc" not in str(e.value)
+    res = run(0.5, force=True)
+    assert res["pmc"]["status"] == "skipped_done"
+    assert res["openalex"]["status"] == "written"

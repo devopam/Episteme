@@ -279,7 +279,17 @@ def materialize_sample(
         "part_rows": settings.corpus_part_rows,
         "overshoot": settings.corpus_overshoot,
     }
-    digest = _config_hash(config)
+    # The done-marker hash is per source: a change to one source's budget does not
+    # block the other done sources.
+    digests = {
+        b.source: _config_hash(
+            {
+                **{k: v for k, v in config.items() if k != "budgets"},
+                "budget": [b.source, b.weight, b.words],
+            }
+        )
+        for b in budgets
+    }
 
     pretrain = Path(out_root) / "pretrain"
     # Refuse a changed config before any work, so no source is half redone.
@@ -289,7 +299,7 @@ def materialize_sample(
         if not marker.is_file():
             continue
         doc = json.loads(marker.read_text(encoding="utf-8"))
-        if doc.get("config_hash") == digest:
+        if doc.get("config_hash") == digests[b.source]:
             done[b.source] = doc
         elif not force:
             raise ValueError(
@@ -342,7 +352,7 @@ def materialize_sample(
                         break
             writer.close()
             stats.update(
-                config_hash=digest,
+                config_hash=digests[b.source],
                 shortfall_words=max(0, b.words - stats["words_kept"]),
                 sample_percent=pct,
                 budget_words=b.words,
