@@ -15,10 +15,11 @@
   "precision": "fp16",
   "train_embeddings": false,
   "max_hours": 1,
-  "checkpoint_every_minutes": 1,
+  "checkpoint_every_minutes": 3,
   "hub_repo": "episteme-sft-r1-rehearsal-sft",
   "resume": false,
   "seed": 7,
-  "max_steps": 120,
-  "output_dir": "data/sft_r1_rehearsal/runs/r1-rehearsal-0.6b-sft"
+  "max_steps": 300,
+  "output_dir": "data/sft_r1_rehearsal/runs/r1-rehearsal-0.6b-sft",
+  "save_total_limit": 3
 }

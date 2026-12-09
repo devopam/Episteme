@@ -9,6 +9,7 @@ pushed over the live ``last-checkpoint``.
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import importlib.metadata
 import json
@@ -135,6 +136,49 @@ def training_kwargs(cfg: TrainConfig, repo_id: str) -> dict:
     }
 
 
+def track_pushes(trainer) -> list:
+    """Collect every checkpoint push job (a ``Future``) the trainer starts.
+
+    transformers queues each checkpoint upload as a ``Future`` and replaces its
+    ``push_in_progress`` once a push is done, so failed jobs are not kept; its own
+    wait never re-raises them. This wraps ``trainer._push_from_checkpoint`` to keep
+    every job. Raises ``RuntimeError`` if the trainer has no such hook.
+    """
+    original = getattr(trainer, "_push_from_checkpoint", None)
+    if original is None:
+        raise RuntimeError("trainer has no _push_from_checkpoint: cannot check Hub pushes")
+    jobs: list = []
+
+    def push_and_track(checkpoint_folder):
+        result = original(checkpoint_folder)
+        push = getattr(trainer, "push_in_progress", None)
+        for job in getattr(push, "jobs", None) or []:
+            if not any(job is seen for seen in jobs):
+                jobs.append(job)
+        return result
+
+    trainer._push_from_checkpoint = push_and_track
+    return jobs
+
+
+def check_pushes(jobs: list, wait: Callable[[list], object] = concurrent.futures.wait) -> dict:
+    """Wait for the push jobs; return ``{"checkpoint_jobs": n, "failed": [errors]}``."""
+    if jobs:
+        wait(jobs)
+    failed = [f"{type(exc).__name__}: {exc}" for job in jobs if (exc := job.exception())]
+    return {"checkpoint_jobs": len(jobs), "failed": failed}
+
+
+def raise_on_failed_pushes(pushes: dict, repo_id: str) -> None:
+    """Raise when a checkpoint push failed: the Hub last-checkpoint may be stale."""
+    if pushes["failed"]:
+        raise RuntimeError(
+            f"{len(pushes['failed'])} of {pushes['checkpoint_jobs']} checkpoint pushes to "
+            f"{repo_id} failed; last-checkpoint on the Hub may be stale or mixed: "
+            + "; ".join(pushes["failed"])
+        )
+
+
 def load_model(cfg: TrainConfig):
     """Load ``init_model`` (or ``base_model``) with Unsloth and add the LoRA adapter.
 
@@ -171,6 +215,7 @@ def write_run_manifest(
     stopped: str,
     versions: dict[str, str | None],
     repo_id: str,
+    pushes: dict | None = None,
 ) -> dict:
     """Write ``<output_dir>/manifest.json`` (kind ``round``) and return its content.
 
@@ -191,6 +236,7 @@ def write_run_manifest(
             "versions": versions,
             "wall_hours": wall_hours,
             "stopped": stopped,
+            "pushes": pushes,
         },
     )
     return json.loads(path.read_text(encoding="utf-8"))

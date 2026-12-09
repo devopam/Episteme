@@ -69,4 +69,10 @@ def make_timed_callback(every_s: float, max_s: float, clock: Callable[[], float]
                 control.should_training_stop = True
             return control
 
+        def on_epoch_end(self, args, state, control, **kwargs):
+            # After the time limit, skip the epoch-end evaluation: it is not bounded.
+            if self.timer.stopped:
+                control.should_evaluate = False
+            return control
+
     return TimedCheckpointCallback()

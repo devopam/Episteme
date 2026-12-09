@@ -20,5 +20,6 @@
   "resume": false,
   "seed": 7,
   "max_steps": null,
-  "output_dir": "data/sft_r1/runs/r1-qwen3-4b-sft"
+  "output_dir": "data/sft_r1/runs/r1-qwen3-4b-sft",
+  "save_total_limit": 3
 }

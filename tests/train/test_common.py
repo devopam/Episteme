@@ -10,9 +10,12 @@ import pytest
 
 from episteme.train.common import (
     PINNED_PACKAGES,
+    check_pushes,
     fetch_last_checkpoint,
     package_versions,
+    raise_on_failed_pushes,
     resolve_repo,
+    track_pushes,
     training_kwargs,
     write_run_manifest,
 )
@@ -63,7 +66,7 @@ def test_training_kwargs_hub_and_time_based_saves():
     assert kw["hub_private_repo"] is True and kw["hub_strategy"] == "checkpoint"
     assert kw["save_strategy"] == "no"  # saves come from the timed callback only
     assert kw["hub_always_push"] is True  # a save never skips its push
-    assert kw["save_total_limit"] == 2
+    assert kw["save_total_limit"] == 3
     # transformers 5 has no warmup_ratio: a float warmup_steps below 1 is the ratio
     assert kw["warmup_steps"] == 0.03 and "warmup_ratio" not in kw
     assert kw["fp16"] is True and kw["bf16"] is False
@@ -116,3 +119,76 @@ def test_write_run_manifest(tmp_path):
         write_run_manifest(
             cfg, inputs=[], counts={}, wall_hours=0, stopped="crash", versions={}, repo_id="o/r"
         )
+
+
+class _Future:
+    def __init__(self, exc=None):
+        self._exc = exc
+
+    def exception(self):
+        return self._exc
+
+
+class _Push:
+    def __init__(self, jobs):
+        self.jobs = jobs
+
+
+class _FakeTrainer:
+    """Mimics transformers: a finished push is replaced by a new PushInProgress,
+    a running one is extended."""
+
+    def __init__(self, jobs_per_push):
+        self._queue = list(jobs_per_push)
+        self.push_in_progress = None
+        self.pushed = []
+
+    def _push_from_checkpoint(self, folder):
+        self.pushed.append(folder)
+        self.push_in_progress = _Push(self._queue.pop(0))
+
+
+def test_track_pushes_collects_every_job_across_pushes():
+    a, b, c = _Future(), _Future(), _Future()
+    trainer = _FakeTrainer([[a, b], [c]])
+    jobs = track_pushes(trainer)
+    trainer._push_from_checkpoint("checkpoint-1")
+    trainer._push_from_checkpoint("checkpoint-2")
+    assert trainer.pushed == ["checkpoint-1", "checkpoint-2"]
+    assert jobs == [a, b, c]
+
+
+def test_track_pushes_needs_the_trainer_hook():
+    with pytest.raises(RuntimeError, match="_push_from_checkpoint"):
+        track_pushes(object())
+
+
+def test_check_pushes_waits_and_reports():
+    waited = []
+    ok = check_pushes([_Future(), _Future()], wait=waited.append)
+    assert ok == {"checkpoint_jobs": 2, "failed": []}
+    assert len(waited) == 1 and len(waited[0]) == 2
+    bad = check_pushes([_Future(), _Future(OSError("folder gone"))], wait=lambda jobs: None)
+    assert bad == {"checkpoint_jobs": 2, "failed": ["OSError: folder gone"]}
+
+
+def test_write_run_manifest_records_pushes(tmp_path):
+    cfg = _cfg(output_dir=str(tmp_path / "out"))
+    pushes = {"checkpoint_jobs": 3, "failed": []}
+    doc = write_run_manifest(
+        cfg,
+        inputs=[],
+        counts={},
+        wall_hours=0,
+        stopped="done",
+        versions={},
+        repo_id="o/r",
+        pushes=pushes,
+    )
+    assert doc["pushes"] == pushes
+
+
+def test_raise_on_failed_pushes():
+    raise_on_failed_pushes({"checkpoint_jobs": 2, "failed": []}, "o/r")
+    with pytest.raises(RuntimeError, match="1 of 2 checkpoint pushes to o/r failed.*folder gone"):
+        raise_on_failed_pushes({"checkpoint_jobs": 2, "failed": ["OSError: folder gone"]}, "o/r")

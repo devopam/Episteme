@@ -44,6 +44,7 @@ def test_timed_checkpoint_rejects_bad_bounds(every_s, max_s):
 class _Control:
     should_save: bool = False
     should_training_stop: bool = False
+    should_evaluate: bool = False
 
 
 def test_make_timed_callback_sets_control(monkeypatch):
@@ -62,3 +63,18 @@ def test_make_timed_callback_sets_control(monkeypatch):
         assert out is control
         assert (control.should_save, control.should_training_stop) == expected
     assert cb.stopped is True
+
+
+def test_timed_callback_skips_epoch_eval_after_time_limit(monkeypatch):
+    fake = types.ModuleType("transformers")
+    fake.TrainerCallback = type("TrainerCallback", (), {})
+    monkeypatch.setitem(sys.modules, "transformers", fake)
+    now = [0.0]
+    cb = make_timed_callback(every_s=60, max_s=100, clock=lambda: now[0])
+    cb.on_train_begin(None, None, _Control())
+    control = _Control(should_evaluate=True)
+    assert cb.on_epoch_end(None, None, control).should_evaluate is True  # not stopped
+    now[0] = 100
+    cb.on_step_end(None, None, _Control())
+    control = _Control(should_evaluate=True)
+    assert cb.on_epoch_end(None, None, control).should_evaluate is False

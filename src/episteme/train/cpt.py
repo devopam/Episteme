@@ -19,13 +19,16 @@ from pathlib import Path
 from episteme.sft.manifest import config_hash
 from episteme.train.callbacks import make_timed_callback
 from episteme.train.common import (
+    check_pushes,
     fetch_last_checkpoint,
     hash_inputs,
     load_model,
     load_stage_config,
     package_versions,
     push_manifest,
+    raise_on_failed_pushes,
     resolve_repo,
+    track_pushes,
     training_kwargs,
     write_run_manifest,
 )
@@ -88,7 +91,9 @@ def run(config_path: Path, *, resume: bool | None = None) -> dict:
         args=args,
         callbacks=[timer],
     )
+    push_jobs = track_pushes(trainer)
     trainer.train(resume_from_checkpoint=str(ckpt) if ckpt else None)
+    pushes = check_pushes(push_jobs)
     trainer.save_model()  # adapter to output_dir; pushes to the Hub repository
     model.save_pretrained_merged(f"{cfg.output_dir}-merged", tokenizer, save_method="merged_16bit")
 
@@ -100,6 +105,9 @@ def run(config_path: Path, *, resume: bool | None = None) -> dict:
         stopped="time_limit" if timer.stopped else "done",
         versions=package_versions(),
         repo_id=repo_id,
+        pushes=pushes,
     )
     push_manifest(repo_id, out / "manifest.json")
+    # Recorded first, then raised: the adapter and manifest are saved either way.
+    raise_on_failed_pushes(pushes, repo_id)
     return manifest

@@ -56,7 +56,7 @@ class TrainConfig:
     weight_decay: float = 0.0
     optim: str = "adamw_8bit"
     logging_steps: int = 10
-    save_total_limit: int = 2
+    save_total_limit: int = 3
 
 
 _STR = (str,)

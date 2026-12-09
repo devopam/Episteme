@@ -109,11 +109,13 @@ def test_configs_valid():
     for name, cfg in cfgs.items():
         assert cfg.stage == name.rsplit("-", 1)[1]
         assert cfg.checkpoint_every_minutes <= 30
+        assert cfg.save_total_limit >= 3
         if "rehearsal" in name:
             assert cfg.precision == "fp16" and cfg.base_model == "Qwen/Qwen3-0.6B"
             assert cfg.max_hours == 1 and cfg.max_steps is not None
-            # several timed checkpoints within max_steps, so resume can be rehearsed
-            assert cfg.checkpoint_every_minutes == 1 and cfg.max_steps >= 100
+            # several timed checkpoints within max_steps, so resume can be rehearsed,
+            # and far enough apart that uploads keep up with checkpoint rotation
+            assert cfg.checkpoint_every_minutes >= 3 and cfg.max_steps >= 300
         else:
             assert cfg.precision == "bf16" and cfg.max_steps is None
         if cfg.stage == "cpt":
