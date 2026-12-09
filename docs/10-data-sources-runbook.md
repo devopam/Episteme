@@ -2040,6 +2040,7 @@ Do not start step 9 until every check passes.
 - Export reads the card of its size: `data/sft_r1/card-4b.json` or `data/sft_r1/card-1.7b.json` (written in step 7).
 - SFT trains one example per assistant turn: the prompt is the history as the server renders it at inference (thinking off), the loss is on the turn only. An example longer than `max_seq_len` (8192) is dropped, not cut. Read `counts.train_dropped_over_length` and `counts.train_examples` of the SFT run manifest: if the drops are more than 5 percent of `train_examples + train_dropped_over_length`, set `max_seq_len` to 16384 in the SFT config and run SFT again.
 - The SFT run ends with the loss on the held-out split (`test_file`, `round/test.jsonl`): `metrics.test_loss` in the run manifest (spec 7.2). Record it in the round notes.
+- The SFT `timeout` must cover `max_hours`, the evaluation of each epoch and the test evaluation (they run after the training clock stops). Per-turn examples make the validation and test sets about 3 times the record count. Read the evaluation time in the rehearsal and set the timeout from it: a kill during the test evaluation loses the run manifest and stops the chain before export.
 
 ```bash
 apt-get update && apt-get install -y cmake build-essential
