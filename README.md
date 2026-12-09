@@ -55,20 +55,20 @@ Further data documentation:
 
 ### 2. Model Pipeline
 
-The model pipeline supports model-switching (config-driven base checkpoints), parameter-efficient fine-tuning (LoRA), and standard benchmarks scoring.
+The training scripts are in `episteme.train` (Unsloth, LoRA). They run on a GPU host (Colab for the rehearsal, RunPod for the real run) and never touch the database. Each run reads a JSON config from `train/configs/`, saves a checkpoint to a private Hugging Face Hub repository at least every 30 minutes, and writes a run manifest.
 
 ```bash
-# Stage 1: Continual Pre-training (CPT)
-python -m episteme.model.train_continual_pretraining --model_name_or_path HuggingFaceM4/tiny-random-LlamaForCausalLM --medical_data_path ./data/pretrain_corpus_clean.jsonl --output_dir ./models/cpt_output --dry_run
+# On the GPU host, from the repository root
+pip install -r src/episteme/train/requirements-r1.txt
 
-# Stage 2: Supervised Fine-Tuning (SFT) with LoRA
-python -m episteme.model.train_supervised_finetuning --model_name_or_path ./models/cpt_output --output_dir ./models/sft_output --dry_run
+# Stage A: continued pre-training on the corpus slice
+PYTHONPATH=src python -m episteme.train cpt --config train/configs/r1-qwen3-4b-cpt.json
 
-# Stage 3: Direct Preference Optimization (DPO) with LoRA
-python -m episteme.model.train_preference_optimization --model_name_or_path ./models/sft_output --output_dir ./models/dpo_output --dry_run
+# Stage B: supervised fine-tuning (starts from the merged Stage A model)
+PYTHONPATH=src python -m episteme.train sft --config train/configs/r1-qwen3-4b-sft.json
 
-# Evaluation: Score accuracy on MedMCQA and PubMedQA
-python -m episteme.model.evaluate_benchmarks --model_name_or_path ./models/dpo_output --output_file ./data/eval_report.json --sample_only
+# Resume a stopped run from the Hub's last checkpoint
+PYTHONPATH=src python -m episteme.train sft --config train/configs/r1-qwen3-4b-sft.json --resume
 ```
 
 ### 3. Running Automated Tests

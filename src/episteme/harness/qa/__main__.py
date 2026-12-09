@@ -17,6 +17,14 @@ complete run (no ``--limit``); exit 2 when the model server is not ready.
 ``build-facts [--set PATH] [--out PATH] [--max-facts N]`` fills the required facts of the
 drug-fact questions from the database (read-only) and writes the set (default: in place).
 Exit 1 when a drug-fact question gets no fact.
+
+``compare --base DIR --tuned DIR [--base-mcq F...] [--tuned-mcq F...] --out FILE`` applies
+the round keep rule (spec 7.3) to the ``results.json`` of two ``verify --repeat`` runs and
+the benchmark JSONs of ``python -m episteme.train mcq``. It writes the decision to ``--out``
+(JSON) and a Markdown table next to it (``.md``). It needs no settings, model or database.
+It refuses (no decision written) when the benchmark files of the two models differ in
+benchmark, ``n`` or ``limit``. Exit 0 when the tuned model is kept, 1 when it is not, 2
+when an input cannot be read or the benchmark files do not match.
 """
 
 from __future__ import annotations
@@ -35,6 +43,7 @@ import pydantic_ai
 
 from episteme import config
 from episteme.harness.qa.build_facts import DEFAULT_SET, MAX_FACTS, build_facts, dump_set, load_set
+from episteme.harness.qa.compare import keep_decision, markdown, measures
 from episteme.harness.qa.model import ServerNotReady, build_model, check_server
 from episteme.harness.qa.run import (
     HMAC_KEY_MIN_CHARS,
@@ -162,6 +171,7 @@ def _summary_of(
         "gaps_honest": sum(1 for r in rows if r["gaps_honest"]),
         "invented": sum(r["invented"] for r in rows),
         "unsupported_removed": sum(r["unsupported_removed"] for r in rows),
+        "background_removed": sum(r.get("background_removed", 0) for r in rows),
         "facts_carried_mean": round(sum(drug) / len(drug), 4) if drug else None,
         "seconds": round(sum(r["seconds"] for r in rows), 1),
     }
@@ -177,6 +187,7 @@ def _sheet_entry(entry: dict[str, Any], row: dict[str, Any], result: RunResult) 
         f"Scores: tools_ok {row['tools_ok']}, terms_ok {row['terms_ok']}, "
         f"facts_carried {facts if facts is None else round(facts, 2)}, "
         f"invented {row['invented']}, unsupported_removed {row['unsupported_removed']}, "
+        f"background_removed {row.get('background_removed', 0)}, "
         f"gaps_honest {row['gaps_honest']}",
         f"Tools: {', '.join(row['tools_used']) or 'none'}",
         f"Terms: {', '.join(row['terms_used']) or 'none'}",
@@ -327,6 +338,82 @@ def _build_facts(
     return _EXIT_NOT_ANSWERED if empty else _EXIT_OK
 
 
+def _read_json(path: Path) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _mcq_results(files: list[str]) -> dict[str, dict[str, Any]]:
+    """Benchmark name -> ``{"points", "n", "limit"}``; one file per benchmark."""
+    results: dict[str, dict[str, Any]] = {}
+    for f in files:
+        data = _read_json(Path(f))
+        name = data["benchmark"]
+        if name in results:
+            raise ValueError(f"benchmark {name} given twice")
+        results[name] = {
+            "points": float(data["accuracy_percent"]),
+            "n": data["n"],
+            "limit": data["limit"],
+        }
+    return results
+
+
+def _mcq_mismatch(base: dict[str, dict[str, Any]], tuned: dict[str, dict[str, Any]]) -> list[str]:
+    """Why the two models' benchmark results cannot be compared: a benchmark of one model
+    only, or a different ``n`` or ``limit``."""
+    problems = [
+        f"benchmark {b} has a result for the base only" for b in sorted(set(base) - set(tuned))
+    ]
+    problems += [
+        f"benchmark {b} has a result for the tuned only" for b in sorted(set(tuned) - set(base))
+    ]
+    for name in sorted(set(base) & set(tuned)):
+        for key in ("n", "limit"):
+            if base[name][key] != tuned[name][key]:
+                problems.append(
+                    f"benchmark {name}: {key} differs (base {base[name][key]}, "
+                    f"tuned {tuned[name][key]})"
+                )
+    return problems
+
+
+def _compare(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
+    if Path(args.out).suffix.lower() == ".md":
+        print("compare: --out is the JSON file; the .md is written next to it", file=err)
+        return _EXIT_REFUSED
+    try:
+        base = measures(_read_json(Path(args.base) / "results.json"))
+        tuned = measures(_read_json(Path(args.tuned) / "results.json"))
+        base_results = _mcq_results(args.base_mcq)
+        tuned_results = _mcq_results(args.tuned_mcq)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"compare: cannot read the inputs: {exc}", file=err)
+        return _EXIT_REFUSED
+    mismatch = _mcq_mismatch(base_results, tuned_results)
+    if mismatch:
+        print("compare: the benchmark results of the two models do not match:", file=err)
+        for problem in mismatch:
+            print(f"  {problem}", file=err)
+        return _EXIT_REFUSED
+    base_mcq = {b: r["points"] for b, r in base_results.items()}
+    tuned_mcq = {b: r["points"] for b, r in tuned_results.items()}
+    decision = keep_decision(base, tuned, base_mcq, tuned_mcq)
+    report = {
+        **decision,
+        "base": {"dir": str(args.base), "measures": base},
+        "tuned": {"dir": str(args.tuned), "measures": tuned},
+        "mcq": {"base": base_mcq, "tuned": tuned_mcq},
+    }
+    target = Path(args.out)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(target, json.dumps(report, indent=2) + "\n")
+    _atomic_write(target.with_suffix(".md"), markdown(decision, str(args.base), str(args.tuned)))
+    print(f"compare: keep: {'yes' if decision['keep'] else 'no'}; out={target}", file=out)
+    for reason in decision["reasons"]:
+        print(f"  {reason}", file=out)
+    return _EXIT_OK if decision["keep"] else _EXIT_NOT_ANSWERED
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -353,10 +440,18 @@ def main(
     facts.add_argument("--set", default=str(DEFAULT_SET))
     facts.add_argument("--out", default=None, help="default: write the set in place")
     facts.add_argument("--max-facts", type=int, default=MAX_FACTS)
+    cmp = sub.add_parser("compare", help="round keep decision: tuned against base")
+    cmp.add_argument("--base", required=True, help="verify --repeat output dir of the base")
+    cmp.add_argument("--tuned", required=True, help="verify --repeat output dir of the tuned")
+    cmp.add_argument("--base-mcq", nargs="*", default=[], help="mcq JSONs of the base")
+    cmp.add_argument("--tuned-mcq", nargs="*", default=[], help="mcq JSONs of the tuned")
+    cmp.add_argument("--out", required=True, help="decision JSON; the .md goes next to it")
     args = parser.parse_args(argv)
     pydantic_ai.BANNER_ENABLED = False  # the output of this command is the answer
     out = out or sys.stdout
     err = err or sys.stderr
+    if args.command == "compare":
+        return _compare(args, out=out, err=err)
     resolved = settings if settings is not None else config.get_settings()
     run_date = today or date.today()
     if args.command == "build-facts":

@@ -1,0 +1,2 @@
+{"question": "A 30-year-old man has fever. Which drug is first line?", "answer": "Drug B", "options": {"A": "Drug A", "B": "Drug B", "C": "Drug C", "D": "Drug D"}, "meta_info": "step1", "answer_idx": "B", "metamap_phrases": []}
+{"question": "Which vitamin deficiency causes scurvy?", "answer": "Vitamin C", "options": {"A": "Vitamin A", "B": "Vitamin B12", "C": "Vitamin C", "D": "Vitamin D"}, "meta_info": "step1", "answer_idx": "C", "metamap_phrases": []}

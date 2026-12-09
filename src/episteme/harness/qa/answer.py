@@ -24,6 +24,12 @@ Checks of the whole answer: every number, date and id of a gap the model wrote i
 by the question, a tool note or any evidence of the store (the same scan); every gap note
 of the store is covered by the model's gaps that pass; the status ``no_supported_answer``
 has no statements.
+
+The model may also give ``background``: general medical knowledge that no tool result
+states. It is never cited and never counts for the status. ``background_findings`` rejects
+an item that holds an id, a quoted span of 4 words or more, or a number that a tool
+result states; ``finalize`` removes such items and renders the rest under
+``BACKGROUND_HEADING``.
 """
 
 from __future__ import annotations
@@ -39,6 +45,8 @@ from episteme.harness.qa.evidence import GAP_PREFIXES, Evidence, EvidenceStore
 
 # The harness's gap when ``finalize`` removes a statement (a GAP_PREFIXES entry).
 REMOVED_GAP = "a statement was removed: not supported by the sources"
+# The heading of the background part in the rendered answer.
+BACKGROUND_HEADING = "Background (not sourced; model knowledge)"
 
 _PREFIX = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$", re.DOTALL)
 _ID_START = r"[A-Za-z_][A-Za-z0-9_]*\s*:"
@@ -97,6 +105,9 @@ _UNIT_DIGIT = re.compile(
 )
 _N_DIGIT = re.compile(r"\bn\s*=\s*(\d)(?![\d.])", re.IGNORECASE)
 _HAY_DIGIT = re.compile(r"(?<![\d.])\d(?!\d|\.\d)")
+_INTEGER = re.compile(r"(?<![\w.])(?:\d{1,3}(?:,\d{3})+|\d{2,})(?!\w|\.\d)")
+_QUOTED = re.compile(r"\"([^\"]*)\"|“([^”]*)”")
+_QUOTE_MIN_WORDS = 4
 _NEGATION = re.compile(r"\b(?:no|not|nor|without|never|none|cannot)\b|n't\b")
 _STRIP = " \t\r\n[](){}'\"`"
 _WORD = re.compile(r"[a-z]+")
@@ -163,6 +174,7 @@ class Answer(BaseModel):
     statements: list[Statement]
     gaps: list[str]
     status: Literal["answered", "no_supported_answer"]
+    background: list[str] = []
 
 
 @dataclass
@@ -176,7 +188,9 @@ class FinalAnswer:
     """The answer after ``finalize``. ``gaps`` holds the model's own gaps that passed the
     value scan, then ``gaps_added`` (the tool notes the model left out, and
     ``REMOVED_GAP``). ``gaps_removed`` holds the model's gaps that failed the value scan
-    (``index``, ``text``, ``problems``)."""
+    (``index``, ``text``, ``problems``). ``background`` holds the background items that passed
+    ``background_findings``; ``background_removed`` the others (``index``, ``text``,
+    ``problems``)."""
 
     statements: list[dict[str, Any]]
     removed: list[dict[str, Any]]
@@ -185,6 +199,8 @@ class FinalAnswer:
     text: str = field(default="")
     gaps_added: list[str] = field(default_factory=list)
     gaps_removed: list[dict[str, Any]] = field(default_factory=list)
+    background: list[str] = field(default_factory=list)
+    background_removed: list[dict[str, Any]] = field(default_factory=list)
 
     def model_gaps(self) -> list[str]:
         """The gaps the model wrote and that ``finalize`` kept."""
@@ -493,6 +509,52 @@ def gap_findings(answer: Answer, store: EvidenceStore, question: str) -> list[St
     return out
 
 
+def _evidence_numbers(store: EvidenceStore) -> set[str]:
+    """The numbers (plain digits) that any evidence item of the store states in its text
+    or provenance."""
+    out: set[str] = set()
+    for i in store.ids():
+        e = store.get(i)
+        if e is None:
+            continue
+        for v in (e.text, *_flat_values(e.provenance)):
+            out.update(n.replace(",", "") for n in _INTEGER.findall(v))
+            out.update(_DECIMAL.findall(v))
+    return out
+
+
+def _background_problems(text: str, store: EvidenceStore, numbers: set[str]) -> list[str]:
+    problems: list[str] = []
+    lowered = text.lower()
+    if (
+        _TEXT_ID.search(text)
+        or _TEXT_PMC.search(text)
+        or _DESCRIPTOR_UI.search(text)
+        or any(i.lower() in lowered for i in store.ids())
+    ):
+        problems.append("citation in background")
+    if any(len((a or b).split()) >= _QUOTE_MIN_WORDS for a, b in _QUOTED.findall(text)):
+        problems.append("quote in background")
+    written = {n.replace(",", "") for n in _INTEGER.findall(text)} | set(_DECIMAL.findall(text))
+    if written & numbers:
+        problems.append("tool value in background")
+    return problems
+
+
+def background_findings(answer: Answer, store: EvidenceStore) -> list[StatementFinding]:
+    """The background items of ``answer`` (1-based) that hold an id, a quoted span of 4
+    words or more, or a number that an evidence item of the store states."""
+    if not answer.background:
+        return []
+    numbers = _evidence_numbers(store)
+    out: list[StatementFinding] = []
+    for i, text in enumerate(answer.background, start=1):
+        problems = _background_problems(text, store, numbers)
+        if problems:
+            out.append(StatementFinding(i, problems))
+    return out
+
+
 def _passing_gaps(answer: Answer, failing: set[int]) -> list[str]:
     return [g for i, g in enumerate(answer.gaps, start=1) if i not in failing]
 
@@ -510,6 +572,11 @@ def check_answer(
     messages += [
         f'gap {f.index} ("{_excerpt(answer.gaps[f.index - 1])}"): ' + "; ".join(f.problems)
         for f in bad_gaps
+    ]
+    messages += [
+        f'background {f.index} ("{_excerpt(answer.background[f.index - 1])}"): '
+        + "; ".join(f.problems)
+        for f in background_findings(answer, store)
     ]
     passing = _passing_gaps(answer, {f.index for f in bad_gaps})
     messages += [
@@ -532,7 +599,8 @@ def finalize(
     ``REMOVED_GAP``), the model's gaps with an unstated value removed, gap notes the
     model's remaining gaps do not cover added as written (``gaps_added``), provenance,
     confidence basis and the source tool and text of each cited item attached. The
-    status is ``answered`` when a statement remains."""
+    status is ``answered`` when a statement remains; background never changes it. Background
+    items that fail ``background_findings`` are removed (``background_removed``)."""
     failing = {
         f.index: f.problems for f in statement_findings(answer, store, question, min_overlap)
     }
@@ -565,6 +633,12 @@ def finalize(
         {"index": i, "text": answer.gaps[i - 1], "problems": problems}
         for i, problems in sorted(bad_gaps.items())
     ]
+    bad_background = {f.index: f.problems for f in background_findings(answer, store)}
+    background = [t for i, t in enumerate(answer.background, start=1) if i not in bad_background]
+    background_removed = [
+        {"index": i, "text": answer.background[i - 1], "problems": problems}
+        for i, problems in sorted(bad_background.items())
+    ]
     added = _missing_gaps(own, store)
     if removed and REMOVED_GAP not in own + added:
         added.append(REMOVED_GAP)
@@ -576,14 +650,16 @@ def finalize(
         status=status,
         gaps_added=added,
         gaps_removed=gaps_removed,
+        background=background,
+        background_removed=background_removed,
     )
     final.text = render(final)
     return final
 
 
 def render(final: FinalAnswer) -> str:
-    """The answer as text: numbered statements with their ids in brackets, then the
-    gaps."""
+    """The answer as text: numbered statements with their ids in brackets, the kept
+    background under ``BACKGROUND_HEADING``, then the gaps."""
     if final.statements:
         lines = [
             f"{i}. {s['text']} [{', '.join(s['cites'])}]"
@@ -591,6 +667,8 @@ def render(final: FinalAnswer) -> str:
         ]
     else:
         lines = ["No supported answer."]
+    if final.background:
+        lines += ["", f"{BACKGROUND_HEADING}:", *(f"- {b}" for b in final.background)]
     if final.gaps:
         lines += ["", "Gaps:", *(f"- {g}" for g in final.gaps)]
     return "\n".join(lines)

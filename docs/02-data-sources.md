@@ -65,9 +65,10 @@ Episteme uses a **bimodal** data strategy:
 
 | Source | What it contributes | Rights posture | Access | Induction status |
 |--------|---------------------|----------------|--------|------------------|
-| **MedMCQA** | Exam-style MCQ + rationales | **Use with caution** (2026-11-09): MIT repo, but the exam questions have rights holders who granted nothing. Not in SFT data | HF | **Not started** |
-| **PubMedQA** | Yes/no/maybe + context | Open research norms / license on release | HF / official | **Not started** |
-| **MedQA / USMLE-style open sets** | Clinical exam reasoning | **Use with caution** (2026-11-09): MIT repo, but the exam questions have rights holders who granted nothing. Not in SFT data | HF | Candidate |
+| **MedQuAD** | 47,457 NIH consumer-health QA pairs from 12 NIH websites | CC BY 4.0. Attribution: "MedQuAD, Ben Abacha and Demner-Fushman (2019), CC BY 4.0". Nine collections with answers are used; `10_MPlus_ADAM_QA`, `11_MPlusDrugs_QA` and `12_MPlusHerbsSupplements_QA` have no answers and are skipped | GitHub `abachaa/MedQuAD`, one pinned commit (`MEDQUAD_COMMIT` in `sources.env`); `episteme.sft.medquad` | **Wired for SFT round 1** (2026-12-08) |
+| **MedMCQA** | Exam-style MCQ + rationales | **Use with caution** (2026-11-09): MIT repo, but the exam questions have rights holders who granted nothing. Not in SFT data. Evaluation only (owner 2026-12-08) | HF | **Not started** |
+| **PubMedQA** | Yes/no/maybe + context | MIT; contexts under PubMed posture. Evaluation only (owner 2026-12-08) | HF / official | **Not started** |
+| **MedQA / USMLE-style open sets** | Clinical exam reasoning | **Use with caution** (2026-11-09): MIT repo, but the exam questions have rights holders who granted nothing. Not in SFT data. Evaluation only (owner 2026-12-08) | HF | Candidate |
 | **mmlu / medical subsets / MedGENIE-style** | Broad + medical QA | Per release | HF | Candidate |
 | **Medprompt-style CoT/ToT collections** | Explicit reasoning chains | Depends on underlying items | Constructed | Build only from Stream-1-clean sources |
 | **BioASQ** (where redistributable) | Biomedical QA | Task licenses | BioASQ | Candidate |

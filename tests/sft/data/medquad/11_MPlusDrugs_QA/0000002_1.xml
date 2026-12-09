@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Document id="0000002" source="MPlusDrugs" url="https://example.invalid/fixture/2">
+<Focus>Fixturol</Focus>
+<QAPairs>
+<QAPair pid="1"><Question qid="0000002_1-1" qtype="information">Why is Fixturol prescribed?</Question>
+<Answer>This answer text is present in the file but the collection is excluded.</Answer></QAPair>
+</QAPairs>
+</Document>

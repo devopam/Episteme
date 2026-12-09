@@ -286,6 +286,28 @@ def test_tool_refused_message_reaches_model():
     assert result.status == "no_supported_answer"
 
 
+def test_verify_trace_final_holds_background():
+    answer = final(
+        statements=[GOOD],
+        gaps=[],
+        status="answered",
+        background=["Biguanides lower hepatic glucose output.", "See pmcid:PMC1#2 here."],
+    )
+    script = Script(
+        LIT_PLAN,
+        call(("translate_question", {"question": QUESTION})),
+        call(("search_passages", {"descriptor_uis": ["D1"]})),
+        answer,
+        answer,
+        answer,
+    )
+    result = _run(script)
+    ev = result.trace.events("final")[0]
+    assert ev["background"] == ["Biguanides lower hepatic glucose output."]
+    assert [x["index"] for x in ev["background_removed"]] == [2]
+    assert result.status == "answered"
+
+
 def test_answer_retry_then_finalize_removes():
     bad = {"text": "Metformin causes hair loss in cats.", "cites": ["pmcid:PMC1#2"]}
     answer = final(statements=[GOOD, bad], gaps=[], status="answered")
@@ -619,6 +641,7 @@ def test_ask_stores_hmac_not_text(tmp_path, monkeypatch):
         statements=[good, bad],
         gaps=[note, f"model gap {TOKEN}", invented_gap],
         status="answered",
+        background=[f"General {TOKEN} knowledge.", "See pmid:11 for it."],
     )
     script = Script(
         final(
@@ -680,6 +703,8 @@ def test_ask_stores_hmac_not_text(tmp_path, monkeypatch):
     assert removed["cites"][0] == "pmid:11"
     assert removed["cites"][1]["label"] == "cite" and len(removed["cites"][1]["hmac"]) == 64
     assert fin["gaps_removed"] == [{"index": 3, "problems": [["value not stated"]]}]
+    assert fin["background_count"] == 1 and fin["background_removed"] == 1
+    assert "background" not in fin
 
 
 def test_ask_with_short_hmac_key_exits_2():
@@ -796,3 +821,16 @@ def test_run_question_refuses_bad_mode_or_missing_key(mode):
             today=TODAY,
             mode=mode,
         )
+
+
+def test_ask_mode_labels_background_retry_messages():
+    from episteme.harness.qa.run import _Redactor
+
+    msg = 'background 2 ("PMID 123 says x"): citation in background; quote in background'
+    out = _Redactor("ask", "k" * 32).check_messages(
+        [msg, 'background 1 ("x"): tool value in background']
+    )
+    assert out == [
+        {"background": 2, "problems": ["citation in background", "quote in background"]},
+        {"background": 1, "problems": ["tool value in background"]},
+    ]

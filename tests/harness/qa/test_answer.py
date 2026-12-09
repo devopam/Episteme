@@ -4,9 +4,11 @@ import pytest
 from pydantic import ValidationError
 
 from episteme.harness.qa.answer import (
+    BACKGROUND_HEADING,
     REMOVED_GAP,
     Answer,
     Statement,
+    background_findings,
     check_answer,
     finalize,
     parse_cites,
@@ -532,3 +534,85 @@ def test_stemmer_eed_doubled_ed_and_kept_words():
         assert len({_stem(w) for w in group}) == 1, group
     assert (_stem("bias"), _stem("lens")) == ("bias", "lens")
     assert _stem("edemas") == _stem("edema")
+
+
+# -- background part -----------------------------------------------------------------
+@pytest.fixture
+def store_with_faers():
+    return _store(
+        _ev(
+            "faers_counts:q:1",
+            "2024Q1: 412 reports name metformin as suspect",
+            provenance={"source": "faers", "release": "r1", "value": "412"},
+        )
+    )
+
+
+def _bg(*items: str) -> Answer:
+    return Answer(statements=[], gaps=[], status="no_supported_answer", background=list(items))
+
+
+def test_background_kept_when_clean(store_with_faers):
+    a = _bg("Lactic acidosis risk rises with renal impairment.")
+    assert background_findings(a, store_with_faers) == []
+    final = finalize(a, store_with_faers, "q", 0.5)
+    assert final.background == ["Lactic acidosis risk rises with renal impairment."]
+    assert BACKGROUND_HEADING in final.text
+    assert final.status == "no_supported_answer"
+
+
+@pytest.mark.parametrize(
+    "text,label",
+    [
+        ("See pmcid:PMC123#4 for details.", "citation in background"),
+        ("Risk is described in D007003 papers.", "citation in background"),
+        ("The report faers_counts:q:1 is relevant.", "citation in background"),
+        ('The label says "use with caution in renal impairment" for this.', "quote in background"),
+        ("The label says “use with caution in renal impairment” here.", "quote in background"),
+        ("There are 412 reports of this event.", "tool value in background"),
+    ],
+)
+def test_background_rejected(store_with_faers, text, label):
+    a = _bg(text)
+    findings = background_findings(a, store_with_faers)
+    assert findings and label in findings[0].problems
+    final = finalize(a, store_with_faers, "q", 0.5)
+    assert (
+        final.background == [] and final.background_removed[0]["problems"] == findings[0].problems
+    )
+    assert final.background_removed[0]["index"] == 1
+    assert BACKGROUND_HEADING not in final.text
+
+
+def test_background_short_quote_and_unstated_number_pass(store_with_faers):
+    a = _bg('Often called "lactic acidosis" in 30 percent of notes.')
+    assert background_findings(a, store_with_faers) == []
+
+
+def test_check_answer_names_background_item(store_with_faers):
+    a = _bg("There are 412 reports.")
+    msgs = check_answer(a, store_with_faers, "q", 0.5)
+    assert any(m.startswith('background 1 ("') for m in msgs)
+
+
+def test_background_does_not_change_status(store_with_faers):
+    a = _answer(("Metformin reduced weight in adults", ["pmcid:PMC3724583"]), status="answered")
+    a.background = ["Good general knowledge."]
+    store = _pmc_store()
+    final = finalize(a, store, Q, 0.5)
+    assert final.status == "answered" and final.background == ["Good general knowledge."]
+    text = final.text
+    assert text.index("1. ") < text.index(BACKGROUND_HEADING)
+
+
+def test_render_puts_background_before_gaps(store_with_faers):
+    a = _bg("General knowledge here.")
+    a.gaps = []
+    final = finalize(a, store_with_faers, "q", 0.5)
+    expected = f"No supported answer.\n\n{BACKGROUND_HEADING}:\n- General knowledge here."
+    assert final.text == expected
+
+
+def test_answer_without_background_field_still_parses():
+    parsed = Answer.model_validate({"statements": [], "gaps": [], "status": "no_supported_answer"})
+    assert parsed.background == []

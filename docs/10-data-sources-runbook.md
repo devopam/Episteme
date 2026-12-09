@@ -1764,7 +1764,7 @@ Run it after each new download or parser change as the smoke check.
 
 ### 6.4 SFT data and training handoff
 
-This section builds the training data on the laptop and hands it to a rented GPU host. Training itself is out of the repo's scope this round. Design: `13-graphrag-design.md` section 9. Licence rules: `02-data-sources.md` sections 2.7 and 2.7.2. In v1, `build_slice` and `generate_batch` have no command line: call them from Python, as shown. Use one new output folder per round, outside `<corpus>/`.
+This section builds the training data on the laptop and hands it to a rented GPU host. Training itself is out of the repo's scope this round. For SFT round 1 (training, export and evaluation in the repository) follow section 6.5; the steps below are the earlier handoff. Design: `13-graphrag-design.md` section 9. Licence rules: `02-data-sources.md` sections 2.7 and 2.7.2. In v1, `build_slice` and `generate_batch` have no command line: call them from Python, as shown. Use one new output folder per round, outside `<corpus>/`.
 
 **1. Materialize the corpus.** Section 6.1. The shards land under `<corpus>/pretrain/source=<source>/year=<year>/`.
 
@@ -1827,6 +1827,308 @@ PGDATABASE=episteme_test .venv/Scripts/python.exe -m episteme.bench.runner --cas
 - The runner reads the database read-only. It runs only cases with `reviewed_by_owner: true`; the others are counted as `skipped_unreviewed`.
 - **Limit in v1.** The command line scores the deterministic skeleton, which is the baseline. A producer that drafts with the GGUF is not on the command line yet; code can pass one to `episteme.bench.runner.main(produce=...)`. Scoring the GGUF from the command line is deferred (drift log, 2026-11-10).
 - No case files exist yet. The cases are built with `episteme.bench.pbrer_cases.build_cases` after the full loads, and the owner reviews each one.
+
+### 6.5 SFT round 1 (proof round)
+
+This section runs the first training round from the laptop to the measured result. Design: `docs/superpowers/specs/2026-12-08-sft-round1-design.md`. As built: `13-graphrag-design.md` section 9. Code: `src/episteme/sft/` (laptop), `src/episteme/train/` (GPU host), the configs in `train/configs/` and the Colab notebook `train/notebooks/r1_rehearsal.ipynb`.
+
+Where each step runs:
+
+| Steps | Where | Database |
+|---|---|---|
+| 1 to 7 | laptop | `episteme`, read-only |
+| 8 | Colab free tier (T4) | none |
+| 9, 10, 13, 15 | RunPod pod (A100 80 GB) | none |
+| 11, 12, 14, 16 | laptop | `episteme`, read-only (step 12) |
+
+One heavy job at a time on the laptop (section 4.8). The database never leaves the laptop. Only public data goes to the Hub, Colab and RunPod: the slice, the examples and tool results.
+
+#### 6.5.1 Accounts, credentials and budget
+
+The owner opens the accounts and adds the credit. Claude does not create accounts and does not handle payment.
+
+- RunPod: an account with at most USD 65 of credit for GPU time.
+- Hugging Face: a token with write access to private repositories.
+- Google: an account for Colab.
+- DeepSeek: the teacher key.
+
+Credentials (names only; never write a value into the repository, a notebook, a log or a manifest):
+
+| Name | Where it lives | Used by |
+|---|---|---|
+| `HF_TOKEN` | laptop environment or the `hf` CLI login; the Colab secret store; the RunPod pod environment | Hub pushes and downloads |
+| `RUNPOD_API_KEY` | the `runpodctl` configuration on the laptop | pod start and stop from the laptop |
+| `GOOGLE_CLOUD_PROJECT` | the `gcloud` configuration on the laptop | the `colab` CLI (optional; the browser works too) |
+| `EPISTEME_TEACHER_API_KEY` | `.env` on the laptop only | teacher batches and trajectory capture |
+
+CLIs: `hf`, `runpodctl`, `gcloud`, `colab`. The `train` package reads no environment key itself: `huggingface_hub` reads `HF_TOKEN`.
+
+Budget (spec section 8):
+
+| Item | Cap |
+|---|---|
+| Whole round (GPU and teacher) | USD 100 |
+| Teacher (DeepSeek), all teacher jobs together | USD 35 |
+| GPU credit on RunPod | USD 65 |
+
+Stop rules:
+
+- Every paid job has a hard time limit at the pod level: each command runs under `timeout`, and the job chain ends with `runpodctl stop pod`, so the pod stops itself, also after a failure (step 9). The config value `max_hours` is the soft limit inside training: the run saves and stops at it.
+- Checkpoints go to the Hub at least every 30 minutes (`checkpoint_every_minutes`; a config with more than 30 is refused). A lost pod costs less than half an hour of training.
+- After the first paid hour, use the measured throughput to estimate the whole round again. If the estimate is above USD 100, cut the 1.7B run first. If it is still above USD 100, cut the Stage A token count.
+- Write the spend into the round notes after each job (step 16).
+
+#### 6.5.2 Hub repositories
+
+All repositories are private. The configs hold bare names; the training code adds the namespace of the token owner (`whoami`). Below, `<hf user>` is that namespace.
+
+| Repository | Type | Content |
+|---|---|---|
+| `episteme-sft-r1-data` | dataset | `sft_r1/` (real round) and `sft_r1_rehearsal/` (rehearsal). The layout mirrors the `data/` folder of the configs. |
+| `episteme-qwen3-4b-r1-cpt`, `episteme-qwen3-1.7b-r1-cpt` | model | Stage A: checkpoints, adapter, run manifest |
+| `episteme-qwen3-4b-r1`, `episteme-qwen3-1.7b-r1` | model | Stage B: checkpoints, adapter, run manifest; after export also `merged/`, `gguf/`, `README.md` (model card) and `export.json` |
+| `episteme-sft-r1-rehearsal-cpt`, `episteme-sft-r1-rehearsal-sft` | model | the Colab rehearsal |
+
+Each stage has its own repository, so a resume never takes a checkpoint of the other stage.
+
+#### 6.5.3 Steps
+
+Set `EPISTEME_RAW_ROOT=D:/episteme/01_raw` on the laptop. Use one round folder outside `<corpus>/`: below it is `D:/episteme/sft_r1`, and the rehearsal folder is `D:/episteme/sft_r1_rehearsal`. Keep run logs in `D:/episteme/_runlogs/sft-r1/`.
+
+**1. Materialise the corpus.** Section 6.1, on `episteme`. It is a heavy job: run it alone.
+
+```bash
+bash scripts/data/run_pipeline.sh corpus materialize
+```
+
+**2. Build the Stage A slice.** Set `EPISTEME_SFT_MIX_WEIGHTS` so that `pmc` has at least 70 percent of the weight, for example `pmc=0.7` plus the other `commercial` sources. `build_slice` counts whitespace words, not model tokens. So first measure the ratio of Qwen3 tokens to words:
+
+1. Build a small pilot slice (for example 2,000,000 words) into `D:/episteme/sft_r1_pilot`.
+2. On Colab, count the Qwen3 tokens and the words of 1,000 rows of one pilot part. Qwen3-4B and Qwen3-1.7B share the tokenizer.
+3. Record the ratio in the round notes.
+4. Set the word target: 150 to 200 M Qwen3 tokens divided by the ratio.
+5. Build the real slice into the round folder.
+
+```python
+# Colab: tokens per word on 1,000 rows of a pilot part
+import pyarrow.parquet as pq
+from transformers import AutoTokenizer
+
+tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-4B")
+rows = pq.read_table("<pilot part>.parquet", columns=["text"]).column("text").to_pylist()[:1000]
+words = sum(len(t.split()) for t in rows)
+tokens = sum(len(tok(t, add_special_tokens=False)["input_ids"]) for t in rows)
+print(tokens / words)
+```
+
+```python
+# laptop: the real slice
+from pathlib import Path
+from episteme.config import get_settings
+from episteme.sft.slice import build_slice
+
+s = get_settings()
+build_slice(s.corpus_root, Path("D:/episteme/sft_r1"), target_tokens=<words>,
+            weights=s.sft_mix_weights, excluded=s.corpus_excluded_sources, seed=1)
+```
+
+**3. Generate the teacher batches.** Run `generate_batch` (section 6.4 step 3) once per kind, each into `D:/episteme/sft_r1/stage_b/<kind>/`:
+
+| Kind | Input rows | Ask for (n) |
+|---|---|---|
+| `grounded_qa` | one passage of each row of the Stage A parts: `passage_rows` (below) | 5,000 or a little more |
+| `background` | rows of the Stage A parts | 2,000 or a little more |
+| `abstain` | rows of the Stage A parts, each with `reason` (`MAH data required` or `unverified`) | 2,000 or a little more |
+| `tool_question` | the seed rows of `tool_question_seeds` (below) | about 1,500 (the capture drops some) |
+
+- The budget check reads the ledger of the job's own folder. Give each teacher job (these four and step 5) its share of USD 35, and set `EPISTEME_TEACHER_BUDGET_TOKENS` to that share in tokens before the job.
+- After each job, add the `budget_used` of all batch manifests and write the sum in the round notes.
+- `grounded_qa` rows: `episteme.sft.passages.passage_rows(<slice rows>, seed=1)` cuts each slice row with the passage search chunker (`EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS`) and keeps one passage, with the id `<article id>#<n>`. The teacher sees that passage and cites its id. The rendered `search_passages` reply holds it within `qa_tool_result_chars`; `convert` refuses a record whose passage the cap would cut (`invalid`). The passages of an article and the article row go to one split.
+- `tool_question` seed rows: drug names from the database and literature topics (titles of the slice). Substances of the verification set are left out.
+
+```python
+from episteme.harness.qa.build_facts import DEFAULT_SET, load_set
+from episteme.sft.trajectories import tool_question_seeds, verification_substances
+
+verification = load_set(DEFAULT_SET)
+seeds = tool_question_seeds(<psycopg connection to episteme>, <n drug>, <slice titles>,
+                            verification_substances(verification), seed=1)
+```
+
+**4. Download MedQuAD and build its examples.** The download runs once per pinned commit (`MEDQUAD_COMMIT`); a second run is refused.
+
+```python
+from episteme.sft.medquad import build_examples, download
+
+folder = download(s.raw_root, settings=s)
+build_examples(folder, Path("D:/episteme/sft_r1/stage_b/medquad"), 3000, seed=1)
+```
+
+**5. Capture the `tool_use` trajectories.** The teacher runs as the agent model of the harness, on the laptop, against `episteme`. Set `EPISTEME_HARNESS_DISABLE_THINKING=0` for DeepSeek during this step only. Load the kept `tool_question` examples of step 3 as questions. The capture drops questions too close to the verification set, and runs that fail a harness check or the licence check.
+
+```python
+from datetime import date
+import json
+from episteme.harness.qa.model import build_teacher_model
+from episteme.harness.qa.run import reader_tools_factory
+from episteme.reference.question_mcp import ReaderDB, reader_conninfo
+from episteme.sft.examples import ToolQuestion
+from episteme.sft.trajectories import capture_trajectories
+
+lines = Path("D:/episteme/sft_r1/stage_b/tool_question/examples.jsonl").read_text("utf-8")
+questions = [ToolQuestion(**json.loads(x)["example"]) for x in lines.splitlines() if x.strip()]
+db = ReaderDB(reader_conninfo(s), s.passage_statement_timeout_s)
+capture_trajectories(questions, Path("D:/episteme/sft_r1/stage_b/tool_use"), settings=s,
+                     model=build_teacher_model(s),
+                     tools_factory=reader_tools_factory(db, s, date.today(), None),
+                     verification=verification, budget_tokens=<tokens>, today=date.today())
+```
+
+`tool_use` records are training records already. One question gives two records (plan and answer), so 1,000 questions give up to 2,000 records.
+
+**6. Convert and assemble.** `convert` renders the teacher batches and MedQuAD as training records. The harness kinds need the `translate_question` reply as the model sees it; take it from the harness tools on `episteme`. Then `assemble` samples each kind to its target and splits by source row (90/5/5). Pass `cpt_tokens` (the `tokens_kept` of the slice manifest), so the chat mix of Stage A is 5 percent of the slice.
+
+```python
+from episteme.harness.qa.evidence import EvidenceStore
+from episteme.sft.dataset import DEFAULT_TARGETS, assemble, convert
+
+tools = reader_tools_factory(db, s, date.today(), None)
+b = Path("D:/episteme/sft_r1/stage_b")
+paths = convert({k: b / k / "examples.jsonl" for k in ("grounded_qa", "abstain", "background", "medquad")},
+                Path("D:/episteme/sft_r1/converted"),
+                translate=lambda q: tools(EvidenceStore()).translate_question(q))
+paths["tool_use"] = b / "tool_use" / "examples.jsonl"
+assemble(paths, Path("D:/episteme/sft_r1/round"), targets=DEFAULT_TARGETS, seed=1,
+         cpt_tokens=<tokens_kept of the slice manifest>)
+```
+
+Read `round/manifest.json`: the counts per kind and split, and the `shortfall` of each kind.
+
+**7. Push the data repository.** Build the rehearsal data first: a small slice (for example 2,000,000 words) into `D:/episteme/sft_r1_rehearsal`, and `assemble` of the same converted files with small targets (for example 50 per kind and 20 for `tool_use`, so the train split holds a `tool_use` record) into `D:/episteme/sft_r1_rehearsal/round`. Then write the two model cards into the round folder: `D:/episteme/sft_r1/card-4b.json` and `D:/episteme/sft_r1/card-1.7b.json`, each with `slice_manifest_hash` (the `config_hash` of the slice manifest), `licence_classes` and `scores: {}`. The upload puts them in `data/sft_r1/` on the pod, where step 9 reads them; the scores come after step 13. Then upload. Never upload `requests.jsonl` (the paid-request ledgers stay on the laptop as the audit record), `.env` or a key.
+
+```bash
+hf repo create <hf user>/episteme-sft-r1-data --repo-type dataset --private
+hf upload <hf user>/episteme-sft-r1-data D:/episteme/sft_r1 sft_r1 --repo-type dataset --exclude "**/requests.jsonl"
+hf upload <hf user>/episteme-sft-r1-data D:/episteme/sft_r1_rehearsal sft_r1_rehearsal --repo-type dataset --exclude "**/requests.jsonl"
+```
+
+**8. Rehearse on Colab.** Open `train/notebooks/r1_rehearsal.ipynb` in Colab with a T4 runtime. Put `HF_TOKEN` in the Colab secret store. Run all cells in one runtime: the SFT config starts from the merged CPT model on the runtime disk. The rehearsal uses Qwen3-0.6B in fp16. Record each check in the round notes:
+
+1. The pinned versions of `src/episteme/train/requirements-r1.txt` install.
+2. The chat template renders the tools, with thinking off (inspect one rendered sample). Every SFT example prompt ends with the empty think block. Record whether the training template is the inference template of the tests (`tests/train/data/qwen3_chat_template.jinja`).
+3. The resume from the Hub works: the notebook kills the CPT run, deletes the local run folder, and starts again with `--resume`.
+4. The Hub `last-checkpoint` `global_step` matches the newest local checkpoint.
+5. The run manifest shows `pushes.checkpoint_jobs` above 0 and no failed push.
+6. `save_pretrained_merged` works after 4-bit training (the `-merged` folder exists).
+7. The SFT `output_dir` holds the final adapter.
+8. The GGUF files of the Unsloth list of quants are where `export` looks for them (`export.json` lists `gguf/` files for `q4_k_m` and `q5_k_m`).
+9. `mcq --limit 20` gives a result file.
+
+Judge two open minors here and record the decision:
+
+- Minor 2: after a resume on a new disk, CPT tokenizes the whole slice again. Note the time. If it is long for the real slice, keep the run folder on the pod volume.
+- Minor 3: CPT merges a run that stopped at its time limit. Decide whether a partial Stage A is good enough to go on with.
+
+Do not start step 9 until every check passes.
+
+**9. Train on RunPod.** Start one pod: A100 80 GB, a CUDA 12 PyTorch template, a volume of at least 200 GB at `/workspace`, and `HF_TOKEN` in the pod environment. Work only under `/workspace`: a stopped pod keeps its volume, not its container disk.
+
+- Do not `pip install` the repository package: its pins (`datasets`) conflict with Unsloth. Install `requirements-r1.txt` and run with `PYTHONPATH=src`.
+- `export` needs cmake and a C++ compiler: Unsloth builds llama.cpp on the first GGUF save.
+- Run CPT, its merge, SFT and export of one size on the same pod. SFT starts from `init_model`, the merged CPT folder on the pod disk, and `export` merges the SFT adapter onto it.
+- Run the 4B model first, then the 1.7B model (cut the 1.7B run first when over budget).
+- Export reads the card of its size: `data/sft_r1/card-4b.json` or `data/sft_r1/card-1.7b.json` (written in step 7).
+- SFT trains one example per assistant turn: the prompt is the history as the server renders it at inference (thinking off), the loss is on the turn only. An example longer than `max_seq_len` (8192) is dropped, not cut. Read `counts.train_dropped_over_length` and `counts.train_examples` of the SFT run manifest: if the drops are more than 5 percent of `train_examples + train_dropped_over_length`, set `max_seq_len` to 16384 in the SFT config and run SFT again.
+- The SFT run ends with the loss on the held-out split (`test_file`, `round/test.jsonl`): `metrics.test_loss` in the run manifest (spec 7.2). Record it in the round notes.
+- The SFT `timeout` must cover `max_hours`, the evaluation of each epoch and the test evaluation (they run after the training clock stops). Per-turn examples make the validation and test sets about 3 times the record count. Read the evaluation time in the rehearsal and set the timeout from it: a kill during the test evaluation loses the run manifest and stops the chain before export.
+
+```bash
+apt-get update && apt-get install -y cmake build-essential
+cd /workspace && git clone --depth 1 --branch main <repository url> Episteme && cd Episteme
+pip install -r src/episteme/train/requirements-r1.txt
+export PYTHONPATH=src
+hf download <hf user>/episteme-sft-r1-data --repo-type dataset --include "sft_r1/*" --local-dir data
+(timeout 12.5h python -m episteme.train cpt --config train/configs/r1-qwen3-4b-cpt.json   && timeout 3.5h python -m episteme.train sft --config train/configs/r1-qwen3-4b-sft.json   && timeout 2h python -m episteme.train export --sft-run train/configs/r1-qwen3-4b-sft.json --card data/sft_r1/card-4b.json)   2>&1 | tee /workspace/r1-4b.log; runpodctl stop pod "$RUNPOD_POD_ID"
+```
+
+- Start the chain in `tmux` or with `nohup`, so it does not end with the SSH session. The pod stops itself when the chain ends, whatever the result. A failed step stops the chain.
+- Then start the pod again (`/workspace` is kept) and run the same chain with `train/configs/r1-qwen3-1.7b-cpt.json` and `train/configs/r1-qwen3-1.7b-sft.json`, export with `--card data/sft_r1/card-1.7b.json` (CPT limit `timeout 6.5h`, log `/workspace/r1-1.7b.log`).
+
+- After the first paid hour, read the steps per hour from the log and estimate the round again (stop rules, section 6.5.1).
+- A lost pod: start a new one and run the same command with `--resume`. It downloads the Hub `last-checkpoint` of that stage.
+- A lost volume after CPT: the merged CPT folder is gone. Run `cpt --resume`: it trains again from the last Hub checkpoint (at most 30 minutes) and writes the merged folder again. Then run SFT.
+- After each job, write the wall hours and USD of the job into the round notes.
+
+**10. Serve the GGUF on the pod.** Steps 10 to 13 need no A100: the GGUF files and `merged/` are on the Hub. Use a cheaper GPU pod for them when the price is lower. On every pod (the training pod too), download `gguf/*` and `merged/*` of each SFT repository (`hf download <hf user>/<repository> --include "gguf/*" "merged/*" --local-dir /workspace/models/<repository>`). The paths of steps 10 and 13 are in that folder.
+
+Build llama.cpp `b12402` (the baseline build) with CUDA, and serve one model at a time:
+
+```bash
+git clone --depth 1 --branch b12402 https://github.com/ggml-org/llama.cpp /workspace/llama.cpp
+cmake -S /workspace/llama.cpp -B /workspace/llama.cpp/build -DGGML_CUDA=ON && cmake --build /workspace/llama.cpp/build --target llama-server -j
+/workspace/llama.cpp/build/bin/llama-server -m <gguf> --host 127.0.0.1 --port 8080 -c 16384 -ngl 99 --jinja --no-webui --alias <EPISTEME_HARNESS_MODEL>
+```
+
+| Model | GGUF (Q4_K_M for all four) |
+|---|---|
+| Qwen3-4B base | the file of section 5.23.1 (check its sha256) |
+| Qwen3-1.7B base | a Qwen3-1.7B Q4_K_M file; record its source repository, revision and sha256 in the round notes |
+| Qwen3-4B tuned | `/workspace/models/episteme-qwen3-4b-r1/gguf/<Q4_K_M file>` |
+| Qwen3-1.7B tuned | `/workspace/models/episteme-qwen3-1.7b-r1/gguf/<Q4_K_M file>` |
+
+The server listens on loopback only. Give each model its own alias, for example `qwen3-4b-base` and `qwen3-4b-r1`. PydanticAI chooses the tool-schema profile from this name, and the training records use the profile of `qwen3-4b` (`RENDER_MODEL` in `src/episteme/sft/render.py`). So start every alias with `qwen3-`, and do not put `o3`, `4o` or `4.1` in it.
+
+**11. Open the SSH tunnel and set the harness keys.** On the laptop:
+
+```bash
+ssh -N -L 8080:127.0.0.1:8080 root@<pod address> -p <pod ssh port> -i <key file>
+```
+
+Then set, for each model:
+
+- `EPISTEME_HARNESS_BASE_URL`: the tunnel end, `http://127.0.0.1:8080/v1` (the default).
+- `EPISTEME_HARNESS_REQUEST_TIMEOUT_S`: fitted to GPU speed (for example 120). The trace snapshot records it.
+- `EPISTEME_HARNESS_MODEL`: the alias of the served model.
+- `EPISTEME_HARNESS_DISABLE_THINKING=1`: thinking off, as in the baseline.
+
+Only prompts and tool results cross the tunnel. The database stays on the laptop.
+
+**12. Run `verify --repeat` for each model.** Four runs: base and tuned, at both sizes. Use a separate `--out` for each run. The run is bound by the database (passage search up to 120 s), so the pod waits for many hours. Time the first run, multiply the pod hours by the hourly rate, and put the result into the estimate of the round (stop rules). Run step 13 on the pod during these runs: the GPU holds the GGUF server and one 16-bit model at the same time.
+
+```bash
+uv run python -m episteme.harness.qa verify --repeat --out D:/episteme/_runlogs/sft-r1/verify-<model>
+```
+
+**13. Score the evaluation-only benchmarks on the pod.** Run this step while step 12 runs. Copy the MedQA (4-option test split, JSONL), MedMCQA (dev split, JSONL) and PubMedQA (PQA-L, `ori_pqal.json`) files to `/workspace/mcq/` with `scp`. The operator supplies these files. They are evaluation only: never under `01_raw`, never in training data. Run each benchmark for the four models, with the same data file and the same `--limit` for base and tuned:
+
+```bash
+python -m episteme.train mcq --model Qwen/Qwen3-4B --revision <commit> --benchmark medqa --data /workspace/mcq/<medqa file> --out /workspace/eval/qwen3-4b-base-medqa.json
+python -m episteme.train mcq --model /workspace/models/episteme-qwen3-4b-r1/merged --benchmark medqa --data /workspace/mcq/<medqa file> --out /workspace/eval/qwen3-4b-r1-medqa.json
+```
+
+- MedMCQA: check whether `cop` counts from 1 or 0 and set `--cop-base`.
+- Copy `/workspace/eval/` to the laptop.
+- Put the accuracies into `data/sft_r1/card-4b.json` and `data/sft_r1/card-1.7b.json` (`scores`, `{"base": x, "tuned": y}` per benchmark) and upload each card alone: `python -m episteme.train export --sft-run <SFT config> --card data/sft_r1/card-<size>.json --card-only`. It also writes the new README hash into `export.json`.
+
+**14. Apply the keep rule.** On the laptop, once per size. Always pass the three benchmark files on both sides: without all three the model is not kept (reason `no benchmark evidence`).
+
+```bash
+uv run python -m episteme.harness.qa compare --base <base verify dir> --tuned <tuned verify dir> --base-mcq <3 files> --tuned-mcq <3 files> --out D:/episteme/_runlogs/sft-r1/compare-<size>.json
+```
+
+Exit 0: the tuned model is kept. Exit 1: it is not kept. Exit 2: an input cannot be read, or the base and tuned benchmark files differ in benchmark, `n` or `limit`. The Markdown table is written next to the JSON.
+
+**15. Stop the pod.** Stop it as soon as the last `verify --repeat` run and the last `mcq` run end (`runpodctl stop pod <pod id>`). A stopped pod still pays for its volume: remove the pod when the round is closed and the Hub holds every result.
+
+**16. Write the round manifest.** Use `episteme.sft.manifest.write_manifest` with kind `round`. Record:
+
+- the inputs: the slice, batch, convert, round, run and export manifests, each with its `config_hash`;
+- the GPU hours and USD of each job, and the total;
+- the teacher tokens and USD (the sum of `budget_used`);
+- the rehearsal checks and the minor decisions of step 8;
+- the four `verify --repeat` folders, the benchmark files and the two keep decisions.
+
+Keep it in `D:/episteme/_runlogs/sft-r1/` and upload it to the data repository. Report the round to the owner: all four models side by side, kept or not.
 
 ---
 
@@ -2686,10 +2988,11 @@ Exit codes of `verify`: 0 when the gate passes on a complete run; 1 when it does
 `verify` writes two files to `--out`. The default folder is `<data root>/_harness/verify/<UTC time>`. Both files are saved after every question, so a stopped run leaves a usable result.
 
 - `results.json` has the keys `set`, `run_date`, `rows`, `repeat_rows` (only with `--repeat`), `summary` and `gate`.
-  - Each row has the keys `id` and `kind` of the question, its scores `tools_ok`, `terms_ok`, `facts_carried`, `invented`, `unsupported_removed`, `gaps_honest`, and `status`, `seconds`, `tools_used`, `terms_used`, `run` (1 or 2) and `trace` (the trace file).
+  - Each row has the keys `id` and `kind` of the question, its scores `tools_ok`, `terms_ok`, `facts_carried`, `invented`, `unsupported_removed`, `background_removed`, `gaps_honest`, and `status`, `seconds`, `tools_used`, `terms_used`, `run` (1 or 2) and `trace` (the trace file).
   - `invented` counts the values and ids in the model's last answer, before `finalize` removes statements, that no evidence states: in removed statements (also statements with no citation) and in removed gaps. Values that the model fixed during a retry do not count.
+  - `background_removed` counts the background items that `finalize` removed. The answer has a `background` part: general medical knowledge that no tool result states. It holds no id, no quote of 4 words or more and no number that a tool result states. It is shown under the heading "Background (not sourced; model knowledge)". It never counts for `status` or `facts_carried`.
   - `gaps_honest` reads only the gaps the model wrote. The tool notes that `finalize` adds to the answer do not count.
-  - `summary` has `total_questions`, `completed`, `complete`, `repeat`, `finished`, `by_status`, `tools_terms_ok`, `gaps_honest`, `invented`, `unsupported_removed`, `facts_carried_mean` and `seconds`.
+  - `summary` has `total_questions`, `completed`, `complete`, `repeat`, `finished`, `by_status`, `tools_terms_ok`, `gaps_honest`, `invented`, `unsupported_removed`, `background_removed`, `facts_carried_mean` and `seconds`.
   - `gate` has six checks and `pass`. `invented_zero`: no invented value in the model's last answer of any question. `gaps_honest_all`: every question. `tools_terms_90`: at least 90 percent of questions have `tools_ok` and `terms_ok` on the same question. `facts_carried_80`: mean of at least 0.8 over the drug-fact questions, and above 0 on each. `no_errors`: no question ends with status `error`. `repeatable_90`: at least 90 percent of questions use the same tools and terms in the second run; it is `null` without `--repeat` and then is not part of `pass`. With `--repeat`, `invented_zero` and `no_errors` cover both runs.
 - `sheet.md` shows each question, its answer and its scores, for the owner's spot check.
 

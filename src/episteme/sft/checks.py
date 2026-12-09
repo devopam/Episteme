@@ -14,20 +14,27 @@ from collections import Counter
 from episteme.harness.check import check_answer
 from episteme.harness.loop import TOOLS
 from episteme.harness.pbrer import gate, section_headings
+from episteme.harness.qa.answer import _DESCRIPTOR_UI, _TEXT_ID, _TEXT_PMC
 from episteme.reference.claims import LookupResult
 from episteme.reference.rules import REGIONS, Finding
 from episteme.sft.examples import (
     ABSTAIN_REASONS,
+    TOOL_QUESTION_KINDS,
     Abstain,
+    Background,
     Example,
     GroundedQA,
     RuleCheck,
     ToolDraft,
+    ToolQuestion,
     loads_strict,
 )
 
 _TOOL_NAMES = frozenset(t["function"]["name"] for t in TOOLS)
 _QUOTED = re.compile(r'"([^"]*)"|“([^”]*)”')
+_DOUBLE_QUOTES = ('"', "“", "”")
+BACKGROUND_MAX_ITEMS = 4
+BACKGROUND_MAX_CHARS = 400
 
 
 def _ws(text: str) -> str:
@@ -94,6 +101,20 @@ def check_format(example: Example) -> list[str]:
                 _nonempty(x) for x in (f.rule_id, f.clause, f.message)
             ):
                 problems.append(f"malformed finding {f!r}")
+    elif isinstance(example, Background):
+        for name in ("question", "passage_ref"):
+            if not _nonempty(getattr(example, name)):
+                problems.append(f"{name} is empty")
+        if not isinstance(example.background, tuple) or not all(
+            isinstance(i, str) for i in example.background
+        ):
+            problems.append("background is not a list of strings")
+    elif isinstance(example, ToolQuestion):
+        for name in ("question", "seed"):
+            if not _nonempty(getattr(example, name)):
+                problems.append(f"{name} is empty")
+        if example.kind not in TOOL_QUESTION_KINDS:
+            problems.append(f"kind {example.kind!r} not in {TOOL_QUESTION_KINDS}")
     elif isinstance(example, Abstain):
         if not _nonempty(example.question):
             problems.append("question is empty")
@@ -147,6 +168,30 @@ def check_exact_values(example: Example) -> list[str]:
     return []
 
 
+def check_background(example: Background) -> list[str]:
+    """Background items carry no sourced value: no digit at all, no double quote (straight
+    or curly), no id-like token (the patterns of ``episteme.harness.qa.answer``). Each item
+    is non-empty and at most ``BACKGROUND_MAX_CHARS`` characters; there are 1 to
+    ``BACKGROUND_MAX_ITEMS`` items."""
+    items = example.background
+    problems: list[str] = []
+    if not 1 <= len(items) <= BACKGROUND_MAX_ITEMS:
+        problems.append(f"{len(items)} background items; give 1 to {BACKGROUND_MAX_ITEMS}")
+    for n, item in enumerate(items, start=1):
+        if not item.strip():
+            problems.append(f"background {n} is empty")
+            continue
+        if len(item) > BACKGROUND_MAX_CHARS:
+            problems.append(f"background {n} is over {BACKGROUND_MAX_CHARS} characters")
+        if any(c.isdigit() for c in item):
+            problems.append(f"background {n} holds a digit")
+        if any(q in item for q in _DOUBLE_QUOTES):
+            problems.append(f"background {n} holds a double quote")
+        if _TEXT_ID.search(item) or _TEXT_PMC.search(item) or _DESCRIPTOR_UI.search(item):
+            problems.append(f"background {n} holds an id")
+    return problems
+
+
 def _finding_text(f: Finding) -> str:
     return f"{f.rule_id} ({f.clause}): {f.message}"
 
@@ -154,7 +199,9 @@ def _finding_text(f: Finding) -> str:
 def check_structure(example: Example) -> list[str]:
     """Rule-store checks. A PBRER draft must pass the gate (``episteme.harness.pbrer``);
     the findings of a rule check must be exactly the gate's findings (rule id and clause).
-    Other examples pass."""
+    A background example must pass ``check_background``. Other examples pass."""
+    if isinstance(example, Background):
+        return check_background(example)
     if isinstance(example, ToolDraft) and example.pbrer_region is not None:
         draft = _pbrer_draft(example.answer)
         if draft is None:

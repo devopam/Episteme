@@ -9,12 +9,17 @@ from episteme.reference.claims import Claim, Coverage, LookupResult, Provenance
 from episteme.reference.rules import Finding
 from episteme.sft.examples import (
     ABSTAIN_REASONS,
+    KINDS,
     PROMPTS,
     Abstain,
+    Background,
     GroundedQA,
+    InputError,
     RuleCheck,
     ToolDraft,
+    ToolQuestion,
     build_messages,
+    check_input,
     parse_example,
 )
 
@@ -129,7 +134,15 @@ def test_abstain_reason_is_one_of_two_exact_strings():
 
 
 def test_prompts_ask_for_json_only():
-    assert set(PROMPTS) == {"grounded_qa", "tool_draft", "rule_check", "abstain"}
+    assert set(PROMPTS) == set(KINDS)
+    assert set(KINDS) == {
+        "grounded_qa",
+        "tool_draft",
+        "rule_check",
+        "abstain",
+        "background",
+        "tool_question",
+    }
     for prompt in PROMPTS.values():
         assert "JSON" in prompt
 
@@ -207,3 +220,69 @@ def test_duplicate_top_level_key_is_rejected():
         parse_example(
             "abstain", _passage(3, reason="unverified"), '{"question": "a", "question": "b"}'
         )
+
+
+# --- background and tool_question kinds -------------------------------------------
+
+
+def test_background_parse_and_check():
+    from episteme.sft.checks import check_background
+
+    ex = parse_example(
+        "background",
+        {"id": "pmcid:PMC1#2", "passage": "...", "passage_ref": "pmcid:PMC1#2"},
+        '{"question": "Why adjust metformin in renal impairment?",'
+        ' "background": ["Clearance falls with kidney function."]}',
+    )
+    assert isinstance(ex, Background) and check_background(ex) == []
+    assert ex.passage_ref == "pmcid:PMC1#2"
+    assert ex.background == ("Clearance falls with kidney function.",)
+
+
+def test_background_parse_rejects_bad_reply():
+    from episteme.sft.examples import FormatError
+
+    row = {"id": "pmcid:PMC1#2", "text": PASSAGE}
+    for raw in (
+        '{"question": "Q?"}',
+        '{"question": "Q?", "background": "not a list"}',
+        '{"question": "Q?", "background": [1]}',
+        '{"background": ["x"]}',
+    ):
+        with pytest.raises(FormatError):
+            parse_example("background", row, raw)
+
+
+def test_background_input_and_messages():
+    row = _passage(1)
+    check_input("background", row)
+    with pytest.raises(InputError):
+        check_input("background", {"id": "x"})
+    msgs = build_messages("background", row)
+    assert msgs[0] == {"role": "system", "content": PROMPTS["background"]}
+    assert PASSAGE in msgs[1]["content"]
+    for word in ("1 to 4", "no numbers", "quote"):
+        assert word in PROMPTS["background"]
+
+
+def test_tool_question_parse():
+    row = {"id": "seed:7", "kind": "drug_fact", "topic": "metformin"}
+    check_input("tool_question", row)
+    ex = parse_example("tool_question", row, '{"question": "Is metformin approved in the EU?"}')
+    assert ex == ToolQuestion("Is metformin approved in the EU?", "drug_fact", "metformin")
+    from episteme.sft.examples import FormatError
+
+    with pytest.raises(FormatError):
+        parse_example("tool_question", row, '{"question": "  "}')
+    lit = {"id": "seed:8", "kind": "literature", "topic": "statin myopathy"}
+    msgs = build_messages("tool_question", lit)
+    assert json.loads(msgs[1]["content"]) == {"kind": "literature", "topic": "statin myopathy"}
+
+
+def test_tool_question_input_checks():
+    with pytest.raises(InputError):
+        check_input("tool_question", {"id": "s", "kind": "drug_fact"})
+    with pytest.raises(InputError):
+        check_input("tool_question", {"id": "s", "kind": "safety", "topic": "x"})
+    with pytest.raises(ValueError):
+        ToolQuestion("Q?", "safety", "x")  # type: ignore[arg-type]

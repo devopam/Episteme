@@ -49,6 +49,7 @@ from pydantic_ai.messages import ModelRequest, RetryPromptPart
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from episteme.harness.qa.answer import REMOVED_GAP, Answer, FinalAnswer, check_answer, finalize
+from episteme.harness.qa.capture import strip_failed_attempts, to_openai_messages
 from episteme.harness.qa.evidence import GAP_PREFIXES, EvidenceStore
 from episteme.harness.qa.model import MODEL_SETTINGS
 from episteme.harness.qa.plan import ALLOWED_TOOLS, Plan, check_plan
@@ -97,10 +98,13 @@ PROBLEM_LABELS: tuple[tuple[str, str], ...] = (
     ("has no confidence basis", "no confidence basis"),
     ("is missing; list it in gaps", "gap missing"),
     ("no_supported_answer must have no statements", "status"),
+    ("citation in background", "citation in background"),
+    ("quote in background", "quote in background"),
+    ("tool value in background", "tool value in background"),
 )
 # Tool names a retry event may keep in ``ask`` mode: ours and the framework's output tool.
 _KNOWN_TOOLS = frozenset({*ALLOWED_TOOLS, "final_result"})
-_FINDING_NO = re.compile(r"^(statement|gap) (\d+) ")
+_FINDING_NO = re.compile(r"^(statement|gap|background) (\d+) ")
 
 PLAN_INSTRUCTIONS = """\
 You plan how to answer a medical question with read-only tools. Do not answer it yet.
@@ -127,6 +131,9 @@ Rules:
 - Never write a number, date or id that the cited result does not state. Keep each
   statement to what its cited result says.
 - List every gap note of the tool results in gaps. A gap note starts with one of: {gaps}.
+- Put general medical knowledge that no tool result states in background, without ids,
+  quotes or numbers from tool results. Background is never cited and never replaces a
+  cited statement.
 - When the tool results do not answer the question, give status no_supported_answer, no
   statements, and the gaps."""
 
@@ -141,6 +148,15 @@ class RunResult:
     final: FinalAnswer | None
     trace: Trace
     seconds: float
+    # Capture mode (``verify`` only): the OpenAI chat messages of each step that ran,
+    # keys ``plan`` and ``answer``, failed output attempts stripped.
+    messages: dict[str, list[dict]] | None = None
+
+
+def _scrub(text: str, settings: Any) -> str:
+    """``text`` without the teacher API key: a server may echo it in an error."""
+    key = getattr(settings, "teacher_api_key", None)
+    return text.replace(key, "[key]") if key else text
 
 
 def _first_line(exc: BaseException) -> str:
@@ -233,8 +249,13 @@ class _Run:
         mode: Mode,
         clock: Callable[[], float],
         trace: Trace,
+        capture: bool = False,
     ) -> None:
         self.question = question
+        self.capture = capture
+        # Capture mode: the instructions and the PydanticAI messages of each step.
+        self.instructions: dict[str, str] = {}
+        self.step_messages: dict[str, list[Any]] = {}
         self.settings = settings
         self.clock = clock
         self.start = clock()
@@ -356,7 +377,10 @@ class _Run:
                 assert result is not None  # an end node has a result
                 return result.output
             finally:
-                self.retries_in(step, run.all_messages())
+                messages = run.all_messages()
+                if self.capture:
+                    self.step_messages[step] = list(messages)
+                self.retries_in(step, messages)
                 self.flush_calls()
 
 
@@ -365,13 +389,11 @@ def _plan_agent(r: _Run, model: Any) -> Agent:
     tool_lines = "\n".join(
         f"- {name}: {_first_doc_line(getattr(QATools, name))}" for name in ALLOWED_TOOLS
     )
-    agent: Agent = Agent(
-        model,
-        output_type=Plan,
-        instructions=PLAN_INSTRUCTIONS.format(
-            max_sub=s.qa_max_subquestions, max_hops=s.qa_max_hops, tools=tool_lines
-        ),
+    instructions = PLAN_INSTRUCTIONS.format(
+        max_sub=s.qa_max_subquestions, max_hops=s.qa_max_hops, tools=tool_lines
     )
+    r.instructions["plan"] = instructions
+    agent: Agent = Agent(model, output_type=Plan, instructions=instructions)
 
     @agent.output_validator
     def _check(plan: Plan) -> Plan:
@@ -386,15 +408,17 @@ def _plan_agent(r: _Run, model: Any) -> Agent:
 
 def _answer_agent(r: _Run, model: Any, tools: QATools, plan: Plan) -> Agent:
     s = r.settings
+    instructions = ANSWER_INSTRUCTIONS.format(
+        plan=plan.model_dump_json(indent=1),
+        max_descriptors=s.qa_max_descriptors,
+        gaps=", ".join(GAP_PREFIXES),
+    )
+    r.instructions["answer"] = instructions
     agent: Agent = Agent(
         model,
         output_type=Answer,
         tools=[r.tool(tools, name) for name in ALLOWED_TOOLS],
-        instructions=ANSWER_INSTRUCTIONS.format(
-            plan=plan.model_dump_json(indent=1),
-            max_descriptors=s.qa_max_descriptors,
-            gaps=", ".join(GAP_PREFIXES),
-        ),
+        instructions=instructions,
     )
 
     @agent.output_validator
@@ -435,6 +459,8 @@ def _trace_final(r: _Run, final: FinalAnswer) -> None:
             gaps=final.gaps,
             gaps_added=final.gaps_added,
             gaps_removed=final.gaps_removed,
+            background=final.background,
+            background_removed=final.background_removed,
             text=final.text,
         )
         return
@@ -461,6 +487,9 @@ def _trace_final(r: _Run, final: FinalAnswer) -> None:
             }
             for x in final.gaps_removed
         ],
+        # Background is model text: only counts are stored in ask mode.
+        background_count=len(final.background),
+        background_removed=len(final.background_removed),
     )
 
 
@@ -489,18 +518,23 @@ def run_question(
     mode: Mode,
     clock: Callable[[], float] = time.monotonic,
     server: dict[str, Any] | None = None,
+    capture: bool = False,
 ) -> RunResult:
     """Run one question: plan, answer with the tools, checks, ``finalize``. Never raises
     for a model or tool failure: the status says what happened and the trace has the
-    detail. ``server`` (what ``check_server`` returned) goes into the settings snapshot."""
+    detail. ``server`` (what ``check_server`` returned) goes into the settings snapshot.
+    ``capture`` (``verify`` only) sets ``RunResult.messages``: the OpenAI chat messages of
+    each step that ran (see ``capture``); a run that ended early has the steps it reached."""
     if mode not in ("ask", "verify"):
         raise ValueError(f"mode must be ask or verify, not {mode!r}")
+    if capture and mode != "verify":
+        raise ValueError("capture needs verify mode: ask mode keeps no question text")
     if mode == "ask" and len(settings.qa_hmac_key or "") < HMAC_KEY_MIN_CHARS:
         raise ValueError(
             f"ask mode needs EPISTEME_QA_HMAC_KEY of at least {HMAC_KEY_MIN_CHARS} characters"
         )
     trace = Trace()
-    r = _Run(question, settings, mode, clock, trace)
+    r = _Run(question, settings, mode, clock, trace, capture=capture)
     trace.event("settings", **_snapshot(settings, model, mode, today, server))
     if r.redact.full:
         trace.event("question", text=question)
@@ -533,9 +567,8 @@ def run_question(
             trace.event("limit", type=type(limit).__name__, reason=_first_line(limit))
         else:
             status = "error"
-            trace.event(
-                "error", type=type(exc).__name__, message=r.redact.text(_first_line(exc), "error")
-            )
+            message = _scrub(_first_line(exc), settings)
+            trace.event("error", type=type(exc).__name__, message=r.redact.text(message, "error"))
     finally:
         r.flush_calls()
     seconds = round(clock() - r.start, 3)
@@ -548,7 +581,16 @@ def run_question(
         input_tokens=r.usage.input_tokens,
         output_tokens=r.usage.output_tokens,
     )
-    return RunResult(status=status, final=final, trace=trace, seconds=seconds)
+    messages = None
+    if capture:
+        # Outside the status ``try``: a conversion fault is a bug, not a run status.
+        messages = {
+            step: strip_failed_attempts(
+                to_openai_messages(r.instructions[step], msgs, model_name=settings.harness_model)
+            )
+            for step, msgs in r.step_messages.items()
+        }
+    return RunResult(status=status, final=final, trace=trace, seconds=seconds, messages=messages)
 
 
 def reader_tools_factory(db: Any, settings: Any, today: date, log_dir: Path | None) -> ToolsFactory:

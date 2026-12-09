@@ -1,0 +1,18 @@
+# Training stack for SFT round 1 (Colab T4 rehearsal and RunPod A100), exact pins.
+# Pinned 2026-12-08: the newest mutually compatible versions on that date (pip index versions
+# plus each package's PyPI requires_dist). The newest releases do not fit together:
+# unsloth 2026.12.5 caps torch<2.15, transformers<=5.17.0, trl<=1.15.0, datasets<5.0;
+# transformers 5.17.0 and datasets 4.8.5 cap huggingface_hub<2.0.
+# The Colab rehearsal is the install check for this set.
+# Install: pip install -r src/episteme/train/requirements-r1.txt, then run with PYTHONPATH=src.
+# Do not pip install the repository package on the GPU host: its core pins (datasets>=5.2)
+# conflict with unsloth's.
+unsloth==2026.12.5
+unsloth_zoo==2026.12.4
+transformers==5.17.0
+trl==1.15.0
+peft==0.22.0
+accelerate==1.16.0
+datasets==4.8.5
+huggingface_hub==1.33.0
+torch==2.14.1
