@@ -17,6 +17,12 @@ complete run (no ``--limit``); exit 2 when the model server is not ready.
 ``build-facts [--set PATH] [--out PATH] [--max-facts N]`` fills the required facts of the
 drug-fact questions from the database (read-only) and writes the set (default: in place).
 Exit 1 when a drug-fact question gets no fact.
+
+``compare --base DIR --tuned DIR [--base-mcq F...] [--tuned-mcq F...] --out FILE`` applies
+the round keep rule (spec 7.3) to the ``results.json`` of two ``verify --repeat`` runs and
+the benchmark JSONs of ``python -m episteme.train mcq``. It writes the decision to ``--out``
+(JSON) and a Markdown table next to it (``.md``). It needs no settings, model or database.
+Exit 0 when the tuned model is kept, 1 when it is not, 2 when an input cannot be read.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ import pydantic_ai
 
 from episteme import config
 from episteme.harness.qa.build_facts import DEFAULT_SET, MAX_FACTS, build_facts, dump_set, load_set
+from episteme.harness.qa.compare import keep_decision, markdown, measures
 from episteme.harness.qa.model import ServerNotReady, build_model, check_server
 from episteme.harness.qa.run import (
     HMAC_KEY_MIN_CHARS,
@@ -329,6 +336,48 @@ def _build_facts(
     return _EXIT_NOT_ANSWERED if empty else _EXIT_OK
 
 
+def _read_json(path: Path) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _mcq_points(files: list[str]) -> dict[str, float]:
+    """Benchmark name -> ``accuracy_percent``; one file per benchmark."""
+    points: dict[str, float] = {}
+    for f in files:
+        data = _read_json(Path(f))
+        name = data["benchmark"]
+        if name in points:
+            raise ValueError(f"benchmark {name} given twice")
+        points[name] = float(data["accuracy_percent"])
+    return points
+
+
+def _compare(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
+    try:
+        base = measures(_read_json(Path(args.base) / "results.json"))
+        tuned = measures(_read_json(Path(args.tuned) / "results.json"))
+        base_mcq = _mcq_points(args.base_mcq)
+        tuned_mcq = _mcq_points(args.tuned_mcq)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"compare: cannot read the inputs: {exc}", file=err)
+        return _EXIT_REFUSED
+    decision = keep_decision(base, tuned, base_mcq, tuned_mcq)
+    report = {
+        **decision,
+        "base": {"dir": str(args.base), "measures": base},
+        "tuned": {"dir": str(args.tuned), "measures": tuned},
+        "mcq": {"base": base_mcq, "tuned": tuned_mcq},
+    }
+    target = Path(args.out)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(target, json.dumps(report, indent=2) + "\n")
+    _atomic_write(target.with_suffix(".md"), markdown(decision, str(args.base), str(args.tuned)))
+    print(f"compare: keep: {'yes' if decision['keep'] else 'no'}; out={target}", file=out)
+    for reason in decision["reasons"]:
+        print(f"  {reason}", file=out)
+    return _EXIT_OK if decision["keep"] else _EXIT_NOT_ANSWERED
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -355,10 +404,18 @@ def main(
     facts.add_argument("--set", default=str(DEFAULT_SET))
     facts.add_argument("--out", default=None, help="default: write the set in place")
     facts.add_argument("--max-facts", type=int, default=MAX_FACTS)
+    cmp = sub.add_parser("compare", help="round keep decision: tuned against base")
+    cmp.add_argument("--base", required=True, help="verify --repeat output dir of the base")
+    cmp.add_argument("--tuned", required=True, help="verify --repeat output dir of the tuned")
+    cmp.add_argument("--base-mcq", nargs="*", default=[], help="mcq JSONs of the base")
+    cmp.add_argument("--tuned-mcq", nargs="*", default=[], help="mcq JSONs of the tuned")
+    cmp.add_argument("--out", required=True, help="decision JSON; the .md goes next to it")
     args = parser.parse_args(argv)
     pydantic_ai.BANNER_ENABLED = False  # the output of this command is the answer
     out = out or sys.stdout
     err = err or sys.stderr
+    if args.command == "compare":
+        return _compare(args, out=out, err=err)
     resolved = settings if settings is not None else config.get_settings()
     run_date = today or date.today()
     if args.command == "build-facts":
