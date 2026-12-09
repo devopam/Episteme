@@ -1745,30 +1745,49 @@ For SFT round 1 use the bounded `--sampled` mode instead. The whole-corpus path 
 
 - Reads a fixed-size sample of each source in bounded memory.
 - Takes the word budget of each source from `EPISTEME_SFT_MIX_WEIGHTS`.
-- Drops near-duplicates and rows that share a 13-gram with the MedQA, MedMCQA or PubMedQA evaluation items.
+- Reads the whole sample of each source. It does not stop at the budget: a stop would drop the newest years.
+- Drops near-duplicates and contaminated rows. An evaluation item is its question and its options in one text. A row is contaminated if it shares a 13-gram with an item, a PubMedQA context or a PubMedQA long answer. For an item under 13 words, an 8-gram is enough. Items under 8 words are not checked: the manifest counts them per benchmark (`eval_unchecked`).
 - Writes the same layout: `<corpus>/pretrain/source=<s>/year=<y>/part-NNN.parquet`.
 - Never reads the sources in `corpus_excluded_sources`, even if they have a weight. The manifest names them.
 
 ```bash
-python -m episteme.data.corpus_materializer --sampled --target-words 2000000   --eval-file medqa=D:/episteme/eval/medqa_test.jsonl   --eval-file medmcqa=D:/episteme/eval/medmcqa_dev.jsonl --cop-base 0   --eval-file pubmedqa=D:/episteme/eval/pubmedqa_pqal.json
+python -m episteme.data.corpus_materializer --sampled --target-words 2000000 \
+  --eval-file medqa=D:/episteme/eval/medqa_test.jsonl \
+  --eval-file medmcqa=D:/episteme/eval/medmcqa_dev.jsonl --cop-base 0 \
+  --eval-file pubmedqa=D:/episteme/eval/pubmedqa_pqal.json
 ```
 
 - `--sampled` needs `--target-words`, `EPISTEME_SFT_MIX_WEIGHTS` and all three `--eval-file` values. If one is missing, the command exits with code 2. `--mock-eval` replaces the eval files with mock questions: use it for tests only.
+- `--sampled` refuses `--pg-dsn` and `--no-sample-only` (exit code 2). Set `PGDATABASE` to choose the database.
 - `--cop-base 0` is for the MedMCQA dev file of this project (its `cop` column starts at 0).
 - `--seed` (default 1) sets the sample. The same seed gives the same sample.
 - `--out-root` sets the corpus folder (default `<corpus>/`).
-- The knobs `EPISTEME_CORPUS_OVERSHOOT` (1.5), `EPISTEME_CORPUS_PART_ROWS` (50000), `EPISTEME_CORPUS_PILOT_PERCENT` (0.05) and `EPISTEME_CORPUS_CURSOR_ROWS` (1000) are in `.env.example`.
+- The knobs are in `.env.example`:
+  - `EPISTEME_CORPUS_OVERSHOOT` (1.5): the budget of each source is its share of `--target-words` times this factor.
+  - `EPISTEME_CORPUS_PILOT_PERCENT` (0.05): the first pilot sample percent.
+  - `EPISTEME_CORPUS_PILOT_MIN_ROWS` (200): the pilot grows x10 until it has this many rows, or until 100 percent.
+  - `EPISTEME_CORPUS_PART_ROWS` (50000): the rows of one part.
+  - `EPISTEME_CORPUS_PART_BYTES` (268435456, 256 MiB): the text bytes held in all part buffers together. Over it, the largest buffer is written as a part.
+  - `EPISTEME_CORPUS_ROW_GROUP_ROWS` (2048): the rows of one Parquet row group.
+  - `EPISTEME_CORPUS_CURSOR_ROWS` (1000): the rows of one cursor fetch.
+- The corpus is larger than `--target-words`: about `--target-words` times the overshoot, or more, because the whole sample is read. Plan the disk space for it. `build_slice` takes the final sample.
 - The eval files are in `D:/episteme/eval/`. Their provenance and sha256 are in `D:/episteme/eval/README.md` (outside the repository).
 
-The command prints one line per source (status, rows read, kept, dropped as duplicate, dropped as contaminated, words kept, budget, shortfall) and the manifest path (`<corpus>/pretrain/_manifest-<run id>.json`).
+The command prints one line per source (status, rows read, kept, dropped as duplicate, dropped as contaminated, words kept, budget, shortfall) and the manifest path (`<corpus>/pretrain/_manifest-<run id>.json`). The `_DONE.json` of each source also holds `sample_percent`, `pilot_percent` and `pilot_rows`.
 
 Restart rules:
 
 - A source is written to `.tmp-source=<s>/` and renamed when it is done. A killed run leaves no partial parts in `source=<s>/`.
 - Run the same command again to continue. A done source with the same config hash is skipped.
-- If the budget, seed or eval files of a done source changed, the command refuses. Add `--force` to redo that source.
-- A source with `shortfall_words` above 0 ran out of sample before its budget. Raise `EPISTEME_CORPUS_PILOT_PERCENT` or `EPISTEME_CORPUS_OVERSHOOT`, and run again with `--force`.
-- If the pilot finds no rows, the command stops and names the source and `EPISTEME_CORPUS_PILOT_PERCENT`.
+- If the budget, seed or eval files of a done source changed, the command refuses and names the source. Add `--force-source <s>` to redo that source. Repeat the flag for more sources.
+- A change of one weight in `EPISTEME_SFT_MIX_WEIGHTS` changes the budget of every source (the weights are divided by their sum). Then every done source refuses.
+- `--force` alone redoes every source, done or not. This takes hours.
+- `shortfall_words` above 0 is not a fault by itself. Act only when `words_kept` is less than `budget_words` divided by `EPISTEME_CORPUS_OVERSHOOT`: below that, `build_slice` cannot fill the share of the source.
+  - If `sample_percent` of the source is below 100, the pilot estimate was too high. Raise `EPISTEME_CORPUS_PILOT_MIN_ROWS` (or `EPISTEME_CORPUS_PILOT_PERCENT`) and run again with `--force-source <s>`. These two knobs are not in the config hash, so the other done sources stay done.
+  - If `sample_percent` is 100, the source is smaller than its budget. No knob helps. Lower its weight, or accept the smaller share and record it.
+  - Do not raise `EPISTEME_CORPUS_OVERSHOOT` for one source: it is in the config hash of every source.
+- If the pilot finds no rows even at 100 percent, the command stops and names the source. The source has no commercial, extracted rows with a body: remove its weight.
+- If the rename of a finished source fails (on Windows, a file in use), the command stops and keeps `.tmp-source=<s>/` with its `_DONE.json`. Run the same command again: it finishes the rename and does not read the source again.
 - On a resume, only the kept rows of done sources enter the near-duplicate index. This is an accepted edge case (drift log, 2026-12-09).
 
 ### 6.2 `load_articles`
