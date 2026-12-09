@@ -862,3 +862,19 @@
     - Test fixture `tests/train/data/qwen3_chat_template.jinja`: the template of the baseline GGUF (inference). The training tokenizer's template is compared in rehearsal check 2.
     - `grounded_qa` rows are one passage of each slice row (`episteme.sft.passages.passage_rows`, the passage search chunker); `<n>` is the chunk index in the row text, not the `ord` of `episteme.passage`. The split key drops `#<n>`, so passages and their article rows share a split.
     - `compare` keeps a model only with medqa, medmcqa and pubmedqa on both sides. Minor fixes: eval-only source match ignores case; `--card-only` refreshes `export.json`; ask-mode labels for background retry messages; the docs/13 version row is `v12`.
+- 2026-12-09: Bounded corpus materialize (branch `feat/corpus-stream`; spec `docs/superpowers/specs/2026-12-09-corpus-stream-design.md`; plan `docs/superpowers/plans/2026-12-09-corpus-stream.md`).
+  - **Why.** The old `materialize` reads about 260 M commercial rows into RAM through DuckDB, sorted by `content_hash`. SFT round 1 needs 150 to 200 M Qwen3 tokens, which is a small part of that. The old path cannot run on the laptop.
+  - **What landed.**
+    - New module `episteme.data.corpus_sample`: `plan_budgets` (word budget per source from `EPISTEME_SFT_MIX_WEIGHTS`, times `EPISTEME_CORPUS_OVERSHOOT`), `sample_percent`, `eval_ngrams`, `PartWriter` and `materialize_sample`.
+    - Each source is read as a `TABLESAMPLE SYSTEM ... REPEATABLE` sample through a server-side cursor. A pilot sample (`EPISTEME_CORPUS_PILOT_PERCENT`) sets the percent. Query plans were checked on `episteme`: Sample Scan as the outer node, `article_body` primary key index scan as the inner node.
+    - Per row: near-duplicate drop (one MinHash LSH index for the run) and 13-gram decontamination against the real MedQA test, MedMCQA dev and PubMedQA PQA-L files (`--eval-file`; `--mock-eval` is for tests only). Memory is one part buffer per open `(source, year)` plus the LSH index.
+    - Output layout and columns are the same as before. Parts roll at `EPISTEME_CORPUS_PART_ROWS` rows (`part-NNN.parquet`). Per source: write to `.tmp-source=<s>/`, add `_DONE.json`, rename. A killed run leaves no partial parts under `source=<s>/`.
+    - The done marker holds a per-source config hash (budget of that source, seed, eval file hashes, dedup threshold, part rows, overshoot). A change to one source blocks only that source without `--force`.
+    - The read transaction of each source ends (rollback) when the source is done. The audit and manifest writes are inside the same error handling as the read: no connection string appears in an exception text.
+    - The manifest names the excluded sources that had a weight (`skipped_excluded`) and the `shortfall_words` of each source.
+    - CLI: `python -m episteme.data.corpus_materializer --sampled --target-words N --eval-file medqa=P --eval-file medmcqa=P --eval-file pubmedqa=P [--cop-base 0] [--seed 1] [--force] [--mock-eval]`. A missing eval file, missing weights or missing target gives exit 2.
+    - The old whole-corpus path (`materialize`, no `--sampled`) is kept for its tests only. Do not use it for a real run.
+  - **Accepted edge case.** On a resume, only the kept rows of the done sources enter the LSH index. A near-duplicate of a row that the first run dropped is not dropped on the resume. The effect is a few extra near-duplicates across a source border. Cost if wrong: a slightly lower dedup rate.
+  - **Deferred.**
+    - `eval_ngrams` reads the PubMedQA file twice (once in `load_items`, once for the contexts). A single read needs a change in `episteme.train.mcq`.
+    - The sampled run was tested with fakes and `pg` tests; the first real run on `episteme` is the operator's (runbook 6.5 step 1).

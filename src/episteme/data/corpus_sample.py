@@ -87,8 +87,10 @@ def eval_ngrams(
     ``episteme.train.mcq.load_medmcqa``.
     """
     if set(eval_files) != set(_BENCHMARKS):
+        missing = sorted(set(_BENCHMARKS) - set(eval_files))
+        extra = sorted(set(eval_files) - set(_BENCHMARKS))
         raise ValueError(
-            f"eval_files must have exactly {sorted(_BENCHMARKS)}, got {sorted(eval_files)}"
+            f"eval_files must have exactly {sorted(_BENCHMARKS)}; missing {missing}, extra {extra}"
         )
     grams: set = set()
     hashes: dict[str, str] = {}
@@ -196,10 +198,16 @@ def _iter_sample(conn, source: str, percent: float, seed: int, settings) -> Iter
     """Stream ``(id, source, year, pmid, doi, license, content_hash, text)`` rows of a
     ``percent`` page sample of ``source`` through a server-side cursor.
 
-    A psycopg error is re-raised without its message, so no connection detail leaks.
+    A named cursor needs a transaction, so ``conn`` must not be in autocommit mode. A
+    psycopg error is re-raised without its message, so no connection detail leaks.
     """
     import psycopg
 
+    if getattr(conn, "autocommit", False):
+        raise RuntimeError(
+            "the sampled read needs a transaction for its server-side cursor: "
+            "the connection is in autocommit mode"
+        )
     try:
         with conn.cursor(name=f"corpus_sample_{_safe_name(source)}") as cur:
             cur.itersize = settings.corpus_cursor_rows
@@ -259,12 +267,17 @@ def materialize_sample(
     seed: int = 1,
     force: bool = False,
     dedup_threshold: float = 0.8,
+    skipped_excluded: list[str] | None = None,
 ) -> dict:
     """Write a sampled, deduplicated, decontaminated corpus per source. See module docstring.
 
     Returns ``{source: stats}``; writes the run manifest at ``manifest_path`` and one
     ``corpus_materialize`` audit event in ``conn``'s transaction (not committed here).
+    The read transaction of each source ends (rollback, reads only) when the source is
+    done, so no snapshot stays open for hours. ``skipped_excluded`` (excluded sources that
+    had a weight) is named in the manifest.
     """
+    import psycopg
     from datasketch import MinHashLSH
 
     excluded = set(settings.corpus_excluded_sources)
@@ -368,25 +381,41 @@ def materialize_sample(
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
         results[b.source] = {**stats, "status": "written"}
+        _end_read(conn)
 
     totals = {
         k: sum(r[k] for r in results.values())
         for k in ("rows_read", "rows_kept", "dropped_dup", "dropped_contam", "words_kept")
     }
     path = manifest_path(out_root, run_id)
-    write_manifest(
-        path,
-        "corpus",
-        inputs=[{"source": s, **r} for s, r in results.items()],
-        counts=totals,
-        config=config,
-        extra={"run_id": run_id, "sources": results},
-    )
-    audit_trail.record(
-        "corpus_materialize",
-        conn=conn,
-        object=f"pretrain {run_id} sampled",
-        rows_affected=totals["rows_kept"],
-        run_id=run_id,
-    )
+    try:
+        write_manifest(
+            path,
+            "corpus",
+            inputs=[{"source": s, **r} for s, r in results.items()],
+            counts=totals,
+            config=config,
+            extra={
+                "run_id": run_id,
+                "sources": results,
+                "skipped_excluded": list(skipped_excluded or []),
+            },
+        )
+        audit_trail.record(
+            "corpus_materialize",
+            conn=conn,
+            object=f"pretrain {run_id} sampled",
+            rows_affected=totals["rows_kept"],
+            run_id=run_id,
+        )
+    except psycopg.Error as e:
+        raise RuntimeError(
+            f"audit event of run {run_id!r} failed: {type(e).__name__} (sqlstate {e.sqlstate})"
+        ) from None
     return results
+
+
+def _end_read(conn) -> None:
+    """End the read transaction of a source (reads only: rollback)."""
+    if conn is not None:
+        conn.rollback()

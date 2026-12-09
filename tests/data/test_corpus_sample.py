@@ -365,3 +365,192 @@ def test_done_hash_is_per_source(tmp_path, monkeypatch, audit_events):
     res = run(0.5, force=True)
     assert res["pmc"]["status"] == "skipped_done"
     assert res["openalex"]["status"] == "written"
+
+
+# --- Task 3: transaction, error handling, key names, CLI ------------------------------
+
+
+class _Conn:
+    def __init__(self, autocommit=False):
+        self.autocommit = autocommit
+        self.events = []
+
+    def rollback(self):
+        self.events.append("rollback")
+
+    def commit(self):
+        self.events.append("commit")
+
+
+def test_each_source_read_ends_its_transaction(tmp_path, monkeypatch, audit_events):
+    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(_unique_rows(3)))
+    conn = _Conn()
+    materialize_sample(
+        conn,
+        out_root=tmp_path,
+        run_id="t1",
+        budgets=[SourceBudget("pmc", 1.0, 10_000)],
+        eval_grams=set(),
+        eval_hashes={},
+        settings=_settings(),
+    )
+    # Rollback after the read, before the audit write; the caller commits the audit.
+    assert conn.events == ["rollback"]
+    assert len(audit_events) == 1
+
+
+def test_autocommit_connection_refused_for_named_cursor():
+    conn = _Conn(autocommit=True)
+    with pytest.raises(RuntimeError, match="autocommit"):
+        list(corpus_sample._iter_sample(conn, "pmc", 1.0, 1, _settings()))
+
+
+def test_audit_error_has_no_dsn(tmp_path, monkeypatch):
+    import psycopg
+
+    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(_unique_rows(3)))
+
+    def boom(*a, **k):
+        raise psycopg.OperationalError("connection to postgresql://u:secret@host/db failed")
+
+    monkeypatch.setattr(corpus_sample.audit_trail, "record", boom)
+    with pytest.raises(RuntimeError) as e:
+        _run(tmp_path, budget_words=10_000)
+    assert "secret" not in str(e.value)
+    assert "postgresql://" not in str(e.value)
+    assert "audit" in str(e.value)
+
+
+def test_excluded_skips_named_in_manifest(tmp_path, monkeypatch, audit_events):
+    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(_unique_rows(3)))
+    materialize_sample(
+        None,
+        out_root=tmp_path,
+        run_id="t1",
+        budgets=[SourceBudget("pmc", 1.0, 10_000)],
+        eval_grams=set(),
+        eval_hashes={},
+        settings=_settings(),
+        skipped_excluded=["dailymed"],
+    )
+    doc = json.loads(corpus_sample.manifest_path(tmp_path, "t1").read_text(encoding="utf-8"))
+    assert doc["skipped_excluded"] == ["dailymed"]
+
+
+def test_eval_ngrams_error_names_missing_and_extra(tmp_path):
+    with pytest.raises(ValueError, match=r"missing.*pubmedqa") as e:
+        eval_ngrams({"medqa": tmp_path / "a", "medmcqa": tmp_path / "b", "other": tmp_path / "c"})
+    assert "other" in str(e.value)
+
+
+def _cli_settings(tmp_path, weights):
+    return SimpleNamespace(
+        corpus_root=tmp_path,
+        run_id="cli1",
+        sft_mix_weights=weights,
+        corpus_overshoot=1.5,
+        corpus_excluded_sources=("dailymed",),
+    )
+
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch):
+    import contextlib
+
+    from episteme.data import corpus_materializer
+
+    state = {"weights": {"pmc": 0.7, "openalex": 0.3, "dailymed": 0.1}, "calls": []}
+    monkeypatch.setattr(
+        "episteme.config.get_settings", lambda: _cli_settings(tmp_path, state["weights"])
+    )
+    conn = _Conn()
+
+    @contextlib.contextmanager
+    def fake_connection():
+        yield conn
+
+    monkeypatch.setattr("episteme.data.db.connection.connection", fake_connection)
+
+    def fake_materialize(c, **kw):
+        state["calls"].append(kw)
+        return {
+            "pmc": {
+                "status": "written",
+                "rows_read": 5,
+                "rows_kept": 4,
+                "dropped_dup": 1,
+                "dropped_contam": 0,
+                "words_kept": 40,
+                "budget_words": 40,
+                "shortfall_words": 0,
+            }
+        }
+
+    monkeypatch.setattr(corpus_sample, "materialize_sample", fake_materialize)
+    state["conn"] = conn
+    state["main"] = corpus_materializer.main
+    return state
+
+
+def _eval_args(files):
+    out = []
+    for k, v in files.items():
+        out += ["--eval-file", f"{k}={v}"]
+    return out
+
+
+def test_sampled_requires_eval_files(cli, capsys):
+    assert cli["main"](["--sampled", "--target-words", "1000"]) == 2
+    assert "--eval-file" in capsys.readouterr().err
+    assert cli["calls"] == []
+
+
+def test_sampled_requires_weights(cli, capsys):
+    cli["weights"].clear()
+    assert cli["main"](["--sampled", "--target-words", "1000", "--mock-eval"]) == 2
+    assert "EPISTEME_SFT_MIX_WEIGHTS" in capsys.readouterr().err
+    assert cli["calls"] == []
+
+
+def test_sampled_requires_target_words(cli, capsys):
+    assert cli["main"](["--sampled", "--mock-eval"]) == 2
+    assert "--target-words" in capsys.readouterr().err
+
+
+def test_sampled_routes_to_materialize_sample(cli, eval_fixture_files, tmp_path, capsys):
+    argv = ["--sampled", "--target-words", "1000", "--seed", "7", "--force"]
+    argv += _eval_args(eval_fixture_files)
+    assert cli["main"](argv) == 0
+    (kw,) = cli["calls"]
+    assert {b.source: b.words for b in kw["budgets"]} == {"pmc": 1050, "openalex": 450}
+    assert kw["skipped_excluded"] == ["dailymed"]
+    assert kw["seed"] == 7 and kw["force"] is True
+    assert kw["out_root"] == tmp_path
+    assert kw["run_id"] == "cli1"
+    assert set(kw["eval_hashes"]) == {"medqa", "medmcqa", "pubmedqa"}
+    assert kw["eval_grams"]
+    assert cli["conn"].events == ["commit"]
+    out = capsys.readouterr().out
+    assert "pmc" in out and "manifest" in out
+    assert str(corpus_sample.manifest_path(tmp_path, "cli1")) in out
+
+
+def test_sampled_mock_eval_needs_no_files(cli):
+    assert cli["main"](["--sampled", "--target-words", "1000", "--mock-eval"]) == 0
+    (kw,) = cli["calls"]
+    assert kw["eval_grams"]
+    assert "mock" in kw["eval_hashes"]
+
+
+def test_sampled_passes_cop_base(cli, monkeypatch, eval_fixture_files):
+    seen = {}
+
+    def fake_eval(files, *, cop_base=1, n=13):
+        seen.update(files=files, cop_base=cop_base)
+        return {("a",) * 13}, {k: "h" for k in files}
+
+    monkeypatch.setattr(corpus_sample, "eval_ngrams", fake_eval)
+    argv = ["--sampled", "--target-words", "1000", "--cop-base", "0"]
+    assert cli["main"](argv + _eval_args(eval_fixture_files)) == 0
+    assert seen["cop_base"] == 0
+    assert set(seen["files"]) == {"medqa", "medmcqa", "pubmedqa"}

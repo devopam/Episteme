@@ -49,21 +49,29 @@
 
 ```python
 def test_plan_budgets_normalises_and_skips_excluded():
-    b, skipped = plan_budgets({"pmc": 0.7, "openalex": 0.3, "dailymed": 0.1}, 1_000_000,
-                              overshoot=1.5, excluded=("dailymed",))
+    b, skipped = plan_budgets(
+        {"pmc": 0.7, "openalex": 0.3, "dailymed": 0.1},
+        1_000_000,
+        overshoot=1.5,
+        excluded=("dailymed",),
+    )
     assert {x.source: x.words for x in b} == {"pmc": 1_050_000, "openalex": 450_000}
     assert skipped == ["dailymed"]
+
 
 def test_sample_percent_bad_stats_name_the_problem():
     with pytest.raises(ValueError, match="est_rows"):
         sample_percent(1000, 0, 100.0)
 
+
 def test_sample_percent_caps_at_100():
     assert sample_percent(10**12, 10, 10.0) == 100.0
+
 
 def test_eval_ngrams_needs_all_three(tmp_path):
     with pytest.raises(ValueError):
         eval_ngrams({"medqa": tmp_path / "x.jsonl"})
+
 
 def test_eval_ngrams_includes_pubmedqa_contexts(eval_fixture_files):
     grams, hashes = eval_ngrams(eval_fixture_files)
