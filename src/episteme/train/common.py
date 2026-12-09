@@ -216,10 +216,12 @@ def write_run_manifest(
     versions: dict[str, str | None],
     repo_id: str,
     pushes: dict | None = None,
+    metrics: dict[str, float] | None = None,
 ) -> dict:
     """Write ``<output_dir>/manifest.json`` (kind ``round``) and return its content.
 
-    ``inputs`` are paths (hashed here) or entries from ``hash_inputs``.
+    ``inputs`` are paths (hashed here) or entries from ``hash_inputs``. ``metrics`` holds
+    the evaluation results of the run (for SFT the held-out ``test_loss``).
     """
     if stopped not in STOPPED:
         raise ValueError(f"stopped must be one of {STOPPED}, got {stopped!r}")
@@ -237,6 +239,7 @@ def write_run_manifest(
             "wall_hours": wall_hours,
             "stopped": stopped,
             "pushes": pushes,
+            "metrics": metrics or {},
         },
     )
     return json.loads(path.read_text(encoding="utf-8"))

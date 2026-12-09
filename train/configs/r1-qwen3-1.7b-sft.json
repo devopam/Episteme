@@ -4,6 +4,7 @@
   "init_model": "data/sft_r1/runs/r1-qwen3-1.7b-cpt-merged",
   "train_file": "data/sft_r1/round/train.jsonl",
   "validation_file": "data/sft_r1/round/validation.jsonl",
+  "test_file": "data/sft_r1/round/test.jsonl",
   "chat_mix_file": null,
   "max_seq_len": 8192,
   "lora_rank": 32,

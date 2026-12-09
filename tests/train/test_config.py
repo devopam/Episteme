@@ -158,3 +158,13 @@ def test_no_heavy_import_at_module_level():
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+def test_test_file_is_for_sft_only(tmp_path):
+    cfg = load_config(_write(tmp_path, _base(test_file="data/test.jsonl")))
+    assert cfg.test_file == "data/test.jsonl"
+    with pytest.raises(ValueError, match="test_file"):
+        load_config(_write(tmp_path, _base(stage="cpt", test_file="data/test.jsonl")))
+    for name in ("r1-qwen3-4b-sft", "r1-qwen3-1.7b-sft", "r1-rehearsal-0.6b-sft"):
+        shipped = load_config(CONFIG_DIR / f"{name}.json")
+        assert shipped.test_file == shipped.validation_file.replace("validation", "test")

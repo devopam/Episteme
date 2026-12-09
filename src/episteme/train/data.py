@@ -29,6 +29,9 @@ import pyarrow.parquet as pq
 _BATCH_ROWS = 1024
 
 RenderChat = Callable[[list[dict], list[dict]], str]
+RenderTurns = Callable[[list[dict], list[dict]], list[tuple[str, str]]]
+# Label of a token that carries no loss (the prompt of an SFT example).
+IGNORE_INDEX = -100
 
 
 def slice_parts(slice_dir: Path) -> list[Path]:
@@ -111,12 +114,17 @@ def cpt_texts(slice_dir: Path, chat_mix: Path | None, render_chat: RenderChat) -
 
 
 def prepare_messages(messages: list[dict]) -> list[dict]:
-    """Return a copy of ``messages`` with tool-call argument strings parsed to dicts.
+    """Return a copy of ``messages`` with tool-call argument strings parsed to dicts and
+    ``content: None`` (an assistant turn that holds only tool calls, as the PydanticAI
+    mapping writes it) set to ``""``: the Qwen3 template runs ``'</think>' in
+    message.content`` and fails on None.
 
     Raises ``ValueError`` when an argument string is not a JSON object.
     """
     out = copy.deepcopy(messages)
     for msg in out:
+        if "content" in msg and msg["content"] is None:
+            msg["content"] = ""
         for call in msg.get("tool_calls") or []:
             fn = call.get("function", call)
             args = fn.get("arguments")
@@ -133,7 +141,12 @@ def prepare_messages(messages: list[dict]) -> list[dict]:
 
 def make_renderer(tokenizer) -> RenderChat:
     """Return ``render(messages, tools) -> str`` through the tokenizer's chat template,
-    thinking off. Empty ``tools`` passes ``None``, so plain chat has no tool block."""
+    thinking off. Empty ``tools`` passes ``None``, so plain chat has no tool block.
+
+    The CPT chat mix uses it: one whole conversation per text. With thinking off the
+    Qwen3 template puts the empty think block only before the last assistant turn, so
+    the text is the last turn's SFT example (``make_turn_renderer``), prompt and
+    completion together."""
 
     def render(messages: list[dict], tools: list[dict]) -> str:
         return tokenizer.apply_chat_template(
@@ -144,6 +157,72 @@ def make_renderer(tokenizer) -> RenderChat:
         )
 
     return render
+
+
+def make_turn_renderer(tokenizer) -> RenderTurns:
+    """Return ``turns(messages, tools) -> [(prompt, completion), ...]``: one pair per
+    assistant turn, in order.
+
+    ``prompt`` is the messages before the turn, rendered with the generation prompt and
+    thinking off: the exact text the server sends at inference (with the Qwen3 template
+    it ends with the empty think block). ``completion`` is what the full render up to and
+    including the turn adds to the prompt. Raises ``ValueError`` when the full render
+    does not start with the prompt."""
+
+    def turns(messages: list[dict], tools: list[dict]) -> list[tuple[str, str]]:
+        msgs = prepare_messages(messages)
+        out: list[tuple[str, str]] = []
+        for k, msg in enumerate(msgs):
+            if msg.get("role") != "assistant":
+                continue
+            kwargs = {"tools": tools or None, "tokenize": False, "enable_thinking": False}
+            prompt = tokenizer.apply_chat_template(msgs[:k], add_generation_prompt=True, **kwargs)
+            full = tokenizer.apply_chat_template(
+                msgs[: k + 1], add_generation_prompt=False, **kwargs
+            )
+            if not full.startswith(prompt):
+                raise ValueError(
+                    f"assistant turn {k}: the rendered turn is not a prefix extension of "
+                    "the inference prompt"
+                )
+            out.append((prompt, full[len(prompt) :]))
+        return out
+
+    return turns
+
+
+def sft_examples(
+    records: Iterable[dict], turns: RenderTurns, tokenizer, max_len: int
+) -> tuple[list[dict], dict[str, int]]:
+    """Tokenized SFT examples of ``records``: one per assistant turn.
+
+    Each example is ``{"input_ids", "labels"}``: the prompt and the completion tokenized
+    apart (no special tokens), as the server tokenizes the prompt and the model then
+    generates; the prompt tokens have the label ``IGNORE_INDEX``, so the loss is on the
+    completion only. An example longer than ``max_len`` tokens is dropped, never
+    truncated (a cut would lose the end of the turn). The other turns of its record stay.
+
+    Returns the examples and the counts ``records``, ``examples``,
+    ``dropped_over_length`` and ``dropped_over_length_<kind>`` per record kind."""
+    examples: list[dict] = []
+    counts: dict[str, int] = {"records": 0, "examples": 0, "dropped_over_length": 0}
+    for rec in records:
+        counts["records"] += 1
+        kind = str(rec.get("kind"))
+        key = f"dropped_over_length_{kind}"
+        counts.setdefault(key, 0)
+        for prompt, completion in turns(rec["messages"], rec["tools"]):
+            p = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+            c = tokenizer(completion, add_special_tokens=False)["input_ids"]
+            if len(p) + len(c) > max_len:
+                counts["dropped_over_length"] += 1
+                counts[key] += 1
+                continue
+            examples.append(
+                {"input_ids": list(p) + list(c), "labels": [IGNORE_INDEX] * len(p) + list(c)}
+            )
+    counts["examples"] = len(examples)
+    return examples, counts
 
 
 def pack_token_ids(token_lists: Iterable[list[int]], block_size: int) -> Iterator[list[int]]:

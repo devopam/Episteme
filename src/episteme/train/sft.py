@@ -2,10 +2,15 @@
 
 ``python -m episteme.train sft --config train/configs/<name>.json [--resume]``
 
-Records are rendered with the chat template, thinking off (``data.make_renderer``).
-The loss is on assistant turns only (Unsloth ``train_on_responses_only``); with
-the Qwen3 template, tool results are ``user`` turns, so they are masked too.
-Training starts from ``init_model`` (the merged CPT model) when set.
+Each record gives one training example per assistant turn (``data.make_turn_renderer``):
+the prompt is the messages before the turn, rendered exactly as the server renders them
+at inference (generation prompt, thinking off: with Qwen3 it ends with the empty think
+block); the completion is the turn. The examples are tokenized here
+(``data.sft_examples``) with labels ``-100`` on the prompt, so the loss is on the
+completion only. An example longer than ``max_seq_len`` tokens is dropped and counted
+(``dropped_over_length`` in the run manifest), never truncated. Training starts from
+``init_model`` (the merged CPT model) when set. After training, the loss on
+``test_file`` (the held-out split, spec 7.2) goes into the manifest (``metrics``).
 """
 
 from __future__ import annotations
@@ -27,11 +32,11 @@ from episteme.train.common import (
     training_kwargs,
     write_run_manifest,
 )
-from episteme.train.data import make_renderer, sft_records
+from episteme.train.data import make_turn_renderer, sft_examples, sft_records
 
-# Turn markers of the Qwen3 chat template.
-QWEN3_INSTRUCTION_PART = "<|im_start|>user\n"
-QWEN3_RESPONSE_PART = "<|im_start|>assistant\n"
+
+def _split_counts(split: str, counts: dict[str, int]) -> dict[str, int]:
+    return {f"{split}_{k}": v for k, v in counts.items()}
 
 
 def run(config_path: Path, *, resume: bool | None = None) -> dict:
@@ -42,65 +47,79 @@ def run(config_path: Path, *, resume: bool | None = None) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     train_path = Path(cfg.train_file)
     val_path = Path(cfg.validation_file) if cfg.validation_file else None
+    test_path = Path(cfg.test_file) if cfg.test_file else None
 
     repo_id = resolve_repo(cfg.hub_repo)
     ckpt = fetch_last_checkpoint(repo_id, out) if cfg.resume else None
 
     # Unsloth patches transformers and trl: import it before them.
-    from unsloth.chat_templates import train_on_responses_only
+    import unsloth  # noqa: F401
 
     # isort: split
     from datasets import Dataset
     from trl import SFTConfig, SFTTrainer
 
     model, tokenizer = load_model(cfg)
-    render = make_renderer(tokenizer)
+    turns = make_turn_renderer(tokenizer)
+    counts: dict[str, int] = {}
 
-    def texts(path: Path) -> list[dict]:
-        return [{"text": render(r["messages"], r["tools"])} for r in sft_records(path)]
+    def dataset(split: str, path: Path | None):
+        if path is None:
+            return None
+        rows, split_counts = sft_examples(sft_records(path), turns, tokenizer, cfg.max_seq_len)
+        counts.update(_split_counts(split, split_counts))
+        if not rows:
+            raise ValueError(f"{path}: no {split} example within max_seq_len {cfg.max_seq_len}")
+        return Dataset.from_list(rows)
 
-    train_ds = Dataset.from_list(texts(train_path))
-    eval_ds = Dataset.from_list(texts(val_path)) if val_path else None
+    train_ds = dataset("train", train_path)
+    eval_ds = dataset("validation", val_path)
+    test_ds = dataset("test", test_path)
+    counts["dropped_over_length"] = sum(
+        counts.get(f"{s}_dropped_over_length", 0) for s in ("train", "validation", "test")
+    )
     timer = make_timed_callback(
         every_s=cfg.checkpoint_every_minutes * 60, max_s=cfg.max_hours * 3600
     )
     trainer = SFTTrainer(
         model=model,
         processing_class=tokenizer,
-        train_dataset=train_ds,
+        train_dataset=train_ds,  # pre-tokenized with labels: trl keeps them as they are
         eval_dataset=eval_ds,
         args=SFTConfig(
             **training_kwargs(cfg, repo_id),
-            dataset_text_field="text",
             max_length=cfg.max_seq_len,
             packing=False,
             eval_strategy="epoch" if eval_ds is not None else "no",
         ),
         callbacks=[timer],
     )
-    trainer = train_on_responses_only(
-        trainer,
-        instruction_part=QWEN3_INSTRUCTION_PART,
-        response_part=QWEN3_RESPONSE_PART,
-    )
     push_jobs = track_pushes(trainer)
     trainer.train(resume_from_checkpoint=str(ckpt) if ckpt else None)
     pushes = check_pushes(push_jobs)
     trainer.save_model()  # adapter to output_dir; pushes to the Hub repository
+    # After the save: a failure here does not lose the adapter.
+    metrics: dict[str, float] = {}
+    if test_ds is not None:
+        result = trainer.evaluate(eval_dataset=test_ds, metric_key_prefix="test")
+        metrics["test_loss"] = float(result["test_loss"])
 
     manifest = write_run_manifest(
         cfg,
-        inputs=[train_path] + ([val_path] if val_path else []),
+        inputs=[p for p in (train_path, val_path, test_path) if p is not None],
         counts={
             "steps": trainer.state.global_step,
             "train_rows": len(train_ds),
             "validation_rows": len(eval_ds) if eval_ds is not None else 0,
+            "test_rows": len(test_ds) if test_ds is not None else 0,
+            **counts,
         },
         wall_hours=(time.monotonic() - started) / 3600,
         stopped="time_limit" if timer.stopped else "done",
         versions=package_versions(),
         repo_id=repo_id,
         pushes=pushes,
+        metrics=metrics,
     )
     push_manifest(repo_id, out / "manifest.json")
     # Recorded first, then raised: the adapter and manifest are saved either way.

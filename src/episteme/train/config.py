@@ -1,6 +1,6 @@
 """Training run configuration, loaded from a JSON file (``train/configs/*.json``).
 
-Paths in a config (``train_file``, ``validation_file``, ``chat_mix_file``,
+Paths in a config (``train_file``, ``validation_file``, ``test_file``, ``chat_mix_file``,
 ``init_model``, ``output_dir``) are relative to the working directory the
 operator runs ``python -m episteme.train`` from, which is the repository root.
 
@@ -11,7 +11,8 @@ repository: ``hub_strategy="checkpoint"`` writes ``last-checkpoint/`` at the
 repository root, so two stages in one repository would resume from each other.
 
 For CPT, ``train_file`` is the Stage A slice directory (``stage_a/part-*``) and
-``chat_mix_file`` is ``cpt_chat.jsonl``. For SFT, ``init_model`` names the
+``chat_mix_file`` is ``cpt_chat.jsonl``. For SFT, ``test_file`` is the held-out split
+(``test.jsonl``): its loss is recorded in the run manifest; ``init_model`` names the
 weights to start from (the merged CPT model); ``base_model`` stays the
 published checkpoint those weights derive from.
 """
@@ -44,6 +45,7 @@ class TrainConfig:
     hub_repo: str
     output_dir: str
     validation_file: str | None = None
+    test_file: str | None = None
     chat_mix_file: str | None = None
     init_model: str | None = None
     resume: bool = False
@@ -80,6 +82,7 @@ _TYPES: dict[str, tuple[tuple[type, ...], bool]] = {
     "hub_repo": (_STR, False),
     "output_dir": (_STR, False),
     "validation_file": (_STR, True),
+    "test_file": (_STR, True),
     "chat_mix_file": (_STR, True),
     "init_model": (_STR, True),
     "resume": ((bool,), False),
@@ -121,6 +124,8 @@ def _validate(cfg: TrainConfig) -> None:
         )
     if cfg.stage == "sft" and cfg.chat_mix_file is not None:
         raise ValueError("chat_mix_file is for the cpt stage only")
+    if cfg.stage == "cpt" and cfg.test_file is not None:
+        raise ValueError("test_file is for the sft stage only")
     if cfg.embedding_learning_rate is not None and not cfg.train_embeddings:
         raise ValueError("embedding_learning_rate needs train_embeddings = true")
     for name in ("max_seq_len", "lora_rank", "lora_alpha", "per_device_batch", "grad_accum"):

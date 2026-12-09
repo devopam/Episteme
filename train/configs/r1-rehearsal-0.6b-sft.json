@@ -4,6 +4,7 @@
   "init_model": "data/sft_r1_rehearsal/runs/r1-rehearsal-0.6b-cpt-merged",
   "train_file": "data/sft_r1_rehearsal/round/train.jsonl",
   "validation_file": "data/sft_r1_rehearsal/round/validation.jsonl",
+  "test_file": "data/sft_r1_rehearsal/round/test.jsonl",
   "chat_mix_file": null,
   "max_seq_len": 8192,
   "lora_rank": 32,
