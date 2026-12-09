@@ -274,6 +274,17 @@ Section 6.4 of `10-data-sources-runbook.md` has the operator steps. In short:
 - **Restart.** `requests.jsonl` is an append-only ledger of paid requests. A re-run skips rows that were kept or paid for and never truncates `examples.jsonl`.
 - **Manifests.** Every slice, batch and training round writes a manifest (`src/episteme/sft/manifest.py`) with inputs, counts, teacher, budget used and a `config_hash`.
 
+### 9.1 SFT round 1 (as built, 2026-12-09)
+
+Spec: `superpowers/specs/2026-12-08-sft-round1-design.md`. Operator steps: `10-data-sources-runbook.md` section 6.5.
+
+- **Example kinds.** The teacher writes `grounded_qa`, `background`, `abstain` and `tool_question` (`src/episteme/sft/batch.py`). `medquad` comes from MedQuAD without a teacher (`src/episteme/sft/medquad.py`; CC BY 4.0, the 9 collections with answers, one pinned commit). `tool_use` is a harness run with the teacher as the agent model (`src/episteme/sft/trajectories.py`): the plan step and the answer step become two training records.
+- **Harness format.** `src/episteme/sft/render.py` renders every kind except `medquad` as a harness conversation in OpenAI chat format, with the harness tool schemas of one model profile. `grounded_qa` calls `translate_question`, then `search_passages`, then `final_result`. `abstain` and `background` call only `translate_question`, then `final_result`: a passage search for 4,000 records takes too long on the laptop. `medquad` stays plain chat.
+- **Licence.** As above, plus: an article or passage item in a `tool_use` run is licensed per row (its provenance `license` must map to `commercial`). `literature_by_terms` and `literature_by_substance` give no per-row licence, so runs that use them are dropped (fail closed).
+- **Assembly.** `src/episteme/sft/dataset.py`: `convert` renders the batches, `assemble` samples each kind to its target and splits by source row (90/5/5, `split_of`). A record from MedQA, MedMCQA or PubMedQA stops the round. `cpt_chat.jsonl` holds the train records of the Stage A chat mix (5 percent).
+- **Training.** `src/episteme/train/` (Unsloth, LoRA): `cpt` and `sft` read a config of `train/configs/`, save to a private Hub repository per stage at least every 30 minutes, resume from its `last-checkpoint`, and write a run manifest with the push count. SFT starts from the merged CPT model. `export` merges the SFT adapter onto it, writes GGUF (Q4_K_M, Q5_K_M) and the model card. `mcq` scores the evaluation-only benchmarks. The GPU host installs only `src/episteme/train/requirements-r1.txt` and runs with `PYTHONPATH=src`.
+- **Keep rule.** `python -m episteme.harness.qa compare` applies spec section 7.3 to two `verify --repeat` results and the benchmark files.
+
 ## 10. Evaluation
 
 - **Cases.** `build_cases` in `src/episteme/bench/pbrer_cases.py` builds one case per newest `ema_psusa` record whose substance names all resolve and all lead to one moiety family. Several substances of one family (for example a salt and its base) give one case. Interval: the 12 months before `event_date`. Expected facts and gaps come from the lookups at build time. Case id: `psusa-` plus the first 12 hex digits of the SHA-256 of the record key. A case counts only after the owner sets `reviewed_by_owner: true`.
@@ -318,6 +329,7 @@ Two policy constants have no environment key: `CORPUS_EXCLUDED_SOURCES` and `LOO
 | Version | Date | Notes |
 |---|---|---|
 | v1 | 2026-11-10 | Written from the spec as built (plan Tasks 1 to 13). Replaces the uploaded draft |
+| v2 | 2026-12-09 | Section 9.1: SFT round 1 as built (plan `2026-12-08-sft-round1`) |
 | v2 | 2026-11-19 | SQL lookup API (`episteme_api`, migration 0015) as built, MCPg reader instance, full-text search, pgvector 0.8.7 installed, the semantic-search next spec with the bake-off result |
 | v3 | 2026-11-25 | Section 6.2 as built: question to standard terms (migration 0018, `match_terms`, `suggest_terms`, `search_terms`, the `question_mcp` server); three rows in the 3.2 table |
 | v4 | 2026-11-26 | Section 6.2: the term-model decision (keep MedCPT) with the comparison result |
