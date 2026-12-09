@@ -98,10 +98,13 @@ PROBLEM_LABELS: tuple[tuple[str, str], ...] = (
     ("has no confidence basis", "no confidence basis"),
     ("is missing; list it in gaps", "gap missing"),
     ("no_supported_answer must have no statements", "status"),
+    ("citation in background", "citation in background"),
+    ("quote in background", "quote in background"),
+    ("tool value in background", "tool value in background"),
 )
 # Tool names a retry event may keep in ``ask`` mode: ours and the framework's output tool.
 _KNOWN_TOOLS = frozenset({*ALLOWED_TOOLS, "final_result"})
-_FINDING_NO = re.compile(r"^(statement|gap) (\d+) ")
+_FINDING_NO = re.compile(r"^(statement|gap|background) (\d+) ")
 
 PLAN_INSTRUCTIONS = """\
 You plan how to answer a medical question with read-only tools. Do not answer it yet.

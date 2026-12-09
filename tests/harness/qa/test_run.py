@@ -821,3 +821,16 @@ def test_run_question_refuses_bad_mode_or_missing_key(mode):
             today=TODAY,
             mode=mode,
         )
+
+
+def test_ask_mode_labels_background_retry_messages():
+    from episteme.harness.qa.run import _Redactor
+
+    msg = 'background 2 ("PMID 123 says x"): citation in background; quote in background'
+    out = _Redactor("ask", "k" * 32).check_messages(
+        [msg, 'background 1 ("x"): tool value in background']
+    )
+    assert out == [
+        {"background": 2, "problems": ["citation in background", "quote in background"]},
+        {"background": 1, "problems": ["tool value in background"]},
+    ]
