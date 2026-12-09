@@ -278,6 +278,13 @@ def test_no_eval_only_source(tmp_path, source):
     assert not (out / "train.jsonl").exists()
 
 
+@pytest.mark.parametrize("source", ["MedQA", " PubMedQA "])
+def test_eval_only_source_match_ignores_case(tmp_path, source):
+    src = _write(tmp_path / "g.jsonl", [_rec("grounded_qa", "x", source)])
+    with pytest.raises(ValueError, match="evaluation-only"):
+        assemble({"grounded_qa": src}, tmp_path / "out", targets={"grounded_qa": 1}, seed=0)
+
+
 def test_eval_only_source_in_tool_use_sources(tmp_path):
     rec = _rec("tool_use", "q1", "tool_use", sources=["pmc_oa", "pubmedqa"])
     src = _write(tmp_path / "t.jsonl", [rec])

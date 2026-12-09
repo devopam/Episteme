@@ -282,7 +282,7 @@ def _check_record(rec: dict, kind: str, path: Path) -> str:
     sources = [lineage.get("source")]
     if isinstance(lineage.get("sources"), list):
         sources += lineage["sources"]
-    bad = sorted({str(s) for s in sources if s in EVAL_ONLY_SOURCES})
+    bad = sorted({str(s) for s in sources if str(s).strip().lower() in EVAL_ONLY_SOURCES})
     if bad:
         raise ValueError(
             f"{path}: a {kind} record comes from evaluation-only sources {bad}; "

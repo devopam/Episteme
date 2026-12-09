@@ -77,3 +77,42 @@ def test_select_gguf():
         select_gguf(paths, ("q8_0",))
     with pytest.raises(ValueError, match="q4_k_m"):
         select_gguf(paths + [Path("p/other.q4_k_m.gguf")], ("q4_k_m",))
+
+
+def test_check_init_model_refuses_a_missing_relative_path():
+    for name in ("./cpt-merged", "../cpt-merged"):
+        with pytest.raises(FileNotFoundError, match="CPT"):
+            check_init_model(name)
+
+
+def test_card_only_refreshes_the_readme_hash_in_export_json(tmp_path, monkeypatch):
+    import hashlib
+    import sys
+    import types
+
+    import episteme.train.export as export_mod
+
+    uploads = []
+
+    class _Api:
+        def upload_file(self, *, path_or_fileobj, path_in_repo, repo_id, commit_message):
+            uploads.append(path_in_repo)
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.HfApi = _Api
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setattr(export_mod, "resolve_repo", lambda name: f"o/{name}")
+    out = tmp_path / "export"
+    out.mkdir()
+    (out / "README.md").write_text("old card", encoding="utf-8")
+    old = {"path": "README.md", "sha256": "0" * 64}
+    gguf = {"path": "gguf/m.gguf", "sha256": "1" * 64}
+    (out / "export.json").write_text(json.dumps({"files": [old, gguf]}), encoding="utf-8")
+    card = tmp_path / "card.json"
+    card_data = {"slice_manifest_hash": "abc", "licence_classes": ["commercial"], "scores": {}}
+    card.write_text(json.dumps(card_data), encoding="utf-8")
+    export_mod.export_run(CONFIG_DIR / "r1-qwen3-4b-sft.json", card, out_dir=out, card_only=True)
+    readme_sha = hashlib.sha256((out / "README.md").read_bytes()).hexdigest()
+    files = json.loads((out / "export.json").read_text(encoding="utf-8"))["files"]
+    assert files == [{"path": "README.md", "sha256": readme_sha}, gguf]
+    assert uploads == ["README.md", "export.json"]

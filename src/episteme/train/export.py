@@ -60,7 +60,8 @@ def check_init_model(init_model: str) -> str:
     local = Path(init_model)
     if local.is_dir():
         return str(local.resolve())
-    if _HUB_ID.match(init_model):
+    # A Hub id is <namespace>/<name>; "./x" and "../x" are relative paths.
+    if _HUB_ID.match(init_model) and not init_model.startswith("."):
         return init_model
     raise FileNotFoundError(
         f"init_model {init_model!r} does not exist. It is the merged CPT model, which "
@@ -205,13 +206,29 @@ def export_run(
         repo_id = resolve_repo(cfg.hub_repo)
         from huggingface_hub import HfApi
 
-        HfApi().upload_file(
+        api = HfApi()
+        api.upload_file(
             path_or_fileobj=str(readme),
             path_in_repo="README.md",
             repo_id=repo_id,
             commit_message="model card",
         )
-        return {"repo_id": repo_id, "files": _file_list(out_dir, ["README.md"])}
+        files = _file_list(out_dir, ["README.md"])
+        # Keep the README hash of export.json current with the new card.
+        listing = out_dir / "export.json"
+        if listing.is_file():
+            data = json.loads(listing.read_text(encoding="utf-8"))
+            data["files"] = [
+                files[0] if f.get("path") == "README.md" else f for f in data.get("files") or []
+            ]
+            listing.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            api.upload_file(
+                path_or_fileobj=str(listing),
+                path_in_repo="export.json",
+                repo_id=repo_id,
+                commit_message="export.json: model card hash",
+            )
+        return {"repo_id": repo_id, "files": files}
     return export(
         Path(cfg.output_dir),
         cfg.base_model,
