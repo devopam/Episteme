@@ -353,6 +353,9 @@ def _mcq_points(files: list[str]) -> dict[str, float]:
 
 
 def _compare(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
+    if Path(args.out).suffix.lower() == ".md":
+        print("compare: --out is the JSON file; the .md is written next to it", file=err)
+        return _EXIT_REFUSED
     try:
         base = measures(_read_json(Path(args.base) / "results.json"))
         tuned = measures(_read_json(Path(args.tuned) / "results.json"))

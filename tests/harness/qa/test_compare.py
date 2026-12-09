@@ -221,3 +221,15 @@ def test_compare_command_refuses_a_missing_results_file(tmp_path):
     )
     assert code == 2
     assert "compare:" in err.getvalue()
+
+
+def test_compare_command_refuses_an_md_out_file(tmp_path):
+    err = io.StringIO()
+    code = cli.main(
+        ["compare", "--base", "b", "--tuned", "t", "--out", str(tmp_path / "c.md")],
+        out=io.StringIO(),
+        err=err,
+    )
+    assert code == 2
+    assert "--out" in err.getvalue()
+    assert not (tmp_path / "c.md").exists()
