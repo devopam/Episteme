@@ -226,3 +226,69 @@ def test_abstain_and_background_call_translate_question_first(ex):
 
 def test_grounded_qa_plan_names_both_tools():
     assert _plan_tools(_gqa_record()) == ["translate_question", "search_passages"]
+
+
+# --- gap notes of the tool replies (final review C1) --------------------------------
+
+NOTE = "unmatched: liver fat"
+NOTED_REPLY = dict(TERMS_REPLY, notes=[NOTE, "terms used: exact match"])
+
+
+def _store_of(rec: dict):
+    """An evidence store with the notes of every tool reply of ``rec``, as the harness
+    ``_run`` records them, and the passages of the ``search_passages`` reply."""
+    from episteme.harness.qa.evidence import Evidence, EvidenceStore
+    from episteme.harness.qa.tools import PASSAGE_BASIS
+
+    store = EvidenceStore()
+    names = {}
+    for m in rec["messages"]:
+        for call in m.get("tool_calls") or []:
+            names[call["id"]] = call["function"]["name"]
+        if m["role"] == "tool":
+            reply = json.loads(m["content"])
+            for n in reply.get("notes") or []:
+                store.add_note(names[m["tool_call_id"]], n)
+            for article in reply.get("items") or []:
+                for p in article.get("passages") or []:
+                    prov = {"article_id": article["id"]}
+                    ev = Evidence(p["id"], "passage", p["text"], prov, PASSAGE_BASIS, "search")
+                    store.add(ev)
+    return store
+
+
+@pytest.mark.parametrize(
+    ("ex", "kind", "own_gap"),
+    [
+        (gqa, "grounded_qa", None),
+        (Background("Why adjust metformin?", ("Kidneys clear it.",), REF), "background", None),
+        (Abstain("What is the sales volume?", MAH_MARKER), "abstain", MAH_MARKER),
+        (Abstain("Who confirms this?", "unverified"), "abstain", "unverified"),
+    ],
+)
+def test_rendered_gaps_carry_tool_gap_notes(ex, kind, own_gap):
+    from episteme.config import get_settings
+    from episteme.harness.qa.answer import finalize
+
+    terms = {"reply": NOTED_REPLY, "descriptor_uis": ["D005234"]}
+    rec = to_training_record(ex, kind=kind, lineage={}, terms=terms)
+    answer = _final(rec)
+    assert answer["gaps"][0] == NOTE
+    assert "terms used: exact match" not in answer["gaps"]
+    if own_gap is not None:
+        assert answer["gaps"][1].startswith(own_gap)
+    final = finalize(
+        Answer.model_validate(answer),
+        _store_of(rec),
+        ex.question,
+        get_settings().qa_support_min_overlap,
+    )
+    assert final.gaps_added == []
+    assert final.gaps_removed == []
+
+
+def test_rendered_gaps_read_a_reply_given_as_json_text():
+    text = json.dumps(NOTED_REPLY)
+    ex = Background("Why?", ("Kidneys clear it.",), REF)
+    rec = to_training_record(ex, kind="background", lineage={}, terms={"reply": text})
+    assert _final(rec)["gaps"] == [NOTE]

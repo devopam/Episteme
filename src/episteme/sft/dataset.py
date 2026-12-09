@@ -6,7 +6,8 @@
   ``record_from_batch`` converts one record. The harness kinds need the
   ``translate_question`` reply of the question: ``translate(question)`` returns that
   reply as the model sees it (a dict or JSON text). A ``grounded_qa`` question whose
-  reply gives no descriptor UI is dropped (``no_terms``).
+  reply gives no descriptor UI is dropped (``no_terms``); a record whose reply holds an
+  ``error`` is dropped (``tool_error``).
 - ``assemble`` takes training records per kind (``tool_use`` records of
   ``episteme.sft.trajectories`` are training records already). It samples each kind
   down to its target, splits by ``lineage.row`` (``split_of``) and writes
@@ -38,7 +39,7 @@ from episteme.config import get_settings
 from episteme.sft.examples import Abstain, Background, GroundedQA
 from episteme.sft.manifest import write_manifest
 from episteme.sft.medquad import MedQuADExample
-from episteme.sft.render import to_training_record
+from episteme.sft.render import reply_object, to_training_record
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +62,16 @@ _STEP_ORDER = {"plan": 0, "answer": 1}
 
 class NoTerms(ValueError):
     """The ``translate_question`` reply gives no descriptor UI for the question."""
+
+
+class ToolError(ValueError):
+    """The ``translate_question`` reply holds an ``error`` (a database or model error
+    that ``QATools._run`` turned into a reply)."""
+
+
+class TranslateError(RuntimeError):
+    """``translate`` raised ``ValueError``. Not a ``ValueError``, so ``convert`` never
+    counts it as a refused record: it ends the conversion."""
 
 
 def split_of(row_id: str) -> Literal["train", "validation", "test"]:
@@ -135,7 +146,9 @@ def record_from_batch(
     ``translate(question)`` returns the ``translate_question`` reply (dict or JSON text);
     it is needed for every kind except ``medquad``. ``grounded_qa`` searches with the
     first up to 3 descriptor UIs of the reply, in reply order, and raises ``NoTerms``
-    when the reply gives none. Raises ``ValueError`` for another kind, a record of
+    when the reply gives none. Raises ``ToolError`` when the reply holds an ``error``,
+    and ``TranslateError`` when ``translate`` raises ``ValueError`` (other exceptions of
+    ``translate`` propagate as they are). Raises ``ValueError`` for another kind, a record of
     another kind or a malformed record."""
     if kind not in CONVERT_KINDS:
         raise ValueError(f"no conversion for kind {kind!r}; expected one of {CONVERT_KINDS}")
@@ -150,7 +163,12 @@ def record_from_batch(
         return to_training_record(example, kind=kind, lineage=lineage)
     if translate is None:
         raise ValueError(f"kind {kind!r} needs translate for the translate_question reply")
-    reply = translate(example.question)
+    try:
+        reply = translate(example.question)
+    except ValueError as exc:
+        raise TranslateError(f"translate failed for row {lineage['row']!r}: {exc}") from exc
+    if "error" in reply_object(reply):
+        raise ToolError(f"translate_question error for row {lineage['row']!r}")
     uis = _reply_uis(reply)
     if kind == "grounded_qa" and not uis:
         raise NoTerms(f"no descriptor UI for question of row {lineage['row']!r}")
@@ -195,7 +213,9 @@ def convert(
 
     Returns ``{kind: path}`` for ``assemble``. Writes ``out_dir/convert_manifest.json``
     (kind ``batch``) with the input paths and sha256 and, per kind, the counts
-    ``kept``, ``no_terms`` and ``invalid`` (a record ``record_from_batch`` refuses)."""
+    ``kept``, ``no_terms``, ``tool_error`` (the ``translate_question`` reply holds an
+    error) and ``invalid`` (a record ``record_from_batch`` refuses). An exception of
+    ``translate`` ends the conversion."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     unknown = sorted(set(inputs_raw) - set(CONVERT_KINDS))
@@ -208,13 +228,16 @@ def convert(
         src = Path(inputs_raw[kind])
         inputs.append({"kind": kind, "path": str(src), "sha256": _sha256(src)})
         kept: list[dict] = []
-        no_terms = invalid = 0
+        no_terms = tool_error = invalid = 0
         for rec in _read_jsonl(src):
             try:
                 kept.append(record_from_batch(rec, kind, translate=translate))
             except NoTerms as exc:
                 no_terms += 1
                 log.info("convert %s: dropped (no_terms): %s", kind, exc)
+            except ToolError as exc:
+                tool_error += 1
+                log.warning("convert %s: dropped (tool_error): %s", kind, exc)
             except ValueError as exc:
                 invalid += 1
                 log.warning("convert %s: dropped (invalid): %s", kind, exc)
@@ -223,6 +246,7 @@ def convert(
         paths[kind] = dest
         counts[f"{kind}_kept"] = len(kept)
         counts[f"{kind}_no_terms"] = no_terms
+        counts[f"{kind}_tool_error"] = tool_error
         counts[f"{kind}_invalid"] = invalid
     write_manifest(
         out_dir / CONVERT_MANIFEST,

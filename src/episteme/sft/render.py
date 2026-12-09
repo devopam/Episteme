@@ -19,7 +19,9 @@ the harness model gets. A tuned model then works with the harness unchanged.
   with no statements and the background.
 
 Each record's plan names exactly the tools its messages call, so no record teaches the
-model to leave a planned tool uncalled.
+model to leave a planned tool uncalled. The answer gaps are the gap notes of the tool
+replies (``tool_gaps``: the notes ``finalize`` would add), in call order; an abstain
+answer lists its own gap after them.
 - ``medquad``: plain chat (user, assistant), no system message and no tools.
 """
 
@@ -42,7 +44,7 @@ from pydantic_ai.messages import (
 from episteme.config import get_settings
 from episteme.harness.qa.answer import _ORD
 from episteme.harness.qa.capture import OUTPUT_TOOL, harness_tool_schemas, to_openai_messages
-from episteme.harness.qa.evidence import GAP_PREFIXES
+from episteme.harness.qa.evidence import GAP_PREFIXES, EvidenceStore
 from episteme.harness.qa.plan import Plan, SubQuestion
 from episteme.harness.qa.run import ANSWER_INSTRUCTIONS
 from episteme.reference.rules import MAH_MARKER
@@ -112,6 +114,29 @@ def _checked_terms(terms: dict | None) -> tuple[Any, list[str]]:
     return reply, list(uis)
 
 
+def reply_object(reply: Any) -> dict[str, Any]:
+    """A tool reply as a dict: JSON text parsed; anything else that is not a dict is
+    ``{}``."""
+    if isinstance(reply, str):
+        try:
+            reply = json.loads(reply)
+        except ValueError:
+            return {}
+    return reply if isinstance(reply, dict) else {}
+
+
+def tool_gaps(replies: list[tuple[str, Any]]) -> list[str]:
+    """The gap notes of the tool replies ``[(tool, reply), ...]``, in call order, each
+    once: the notes the harness records for the calls (``QATools._run`` adds every note
+    to the store) and that ``finalize`` adds to an answer that leaves them out
+    (``EvidenceStore.gap_notes``)."""
+    store = EvidenceStore()
+    for tool, reply in replies:
+        for note in reply_object(reply).get("notes") or []:
+            store.add_note(tool, str(note))
+    return store.gap_notes()
+
+
 def _search_reply(passage_ref: str, passage: str) -> dict[str, Any]:
     """The ``search_passages`` reply that holds one passage: one article (the passage id
     without its ordinal) with that passage, no notes."""
@@ -140,12 +165,14 @@ def _harness_messages(
     ``example``."""
     question = example.question
     msgs: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(question)])]
+    replies: list[tuple[str, Any]] = []
     n = 0
 
     def call(tool: str, args: dict[str, Any], reply: Any) -> None:
         nonlocal n
         call_id = f"call_{n}"
         n += 1
+        replies.append((tool, reply))
         msgs.append(ModelResponse(parts=[ToolCallPart(tool, args, call_id)]))
         msgs.append(ModelRequest(parts=[ToolReturnPart(tool, reply, call_id)]))
 
@@ -160,14 +187,15 @@ def _harness_messages(
         )
         planned = [TRANSLATE_TOOL, SEARCH_TOOL]
         statement = {"text": example.answer, "cites": [example.passage_ref]}
-        answer = _answer([statement], [], "answered")
+        answer = _answer([statement], tool_gaps(replies), "answered")
     elif isinstance(example, Abstain | Background):
         call(TRANSLATE_TOOL, {"question": question}, _checked_reply(terms))
         planned = [TRANSLATE_TOOL]
+        gaps = tool_gaps(replies)
         if isinstance(example, Abstain):
-            answer = _answer([], [ABSTAIN_GAPS[example.reason]], "no_supported_answer")
+            answer = _answer([], [*gaps, ABSTAIN_GAPS[example.reason]], "no_supported_answer")
         else:
-            answer = _answer([], [], "no_supported_answer", list(example.background))
+            answer = _answer([], gaps, "no_supported_answer", list(example.background))
     else:  # pragma: no cover - guarded by to_training_record
         raise ValueError(f"no harness rendering for {type(example).__name__}")
     msgs.append(ModelResponse(parts=[ToolCallPart(OUTPUT_TOOL, answer, f"call_{n}")]))

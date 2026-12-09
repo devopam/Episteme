@@ -406,3 +406,43 @@ def test_convert_counts_invalid_records(tmp_path):
     assert _read(paths["abstain"]) == []
     manifest = json.loads((tmp_path / "conv" / "convert_manifest.json").read_text("utf-8"))
     assert manifest["counts"]["abstain_invalid"] == 1
+
+
+ERROR_REPLY = {
+    "tool": "translate_question",
+    "error": "connection refused",
+    "notes": ["tool error: translate_question: connection refused"],
+}
+
+
+@pytest.mark.parametrize(("kind", "example"), [("grounded_qa", GQA), ("background", None)])
+def test_record_from_batch_refuses_an_error_reply(kind, example):
+    from episteme.sft.dataset import ToolError
+
+    if example is None:
+        example = {"question": "Why?", "background": ["B."], "passage_ref": "pmc:1"}
+    with pytest.raises(ToolError):
+        record_from_batch(_batch(kind, example), kind, translate=lambda q: ERROR_REPLY)
+    with pytest.raises(ToolError):
+        record_from_batch(_batch(kind, example), kind, translate=lambda q: json.dumps(ERROR_REPLY))
+
+
+def test_convert_counts_tool_errors(tmp_path):
+    raw = _write(tmp_path / "gqa.jsonl", [_batch("grounded_qa", GQA)])
+    paths = convert({"grounded_qa": raw}, tmp_path / "conv", translate=lambda q: ERROR_REPLY)
+    assert _read(paths["grounded_qa"]) == []
+    manifest = json.loads((tmp_path / "conv" / "convert_manifest.json").read_text("utf-8"))
+    assert manifest["counts"]["grounded_qa_tool_error"] == 1
+    assert manifest["counts"]["grounded_qa_invalid"] == 0
+
+
+def test_convert_lets_translate_exceptions_propagate(tmp_path):
+    raw = _write(tmp_path / "gqa.jsonl", [_batch("grounded_qa", GQA)])
+
+    def translate(q):
+        raise ValueError("database gone")
+
+    from episteme.sft.dataset import TranslateError
+
+    with pytest.raises(TranslateError, match="database gone"):
+        convert({"grounded_qa": raw}, tmp_path / "conv", translate=translate)
