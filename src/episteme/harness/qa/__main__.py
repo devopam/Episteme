@@ -22,7 +22,9 @@ Exit 1 when a drug-fact question gets no fact.
 the round keep rule (spec 7.3) to the ``results.json`` of two ``verify --repeat`` runs and
 the benchmark JSONs of ``python -m episteme.train mcq``. It writes the decision to ``--out``
 (JSON) and a Markdown table next to it (``.md``). It needs no settings, model or database.
-Exit 0 when the tuned model is kept, 1 when it is not, 2 when an input cannot be read.
+It refuses (no decision written) when the benchmark files of the two models differ in
+benchmark, ``n`` or ``limit``. Exit 0 when the tuned model is kept, 1 when it is not, 2
+when an input cannot be read or the benchmark files do not match.
 """
 
 from __future__ import annotations
@@ -340,16 +342,39 @@ def _read_json(path: Path) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def _mcq_points(files: list[str]) -> dict[str, float]:
-    """Benchmark name -> ``accuracy_percent``; one file per benchmark."""
-    points: dict[str, float] = {}
+def _mcq_results(files: list[str]) -> dict[str, dict[str, Any]]:
+    """Benchmark name -> ``{"points", "n", "limit"}``; one file per benchmark."""
+    results: dict[str, dict[str, Any]] = {}
     for f in files:
         data = _read_json(Path(f))
         name = data["benchmark"]
-        if name in points:
+        if name in results:
             raise ValueError(f"benchmark {name} given twice")
-        points[name] = float(data["accuracy_percent"])
-    return points
+        results[name] = {
+            "points": float(data["accuracy_percent"]),
+            "n": data["n"],
+            "limit": data["limit"],
+        }
+    return results
+
+
+def _mcq_mismatch(base: dict[str, dict[str, Any]], tuned: dict[str, dict[str, Any]]) -> list[str]:
+    """Why the two models' benchmark results cannot be compared: a benchmark of one model
+    only, or a different ``n`` or ``limit``."""
+    problems = [
+        f"benchmark {b} has a result for the base only" for b in sorted(set(base) - set(tuned))
+    ]
+    problems += [
+        f"benchmark {b} has a result for the tuned only" for b in sorted(set(tuned) - set(base))
+    ]
+    for name in sorted(set(base) & set(tuned)):
+        for key in ("n", "limit"):
+            if base[name][key] != tuned[name][key]:
+                problems.append(
+                    f"benchmark {name}: {key} differs (base {base[name][key]}, "
+                    f"tuned {tuned[name][key]})"
+                )
+    return problems
 
 
 def _compare(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
@@ -359,11 +384,19 @@ def _compare(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
     try:
         base = measures(_read_json(Path(args.base) / "results.json"))
         tuned = measures(_read_json(Path(args.tuned) / "results.json"))
-        base_mcq = _mcq_points(args.base_mcq)
-        tuned_mcq = _mcq_points(args.tuned_mcq)
+        base_results = _mcq_results(args.base_mcq)
+        tuned_results = _mcq_results(args.tuned_mcq)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"compare: cannot read the inputs: {exc}", file=err)
         return _EXIT_REFUSED
+    mismatch = _mcq_mismatch(base_results, tuned_results)
+    if mismatch:
+        print("compare: the benchmark results of the two models do not match:", file=err)
+        for problem in mismatch:
+            print(f"  {problem}", file=err)
+        return _EXIT_REFUSED
+    base_mcq = {b: r["points"] for b, r in base_results.items()}
+    tuned_mcq = {b: r["points"] for b, r in tuned_results.items()}
     decision = keep_decision(base, tuned, base_mcq, tuned_mcq)
     report = {
         **decision,

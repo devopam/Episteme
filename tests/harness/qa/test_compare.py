@@ -160,10 +160,16 @@ def _write_verify(path, run1, run2):
     (path / "results.json").write_text(json.dumps(_results(run1, run2)), encoding="utf-8")
 
 
-def _write_mcq(path, benchmark, percent):
+def _write_mcq(path, benchmark, percent, *, n=1273, limit=None):
     path.write_text(
         json.dumps(
-            {"benchmark": benchmark, "accuracy": percent / 100, "accuracy_percent": percent}
+            {
+                "benchmark": benchmark,
+                "n": n,
+                "limit": limit,
+                "accuracy": percent / 100,
+                "accuracy_percent": percent,
+            }
         ),
         encoding="utf-8",
     )
@@ -233,3 +239,32 @@ def test_compare_command_refuses_an_md_out_file(tmp_path):
     assert code == 2
     assert "--out" in err.getvalue()
     assert not (tmp_path / "c.md").exists()
+
+
+@pytest.mark.parametrize(
+    ("base_files", "tuned_files", "message"),
+    [
+        ([("medqa", {})], [("medqa", {"n": 50})], "n"),
+        ([("medqa", {})], [("medqa", {"limit": 50})], "limit"),
+        ([("medqa", {}), ("pubmedqa", {"n": 1000})], [("medqa", {})], "pubmedqa"),
+        ([("medqa", {})], [("medqa", {}), ("medmcqa", {"n": 4183})], "medmcqa"),
+        ([("medqa", {})], [("medmcqa", {})], "medqa"),
+    ],
+)
+def test_compare_command_refuses_mismatched_mcq_files(tmp_path, base_files, tuned_files, message):
+    _write_verify(tmp_path / "base", _run(10, 10, 0.5), _run(10, 10, 0.5))
+    _write_verify(tmp_path / "tuned", _run(14, 14, 0.6), _run(14, 14, 0.6))
+    base = [_write_mcq(tmp_path / f"b-{b}.json", b, 60.0, **kw) for b, kw in base_files]
+    tuned = [_write_mcq(tmp_path / f"t-{b}.json", b, 60.0, **kw) for b, kw in tuned_files]
+    out_file = tmp_path / "cmp" / "compare.json"
+    err = io.StringIO()
+    code = cli.main(
+        ["compare", "--base", str(tmp_path / "base"), "--tuned", str(tmp_path / "tuned")]
+        + ["--base-mcq", *base, "--tuned-mcq", *tuned, "--out", str(out_file)],
+        out=io.StringIO(),
+        err=err,
+    )
+    assert code == 2
+    assert "compare:" in err.getvalue() and message in err.getvalue()
+    assert not out_file.exists()
+    assert not out_file.with_suffix(".md").exists()
