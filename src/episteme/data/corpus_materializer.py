@@ -229,6 +229,15 @@ def _main_sampled(args, settings, run_id: str) -> int:
         print(f"error: {msg}", file=sys.stderr)
         return 2
 
+    # Flags of the old whole-corpus path: refused, so the run never reads a database
+    # other than the one the operator named, or skips the real evaluation files silently.
+    if args.pg_dsn is not None:
+        return refuse(
+            "--sampled reads the database of the configured connection: "
+            "--pg-dsn is not used, set PGDATABASE instead"
+        )
+    if not args.sample_only:
+        return refuse("--sampled takes the evaluation sets from --eval-file: drop --no-sample-only")
     if not args.target_words or args.target_words <= 0:
         return refuse("--sampled needs --target-words N (N > 0)")
     if not settings.sft_mix_weights:
@@ -253,12 +262,17 @@ def _main_sampled(args, settings, run_id: str) -> int:
         )
     except ValueError as e:
         return refuse(str(e))
+    names = [b.source for b in budgets]
+    if unknown := sorted(set(args.force_source) - set(names)):
+        return refuse(f"--force-source names sources without a budget: {', '.join(unknown)}")
+    force_sources = tuple(names) if args.force else tuple(args.force_source)
 
     if args.mock_eval:
-        grams = build_test_ngrams(13, sample_only=True)
-        hashes = {"mock": "mock"}
+        ev = corpus_sample.EvalNgrams(
+            grams=build_test_ngrams(13, sample_only=True), hashes={"mock": "mock"}
+        )
     else:
-        grams, hashes = corpus_sample.eval_ngrams(eval_files, cop_base=args.cop_base)
+        ev = corpus_sample.eval_ngrams(eval_files, cop_base=args.cop_base)
 
     with connection() as conn:
         res = corpus_sample.materialize_sample(
@@ -266,11 +280,13 @@ def _main_sampled(args, settings, run_id: str) -> int:
             out_root=args.out_root,
             run_id=run_id,
             budgets=budgets,
-            eval_grams=grams,
-            eval_hashes=hashes,
+            eval_grams=ev.grams,
+            eval_short_grams=ev.short_grams,
+            eval_unchecked=ev.unchecked,
+            eval_hashes=ev.hashes,
             settings=settings,
             seed=args.seed,
-            force=args.force,
+            force_sources=force_sources,
             skipped_excluded=skipped,
         )
         conn.commit()
@@ -322,7 +338,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--cop-base", type=int, choices=(0, 1), default=1, help="MedMCQA cop base")
     p.add_argument("--seed", type=int, default=1, help="--sampled: sample seed")
-    p.add_argument("--force", action="store_true", help="--sampled: redo a done source")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="--sampled: redo every source, done or not (hours)",
+    )
+    p.add_argument(
+        "--force-source",
+        action="append",
+        default=[],
+        metavar="SOURCE",
+        help="--sampled: redo this source, done or not; repeat for more sources",
+    )
     p.add_argument(
         "--mock-eval", action="store_true", help="--sampled: mock evaluation n-grams (tests only)"
     )

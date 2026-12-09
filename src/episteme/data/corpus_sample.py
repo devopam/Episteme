@@ -4,10 +4,12 @@ materialize, and the sampled, streamed, restartable writer (``materialize_sample
 ``materialize_sample`` reads, per source, a ``TABLESAMPLE SYSTEM ... REPEATABLE`` sample of
 ``episteme.articles`` JOIN ``episteme.article_body`` through a psycopg server-side cursor,
 drops near-duplicates (one MinHash LSH index for the whole run) and evaluation-contaminated
-rows (13-gram overlap) row by row, and writes rolling Parquet parts to
-``<out>/pretrain/.tmp-source=<s>/year=<y>/part-NNN.parquet``. When the source is done, the
-folder gets a ``_DONE.json`` marker and is renamed to ``source=<s>``. A rerun skips a done
-source with the same config hash and refuses a different hash without ``force``.
+rows (13-gram overlap; 8-gram overlap with the items under 13 words) row by row, and writes
+rolling Parquet parts to ``<out>/pretrain/.tmp-source=<s>/year=<y>/part-NNN.parquet``. The
+whole sample is read: a stop at the budget would drop the physical tail of the sample (the
+newest years). When the source is done, the folder gets a ``_DONE.json`` marker and is
+renamed to ``source=<s>``. A rerun skips a done source with the same config hash, refuses a
+different hash, and redoes the sources named in ``force_sources``.
 
 This module never reads ``os.environ``; the caller passes ``settings``.
 """
@@ -19,8 +21,9 @@ import hashlib
 import json
 import re
 import shutil
-from collections.abc import Iterator
-from dataclasses import dataclass
+import time
+from collections.abc import Collection, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -33,8 +36,9 @@ from episteme.sft.manifest import write_manifest
 from episteme.train.mcq import load_items
 
 _BENCHMARKS = ("medqa", "medmcqa", "pubmedqa")
-# Safety factor so that a sample drawn at the planned percent still reaches the budget.
-_SAMPLE_MARGIN = 1.2
+# Evaluation items: n-gram size, and the smaller size for items under _NGRAM_SIZE words.
+_NGRAM_SIZE = 13
+_SHORT_NGRAM_SIZE = 8
 
 
 @dataclass(frozen=True)
@@ -74,17 +78,30 @@ def sample_percent(
         raise ValueError(f"est_rows must be > 0, got {est_rows}: the pilot sample found no rows")
     if mean_words <= 0:
         raise ValueError(f"mean_words must be > 0, got {mean_words}: the pilot sample has no text")
-    pct = 100 * budget_words / (est_rows * mean_words) * _SAMPLE_MARGIN
+    pct = 100 * budget_words / (est_rows * mean_words)
     return min(100.0, max(floor, pct))
 
 
-def eval_ngrams(
-    eval_files: dict[str, Path], *, cop_base: int = 1, n: int = 13
-) -> tuple[set, dict[str, str]]:
-    """The ``n``-grams of every item of the three evaluation sets, and each file's sha256.
+@dataclass(frozen=True)
+class EvalNgrams:
+    """Evaluation n-grams. ``grams``: 13-grams; ``short_grams``: 8-grams of the items
+    under 13 words; ``hashes``: sha256 per file; ``unchecked``: per benchmark, the
+    items under 8 words (no gram, not checked)."""
 
-    ``cop_base`` is the base of the MedMCQA ``cop`` column; the default matches
-    ``episteme.train.mcq.load_medmcqa``.
+    grams: set
+    short_grams: set = field(default_factory=set)
+    hashes: dict[str, str] = field(default_factory=dict)
+    unchecked: dict[str, int] = field(default_factory=dict)
+
+
+def eval_ngrams(eval_files: dict[str, Path], *, cop_base: int = 1) -> EvalNgrams:
+    """The n-grams of every item of the three evaluation sets, and each file's sha256.
+
+    An item is its question and its options joined in one text: options alone are
+    always under 13 words. Items still under 13 words give 8-grams (``short_grams``);
+    items under 8 words are counted in ``unchecked``. PubMedQA also gives the 13-grams
+    of each context and of the long answer. ``cop_base`` is the base of the MedMCQA
+    ``cop`` column; the default matches ``episteme.train.mcq.load_medmcqa``.
     """
     if set(eval_files) != set(_BENCHMARKS):
         missing = sorted(set(_BENCHMARKS) - set(eval_files))
@@ -93,28 +110,38 @@ def eval_ngrams(
             f"eval_files must have exactly {sorted(_BENCHMARKS)}; missing {missing}, extra {extra}"
         )
     grams: set = set()
+    short: set = set()
     hashes: dict[str, str] = {}
+    unchecked: dict[str, int] = {}
     for name in _BENCHMARKS:
         path = Path(eval_files[name])
         hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        unchecked[name] = 0
         kwargs = {"cop_base": cop_base} if name == "medmcqa" else {}
         for item in load_items(name, path, **kwargs):
-            texts = [item.question, *(str(v) for v in item.options.values())]
-            for text in texts:
-                grams |= get_ngrams(normalize_text(text), n)
+            words = normalize_text(" ".join([item.question, *map(str, item.options.values())]))
+            if len(words) >= _NGRAM_SIZE:
+                grams |= get_ngrams(words, _NGRAM_SIZE)
+            elif len(words) >= _SHORT_NGRAM_SIZE:
+                short |= get_ngrams(words, _SHORT_NGRAM_SIZE)
+            else:
+                unchecked[name] += 1
         if name == "pubmedqa":
             data = json.loads(path.read_text(encoding="utf-8"))
             for row in data.values():
-                for ctx in row.get("CONTEXTS", []):
-                    grams |= get_ngrams(normalize_text(ctx), n)
-    return grams, hashes
+                for text in [*row.get("CONTEXTS", []), row.get("LONG_ANSWER") or ""]:
+                    grams |= get_ngrams(normalize_text(text), _NGRAM_SIZE)
+    return EvalNgrams(grams=grams, short_grams=short, hashes=hashes, unchecked=unchecked)
 
 
 # --- Sampled streaming writer ----------------------------------------------------------
 
-_NGRAM_SIZE = 13
 _NUM_PERM = 128
 _DONE = "_DONE.json"
+# A rename of a finished source folder is retried (Windows: an indexer or a virus scanner
+# can hold a handle on a fresh part for a moment).
+_RENAME_TRIES = 5
+_RENAME_WAIT_S = 2.0
 
 
 def _schema():
@@ -124,35 +151,63 @@ def _schema():
     return pa.schema([(name, types.get(name, pa.string())) for name in _COLUMNS])
 
 
+_TEXT = _COLUMNS.index("text")
+_YEAR = _COLUMNS.index("year")
+
+
 class PartWriter:
     """Rolling zstd Parquet parts under ``out_dir/year=<y>/part-NNN.parquet``.
 
     One buffer per ``year``; a buffer is written as the next part when it holds
-    ``part_rows`` rows. Rows are tuples in ``_COLUMNS`` order. The schema is fixed, so a
-    part whose ``pmid`` or ``doi`` is all null still has string columns.
+    ``part_rows`` rows. When the text bytes (UTF-8) of all buffers together exceed
+    ``part_bytes``, the largest buffer is written, so memory stays bounded however many
+    years are open. Each part has row groups of at most ``row_group_rows`` rows. Rows are
+    tuples in ``_COLUMNS`` order. The schema is fixed, so a part whose ``pmid`` or ``doi``
+    is all null still has string columns.
     """
 
-    def __init__(self, out_dir: Path, part_rows: int) -> None:
-        if part_rows <= 0:
-            raise ValueError(f"part_rows must be > 0, got {part_rows}")
+    def __init__(
+        self,
+        out_dir: Path,
+        part_rows: int,
+        *,
+        part_bytes: int = 256 * 1024 * 1024,
+        row_group_rows: int = 2_048,
+    ) -> None:
+        for name, value in (
+            ("part_rows", part_rows),
+            ("part_bytes", part_bytes),
+            ("row_group_rows", row_group_rows),
+        ):
+            if value <= 0:
+                raise ValueError(f"{name} must be > 0, got {value}")
         self.out_dir = Path(out_dir)
         self.part_rows = part_rows
+        self.part_bytes = part_bytes
+        self.row_group_rows = row_group_rows
         self._buffers: dict[Any, list[tuple]] = {}
+        self._bytes: dict[Any, int] = {}
+        self.buffered_bytes = 0
         self._next_part: dict[Any, int] = {}
         self._paths: list[Path] = []
 
     def add(self, row: tuple) -> None:
-        year = row[_COLUMNS.index("year")]
-        buf = self._buffers.setdefault(year, [])
-        buf.append(row)
-        if len(buf) >= self.part_rows:
+        year = row[_YEAR]
+        size = len(row[_TEXT].encode("utf-8"))
+        self._buffers.setdefault(year, []).append(row)
+        self._bytes[year] = self._bytes.get(year, 0) + size
+        self.buffered_bytes += size
+        if len(self._buffers[year]) >= self.part_rows:
             self._flush(year)
+        while self.buffered_bytes > self.part_bytes:
+            self._flush(max(self._bytes, key=self._bytes.__getitem__))
 
     def _flush(self, year: Any) -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq
 
         rows = self._buffers.pop(year, [])
+        self.buffered_bytes -= self._bytes.pop(year, 0)
         if not rows:
             return
         part = self._next_part.get(year, 0)
@@ -167,6 +222,7 @@ class PartWriter:
             compression="zstd",
             compression_level=3,
             use_dictionary=["source", "license"],
+            row_group_size=self.row_group_rows,
         )
         self._paths.append(path)
 
@@ -224,20 +280,35 @@ def manifest_path(out_root: Path, run_id: str) -> Path:
     return Path(out_root) / "pretrain" / f"_manifest-{run_id}.json"
 
 
-def _pilot(conn, source: str, seed: int, settings) -> tuple[int, float]:
-    """``(est_rows, mean_words)`` of ``source`` from a ``corpus_pilot_percent`` sample."""
-    pct = settings.corpus_pilot_percent
-    rows = words = 0
-    for row in _iter_sample(conn, source, pct, seed, settings):
-        rows += 1
-        words += _words(row[7])
+def _pilot(conn, source: str, seed: int, settings) -> dict:
+    """Estimate the rows and mean words of ``source`` from a pilot sample.
+
+    The pilot starts at ``corpus_pilot_percent`` and grows x10 until it has at least
+    ``corpus_pilot_min_rows`` rows or reaches 100 percent: a source that is a small part of
+    a large partition has no row in a small page sample. Returns ``est_rows``,
+    ``mean_words``, ``pilot_percent`` and ``pilot_rows``.
+    """
+    pct = min(100.0, settings.corpus_pilot_percent)
+    while True:
+        rows = words = 0
+        for row in _iter_sample(conn, source, pct, seed, settings):
+            rows += 1
+            words += _words(row[7])
+        if rows >= settings.corpus_pilot_min_rows or pct >= 100.0:
+            break
+        pct = min(100.0, pct * 10)
     if rows == 0:
         raise ValueError(
-            f"the pilot sample of source {source!r} at {pct} percent found no rows; "
-            "raise EPISTEME_CORPUS_PILOT_PERCENT or check that the source has "
-            "commercial, extracted rows"
+            f"the pilot sample of source {source!r} found no rows even at 100 percent; "
+            "check that the source has commercial, extracted rows with a body, or remove "
+            "its weight from EPISTEME_SFT_MIX_WEIGHTS"
         )
-    return round(rows / (pct / 100)), words / rows
+    return {
+        "est_rows": round(rows / (pct / 100)),
+        "mean_words": words / rows,
+        "pilot_percent": pct,
+        "pilot_rows": rows,
+    }
 
 
 def _reindex(lsh, final_dir: Path, source: str, counter: list[int]) -> None:
@@ -255,6 +326,40 @@ def _signature(text: str):
     return build_minhash(get_shingles(text), num_perm=_NUM_PERM)
 
 
+def _rename(src: Path, dst: Path) -> None:
+    src.rename(dst)
+
+
+def _promote(tmp_dir: Path, final_dir: Path) -> None:
+    """Rename a finished ``tmp_dir`` (with its ``_DONE.json``) to ``final_dir``.
+
+    The rename is retried. If it still fails, ``tmp_dir`` is kept: a rerun finishes the
+    rename and does not read the source again.
+    """
+    if final_dir.exists():
+        shutil.rmtree(final_dir)
+    for attempt in range(1, _RENAME_TRIES + 1):
+        try:
+            _rename(tmp_dir, final_dir)
+            return
+        except OSError as e:
+            if attempt == _RENAME_TRIES:
+                raise RuntimeError(
+                    f"rename of {tmp_dir} to {final_dir} failed {_RENAME_TRIES} times "
+                    f"({type(e).__name__}); the finished folder is kept: run again to "
+                    "finish the rename"
+                ) from e
+            time.sleep(_RENAME_WAIT_S)
+
+
+def _is_done(folder: Path, digest: str) -> dict | None:
+    marker = folder / _DONE
+    if not marker.is_file():
+        return None
+    doc = json.loads(marker.read_text(encoding="utf-8"))
+    return doc if doc.get("config_hash") == digest else None
+
+
 def materialize_sample(
     conn,
     *,
@@ -265,17 +370,22 @@ def materialize_sample(
     eval_hashes: dict[str, str],
     settings,
     seed: int = 1,
-    force: bool = False,
+    force_sources: Collection[str] = (),
     dedup_threshold: float = 0.8,
     skipped_excluded: list[str] | None = None,
+    eval_short_grams: set | None = None,
+    eval_unchecked: dict[str, int] | None = None,
 ) -> dict:
     """Write a sampled, deduplicated, decontaminated corpus per source. See module docstring.
 
-    Returns ``{source: stats}``; writes the run manifest at ``manifest_path`` and one
-    ``corpus_materialize`` audit event in ``conn``'s transaction (not committed here).
-    The read transaction of each source ends (rollback, reads only) when the source is
-    done, so no snapshot stays open for hours. ``skipped_excluded`` (excluded sources that
-    had a weight) is named in the manifest.
+    A row is contaminated when one of its 13-grams is in ``eval_grams`` or one of its
+    8-grams is in ``eval_short_grams``. ``force_sources`` names the sources to redo even
+    when they are done with the same config hash. Returns ``{source: stats}``; writes the
+    run manifest at ``manifest_path`` and one ``corpus_materialize`` audit event in
+    ``conn``'s transaction (not committed here). The read transaction of each source ends
+    (rollback, reads only) when the source is done, so no snapshot stays open for hours.
+    ``skipped_excluded`` (excluded sources that had a weight) and ``eval_unchecked``
+    (evaluation items under 8 words, per benchmark) are named in the manifest.
     """
     import psycopg
     from datasketch import MinHashLSH
@@ -283,17 +393,22 @@ def materialize_sample(
     excluded = set(settings.corpus_excluded_sources)
     if bad := sorted(b.source for b in budgets if b.source in excluded):
         raise ValueError(f"budgets name excluded sources {bad}; they are never read")
+    forced = set(force_sources)
+    if unknown := sorted(forced - {b.source for b in budgets}):
+        raise ValueError(f"force_sources names sources without a budget: {unknown}")
+    short_grams = eval_short_grams or set()
 
     config = {
         "budgets": [[b.source, b.weight, b.words] for b in budgets],
         "seed": seed,
         "eval_hashes": dict(sorted(eval_hashes.items())),
+        "ngram_sizes": [_NGRAM_SIZE, _SHORT_NGRAM_SIZE],
         "dedup_threshold": dedup_threshold,
         "part_rows": settings.corpus_part_rows,
         "overshoot": settings.corpus_overshoot,
     }
     # The done-marker hash is per source: a change to one source's budget does not
-    # block the other done sources.
+    # block the other done sources. (A weight change changes every normalised budget.)
     digests = {
         b.source: _config_hash(
             {
@@ -308,15 +423,22 @@ def materialize_sample(
     # Refuse a changed config before any work, so no source is half redone.
     done: dict[str, dict] = {}
     for b in budgets:
-        marker = pretrain / f"source={b.source}" / _DONE
+        final_dir = pretrain / f"source={b.source}"
+        tmp_dir = pretrain / f".tmp-source={b.source}"
+        if b.source in forced:
+            continue
+        if not (final_dir / _DONE).is_file() and _is_done(tmp_dir, digests[b.source]):
+            # A finished source whose rename failed: finish the rename.
+            _promote(tmp_dir, final_dir)
+        marker = final_dir / _DONE
         if not marker.is_file():
             continue
-        doc = json.loads(marker.read_text(encoding="utf-8"))
-        if doc.get("config_hash") == digests[b.source]:
+        if doc := _is_done(final_dir, digests[b.source]):
             done[b.source] = doc
-        elif not force:
+        else:
             raise ValueError(
-                f"source {b.source!r} is done with a different config hash; use force to redo it"
+                f"source {b.source!r} is done with a different config hash; "
+                f"use --force-source {b.source} to redo it"
             )
 
     lsh = MinHashLSH(threshold=dedup_threshold, num_perm=_NUM_PERM)
@@ -332,10 +454,15 @@ def materialize_sample(
         tmp_dir = pretrain / f".tmp-source={b.source}"
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir)
-        est_rows, mean_words = _pilot(conn, b.source, seed, settings)
-        pct = sample_percent(b.words, est_rows, mean_words)
+        pilot = _pilot(conn, b.source, seed, settings)
+        pct = sample_percent(b.words, pilot["est_rows"], pilot["mean_words"])
 
-        writer = PartWriter(tmp_dir, settings.corpus_part_rows)
+        writer = PartWriter(
+            tmp_dir,
+            settings.corpus_part_rows,
+            part_bytes=settings.corpus_part_bytes,
+            row_group_rows=settings.corpus_row_group_rows,
+        )
         stats = {
             "rows_read": 0,
             "rows_kept": 0,
@@ -344,7 +471,7 @@ def materialize_sample(
             "words_kept": 0,
         }
         try:
-            # closing(): a break at the budget closes the server-side cursor at once.
+            # The whole sample is read; closing() closes the server-side cursor on an error.
             rows = contextlib.closing(_iter_sample(conn, b.source, pct, seed, settings))
             with rows as it:
                 for id_, source, year, pmid, doi, license_, content_hash, text in it:
@@ -355,31 +482,27 @@ def materialize_sample(
                         continue
                     counter[0] += 1
                     lsh.insert(f"{b.source}:{counter[0]}", sig)
-                    if get_ngrams(normalize_text(text), _NGRAM_SIZE) & eval_grams:
+                    if _contaminated(normalize_text(text), eval_grams, short_grams):
                         stats["dropped_contam"] += 1
                         continue
                     writer.add((text, source, year, id_, pmid, doi, license_, content_hash))
                     stats["rows_kept"] += 1
                     stats["words_kept"] += _words(text)
-                    if stats["words_kept"] >= b.words:
-                        break
             writer.close()
             stats.update(
                 config_hash=digests[b.source],
                 shortfall_words=max(0, b.words - stats["words_kept"]),
                 sample_percent=pct,
                 budget_words=b.words,
-                est_rows=est_rows,
-                mean_words=mean_words,
+                **pilot,
             )
             tmp_dir.mkdir(parents=True, exist_ok=True)
             (tmp_dir / _DONE).write_text(json.dumps(stats, indent=2, sort_keys=True), "utf-8")
-            if final_dir.exists():
-                shutil.rmtree(final_dir)
-            tmp_dir.rename(final_dir)
         except BaseException:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
+        # A rename failure keeps the finished tmp folder; a rerun finishes the rename.
+        _promote(tmp_dir, final_dir)
         results[b.source] = {**stats, "status": "written"}
         _end_read(conn)
 
@@ -399,6 +522,7 @@ def materialize_sample(
                 "run_id": run_id,
                 "sources": results,
                 "skipped_excluded": list(skipped_excluded or []),
+                "eval_unchecked": dict(eval_unchecked or {}),
             },
         )
         audit_trail.record(
@@ -415,7 +539,22 @@ def materialize_sample(
     return results
 
 
+def _contaminated(words: list[str], grams: set, short_grams: set) -> bool:
+    if not grams.isdisjoint(get_ngrams(words, _NGRAM_SIZE)):
+        return True
+    return bool(short_grams) and not short_grams.isdisjoint(get_ngrams(words, _SHORT_NGRAM_SIZE))
+
+
 def _end_read(conn) -> None:
-    """End the read transaction of a source (reads only: rollback)."""
-    if conn is not None:
+    """End the read transaction of a source (reads only: rollback). A psycopg error is
+    re-raised without its message, so no connection detail leaks."""
+    import psycopg
+
+    if conn is None:
+        return
+    try:
         conn.rollback()
+    except psycopg.Error as e:
+        raise RuntimeError(
+            f"rollback of the read failed: {type(e).__name__} (sqlstate {e.sqlstate})"
+        ) from None

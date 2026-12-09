@@ -286,6 +286,12 @@ DEFAULT_CORPUS_OVERSHOOT = 1.5
 DEFAULT_CORPUS_PART_ROWS = 50_000
 DEFAULT_CORPUS_PILOT_PERCENT = 0.05
 DEFAULT_CORPUS_CURSOR_ROWS = 1_000
+# The pilot sample grows x10 from the pilot percent until it has this many rows (or 100 %).
+DEFAULT_CORPUS_PILOT_MIN_ROWS = 200
+# Cap on the text bytes held in all part buffers; over it, the largest buffer is written.
+DEFAULT_CORPUS_PART_BYTES = 256 * 1024 * 1024
+# Rows per Parquet row group in a corpus part.
+DEFAULT_CORPUS_ROW_GROUP_ROWS = 2_048
 # Reference-docs acquire: request timeouts, unpack cap, wait caps (seconds, bytes).
 DEFAULT_REFERENCE_DOCS_CONNECT_TIMEOUT_S = 30.0
 DEFAULT_REFERENCE_DOCS_READ_TIMEOUT_S = 120.0
@@ -797,6 +803,9 @@ class Settings:
     corpus_part_rows: int = DEFAULT_CORPUS_PART_ROWS
     corpus_pilot_percent: float = DEFAULT_CORPUS_PILOT_PERCENT
     corpus_cursor_rows: int = DEFAULT_CORPUS_CURSOR_ROWS
+    corpus_pilot_min_rows: int = DEFAULT_CORPUS_PILOT_MIN_ROWS
+    corpus_part_bytes: int = DEFAULT_CORPUS_PART_BYTES
+    corpus_row_group_rows: int = DEFAULT_CORPUS_ROW_GROUP_ROWS
     reference_docs_connect_timeout_s: float = DEFAULT_REFERENCE_DOCS_CONNECT_TIMEOUT_S
     reference_docs_read_timeout_s: float = DEFAULT_REFERENCE_DOCS_READ_TIMEOUT_S
     reference_docs_max_unpacked_bytes: int = DEFAULT_REFERENCE_DOCS_MAX_UNPACKED_BYTES
@@ -1124,6 +1133,15 @@ def get_settings() -> Settings:
         ),
         corpus_cursor_rows=_get_positive_int_or_default(
             "EPISTEME_CORPUS_CURSOR_ROWS", DEFAULT_CORPUS_CURSOR_ROWS
+        ),
+        corpus_pilot_min_rows=_get_positive_int_or_default(
+            "EPISTEME_CORPUS_PILOT_MIN_ROWS", DEFAULT_CORPUS_PILOT_MIN_ROWS
+        ),
+        corpus_part_bytes=_get_positive_int_or_default(
+            "EPISTEME_CORPUS_PART_BYTES", DEFAULT_CORPUS_PART_BYTES
+        ),
+        corpus_row_group_rows=_get_positive_int_or_default(
+            "EPISTEME_CORPUS_ROW_GROUP_ROWS", DEFAULT_CORPUS_ROW_GROUP_ROWS
         ),
         reference_docs_connect_timeout_s=_get_positive_float_or_default(
             "EPISTEME_REFERENCE_DOCS_CONNECT_TIMEOUT_S", DEFAULT_REFERENCE_DOCS_CONNECT_TIMEOUT_S

@@ -191,6 +191,9 @@ _NEW_TUNABLES = [
     ("EPISTEME_CORPUS_PART_ROWS", "corpus_part_rows", 50_000, 119),
     ("EPISTEME_CORPUS_PILOT_PERCENT", "corpus_pilot_percent", 0.05, 0.5),
     ("EPISTEME_CORPUS_CURSOR_ROWS", "corpus_cursor_rows", 1_000, 120),
+    ("EPISTEME_CORPUS_PILOT_MIN_ROWS", "corpus_pilot_min_rows", 200, 121),
+    ("EPISTEME_CORPUS_PART_BYTES", "corpus_part_bytes", 256 * MIB, 122),
+    ("EPISTEME_CORPUS_ROW_GROUP_ROWS", "corpus_row_group_rows", 2_048, 123),
 ]
 
 
