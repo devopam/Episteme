@@ -2004,7 +2004,7 @@ assemble(paths, Path("D:/episteme/sft_r1/round"), targets=DEFAULT_TARGETS, seed=
 
 Read `round/manifest.json`: the counts per kind and split, and the `shortfall` of each kind.
 
-**7. Push the data repository.** Build the rehearsal data first: a small slice (for example 2,000,000 words) into `D:/episteme/sft_r1_rehearsal`, and `assemble` of the same converted files with small targets (for example 50 per kind and 20 for `tool_use`, so the train split holds a `tool_use` record) into `D:/episteme/sft_r1_rehearsal/round`. Then upload. Never upload `requests.jsonl` (the paid-request ledgers stay on the laptop as the audit record), `.env` or a key.
+**7. Push the data repository.** Build the rehearsal data first: a small slice (for example 2,000,000 words) into `D:/episteme/sft_r1_rehearsal`, and `assemble` of the same converted files with small targets (for example 50 per kind and 20 for `tool_use`, so the train split holds a `tool_use` record) into `D:/episteme/sft_r1_rehearsal/round`. Then write the two model cards into the round folder: `D:/episteme/sft_r1/card-4b.json` and `D:/episteme/sft_r1/card-1.7b.json`, each with `slice_manifest_hash` (the `config_hash` of the slice manifest), `licence_classes` and `scores: {}`. The upload puts them in `data/sft_r1/` on the pod, where step 9 reads them; the scores come after step 13. Then upload. Never upload `requests.jsonl` (the paid-request ledgers stay on the laptop as the audit record), `.env` or a key.
 
 ```bash
 hf repo create <hf user>/episteme-sft-r1-data --repo-type dataset --private
@@ -2015,7 +2015,7 @@ hf upload <hf user>/episteme-sft-r1-data D:/episteme/sft_r1_rehearsal sft_r1_reh
 **8. Rehearse on Colab.** Open `train/notebooks/r1_rehearsal.ipynb` in Colab with a T4 runtime. Put `HF_TOKEN` in the Colab secret store. Run all cells in one runtime: the SFT config starts from the merged CPT model on the runtime disk. The rehearsal uses Qwen3-0.6B in fp16. Record each check in the round notes:
 
 1. The pinned versions of `src/episteme/train/requirements-r1.txt` install.
-2. The chat template renders the tools, with thinking off (inspect one rendered sample).
+2. The chat template renders the tools, with thinking off (inspect one rendered sample). Every SFT example prompt ends with the empty think block. Record whether the training template is the inference template of the tests (`tests/train/data/qwen3_chat_template.jinja`).
 3. The resume from the Hub works: the notebook kills the CPT run, deletes the local run folder, and starts again with `--resume`.
 4. The Hub `last-checkpoint` `global_step` matches the newest local checkpoint.
 5. The run manifest shows `pushes.checkpoint_jobs` above 0 and no failed push.
@@ -2037,7 +2037,9 @@ Do not start step 9 until every check passes.
 - `export` needs cmake and a C++ compiler: Unsloth builds llama.cpp on the first GGUF save.
 - Run CPT, its merge, SFT and export of one size on the same pod. SFT starts from `init_model`, the merged CPT folder on the pod disk, and `export` merges the SFT adapter onto it.
 - Run the 4B model first, then the 1.7B model (cut the 1.7B run first when over budget).
-- Write `card.json` for each size before export: `slice_manifest_hash` (the `config_hash` of the slice manifest), `licence_classes` and `scores: {}`. The scores come after step 13.
+- Export reads the card of its size: `data/sft_r1/card-4b.json` or `data/sft_r1/card-1.7b.json` (written in step 7).
+- SFT trains one example per assistant turn: the prompt is the history as the server renders it at inference (thinking off), the loss is on the turn only. An example longer than `max_seq_len` (8192) is dropped, not cut. Read `counts.train_dropped_over_length` and `counts.train_examples` of the SFT run manifest: if the drops are more than 5 percent of `train_examples + train_dropped_over_length`, set `max_seq_len` to 16384 in the SFT config and run SFT again.
+- The SFT run ends with the loss on the held-out split (`test_file`, `round/test.jsonl`): `metrics.test_loss` in the run manifest (spec 7.2). Record it in the round notes.
 
 ```bash
 apt-get update && apt-get install -y cmake build-essential
@@ -2049,14 +2051,14 @@ hf download <hf user>/episteme-sft-r1-data --repo-type dataset --include "sft_r1
 ```
 
 - Start the chain in `tmux` or with `nohup`, so it does not end with the SSH session. The pod stops itself when the chain ends, whatever the result. A failed step stops the chain.
-- Then start the pod again (`/workspace` is kept) and run the same chain with `train/configs/r1-qwen3-1.7b-cpt.json` and `train/configs/r1-qwen3-1.7b-sft.json` (CPT limit `timeout 6.5h`, log `/workspace/r1-1.7b.log`).
+- Then start the pod again (`/workspace` is kept) and run the same chain with `train/configs/r1-qwen3-1.7b-cpt.json` and `train/configs/r1-qwen3-1.7b-sft.json`, export with `--card data/sft_r1/card-1.7b.json` (CPT limit `timeout 6.5h`, log `/workspace/r1-1.7b.log`).
 
 - After the first paid hour, read the steps per hour from the log and estimate the round again (stop rules, section 6.5.1).
 - A lost pod: start a new one and run the same command with `--resume`. It downloads the Hub `last-checkpoint` of that stage.
 - A lost volume after CPT: the merged CPT folder is gone. Run `cpt --resume`: it trains again from the last Hub checkpoint (at most 30 minutes) and writes the merged folder again. Then run SFT.
 - After each job, write the wall hours and USD of the job into the round notes.
 
-**10. Serve the GGUF on the pod.** Steps 10 to 13 need no A100: the GGUF files and `merged/` are on the Hub. Use a cheaper GPU pod for them when the price is lower. On a new pod, download `gguf/*` and `merged/*` of each SFT repository (`hf download <hf user>/<repository> --include "gguf/*" "merged/*" --local-dir /workspace/models/<repository>`), and read the paths below from there.
+**10. Serve the GGUF on the pod.** Steps 10 to 13 need no A100: the GGUF files and `merged/` are on the Hub. Use a cheaper GPU pod for them when the price is lower. On every pod (the training pod too), download `gguf/*` and `merged/*` of each SFT repository (`hf download <hf user>/<repository> --include "gguf/*" "merged/*" --local-dir /workspace/models/<repository>`). The paths of steps 10 and 13 are in that folder.
 
 Build llama.cpp `b12402` (the baseline build) with CUDA, and serve one model at a time:
 
@@ -2070,8 +2072,8 @@ cmake -S /workspace/llama.cpp -B /workspace/llama.cpp/build -DGGML_CUDA=ON && cm
 |---|---|
 | Qwen3-4B base | the file of section 5.23.1 (check its sha256) |
 | Qwen3-1.7B base | a Qwen3-1.7B Q4_K_M file; record its source repository, revision and sha256 in the round notes |
-| Qwen3-4B tuned | `data/sft_r1/runs/r1-qwen3-4b-sft-export/gguf/<Q4_K_M file>` |
-| Qwen3-1.7B tuned | `data/sft_r1/runs/r1-qwen3-1.7b-sft-export/gguf/<Q4_K_M file>` |
+| Qwen3-4B tuned | `/workspace/models/episteme-qwen3-4b-r1/gguf/<Q4_K_M file>` |
+| Qwen3-1.7B tuned | `/workspace/models/episteme-qwen3-1.7b-r1/gguf/<Q4_K_M file>` |
 
 The server listens on loopback only. Give each model its own alias, for example `qwen3-4b-base` and `qwen3-4b-r1`. PydanticAI chooses the tool-schema profile from this name, and the training records use the profile of `qwen3-4b` (`RENDER_MODEL` in `src/episteme/sft/render.py`). So start every alias with `qwen3-`, and do not put `o3`, `4o` or `4.1` in it.
 
@@ -2100,14 +2102,14 @@ uv run python -m episteme.harness.qa verify --repeat --out D:/episteme/_runlogs/
 
 ```bash
 python -m episteme.train mcq --model Qwen/Qwen3-4B --revision <commit> --benchmark medqa --data /workspace/mcq/<medqa file> --out /workspace/eval/qwen3-4b-base-medqa.json
-python -m episteme.train mcq --model data/sft_r1/runs/r1-qwen3-4b-sft-export/merged --benchmark medqa --data /workspace/mcq/<medqa file> --out /workspace/eval/qwen3-4b-r1-medqa.json
+python -m episteme.train mcq --model /workspace/models/episteme-qwen3-4b-r1/merged --benchmark medqa --data /workspace/mcq/<medqa file> --out /workspace/eval/qwen3-4b-r1-medqa.json
 ```
 
 - MedMCQA: check whether `cop` counts from 1 or 0 and set `--cop-base`.
 - Copy `/workspace/eval/` to the laptop.
-- Put the accuracies into `card.json` (`scores`, `{"base": x, "tuned": y}` per benchmark) and upload the card alone: `python -m episteme.train export --sft-run <SFT config> --card <card.json> --card-only`.
+- Put the accuracies into `data/sft_r1/card-4b.json` and `data/sft_r1/card-1.7b.json` (`scores`, `{"base": x, "tuned": y}` per benchmark) and upload each card alone: `python -m episteme.train export --sft-run <SFT config> --card data/sft_r1/card-<size>.json --card-only`. It also writes the new README hash into `export.json`.
 
-**14. Apply the keep rule.** On the laptop, once per size. Always pass the three benchmark files on both sides: without them the decision has no benchmark evidence.
+**14. Apply the keep rule.** On the laptop, once per size. Always pass the three benchmark files on both sides: without all three the model is not kept (reason `no benchmark evidence`).
 
 ```bash
 uv run python -m episteme.harness.qa compare --base <base verify dir> --tuned <tuned verify dir> --base-mcq <3 files> --tuned-mcq <3 files> --out D:/episteme/_runlogs/sft-r1/compare-<size>.json
