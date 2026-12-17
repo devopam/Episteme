@@ -24,6 +24,21 @@ from episteme.sft.manifest import write_manifest
 
 _OUT_COLUMNS = ("text", "source", "year", "id", "pmid", "doi", "license", "content_hash")
 
+# One fixed output schema. A column that is all None in a buffer keeps its type.
+_OUT_SCHEMA = pa.schema(
+    [
+        ("text", pa.string()),
+        ("source", pa.string()),
+        ("year", pa.int64()),
+        ("id", pa.string()),
+        ("pmid", pa.string()),
+        ("doi", pa.string()),
+        ("license", pa.string()),
+        ("content_hash", pa.string()),
+        ("subset", pa.string()),
+    ]
+)
+
 
 def _tokens(text: str | None) -> int:
     return len(text.split()) if text else 0
@@ -117,7 +132,7 @@ def build_slice(
         old.unlink()
 
     seen: set[str] = set()
-    state: dict = {"writer": None, "schema": None, "part": 0, "part_rows": 0}
+    state: dict = {"writer": None, "part": 0, "part_rows": 0}
     buf: dict[str, list] = {}
     totals = {
         "rows_kept": 0,
@@ -130,15 +145,15 @@ def build_slice(
     def flush() -> None:
         if not buf.get("text"):
             return
-        table = pa.table(dict(buf))
+        n = len(buf["text"])
+        table = pa.table(
+            {f.name: pa.array(buf.get(f.name, [None] * n), type=f.type) for f in _OUT_SCHEMA},
+            schema=_OUT_SCHEMA,
+        )
         buf.clear()
-        if state["schema"] is None:
-            state["schema"] = table.schema
-        else:
-            table = table.select(state["schema"].names).cast(state["schema"])
         if state["writer"] is None:
             path = stage_dir / f"part-{state['part']:05d}.parquet"
-            state["writer"] = pq.ParquetWriter(path, state["schema"], compression="zstd")
+            state["writer"] = pq.ParquetWriter(path, _OUT_SCHEMA, compression="zstd")
         state["writer"].write_table(table)
         state["part_rows"] += table.num_rows
         if state["part_rows"] >= get_settings().sft_slice_rows_per_part:
