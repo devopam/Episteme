@@ -17,7 +17,7 @@ def config_hash(config: dict) -> str:
 
 def write_manifest(
     path: Path,
-    kind: Literal["slice", "batch", "round"],
+    kind: Literal["slice", "batch", "round", "corpus"],
     *,
     inputs: list[dict],
     counts: dict[str, int],

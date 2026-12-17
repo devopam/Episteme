@@ -187,6 +187,13 @@ _NEW_TUNABLES = [
     ("EPISTEME_EMA_CONNECT_TIMEOUT_S", "ema_connect_timeout_s", 30, 11.5),
     ("EPISTEME_BOOKSHELF_MAX_PACKAGE_BYTES", "bookshelf_max_package_bytes", GB, 116),
     ("EPISTEME_APOLLO_MIN_BYTES", "apollo_min_bytes", 10 * MIB, 117),
+    ("EPISTEME_CORPUS_OVERSHOOT", "corpus_overshoot", 1.5, 2.5),
+    ("EPISTEME_CORPUS_PART_ROWS", "corpus_part_rows", 50_000, 119),
+    ("EPISTEME_CORPUS_PILOT_PERCENT", "corpus_pilot_percent", 0.05, 0.5),
+    ("EPISTEME_CORPUS_CURSOR_ROWS", "corpus_cursor_rows", 1_000, 120),
+    ("EPISTEME_CORPUS_PILOT_MIN_ROWS", "corpus_pilot_min_rows", 200, 121),
+    ("EPISTEME_CORPUS_PART_BYTES", "corpus_part_bytes", 256 * MIB, 122),
+    ("EPISTEME_CORPUS_ROW_GROUP_ROWS", "corpus_row_group_rows", 2_048, 123),
 ]
 
 

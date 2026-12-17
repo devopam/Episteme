@@ -1741,6 +1741,63 @@ Writes the pretraining corpus shard under `<corpus>/` from `episteme.articles` i
 PGDATABASE=episteme_test bash scripts/data/run_pipeline.sh corpus materialize
 ```
 
+For SFT round 1 use the bounded `--sampled` mode instead. The whole-corpus path above reads about 260 M rows into RAM and is kept for tests only. The sampled mode:
+
+- Reads a fixed-size sample of each source in bounded memory.
+- Takes the word budget of each source from `EPISTEME_SFT_MIX_WEIGHTS`.
+- Reads the whole sample of each source. It does not stop at the budget: a stop would drop the newest years.
+- Drops near-duplicates and contaminated rows. An evaluation item is its question and its options in one text. A row is contaminated if it shares a 13-gram with an item, a PubMedQA context or a PubMedQA long answer. For an item under 13 words, an 8-gram is enough. Items under 8 words are not checked: the manifest counts them per benchmark (`eval_unchecked`).
+- Writes the same layout: `<corpus>/pretrain/source=<s>/year=<y>/part-NNN.parquet`.
+- Never reads the sources in `corpus_excluded_sources`, even if they have a weight. The manifest names them.
+
+Before the command, check the server version: `select current_setting('server_version')` must give `19.x`.
+
+```bash
+python -m episteme.data.corpus_materializer --sampled --target-words 2000000 \
+  --eval-file medqa=D:/episteme/eval/medqa_test.jsonl \
+  --eval-file medmcqa=D:/episteme/eval/medmcqa_dev.jsonl --cop-base 0 \
+  --eval-file pubmedqa=D:/episteme/eval/pubmedqa_pqal.json
+```
+
+- `--sampled` needs `--target-words`, `EPISTEME_SFT_MIX_WEIGHTS` and all three `--eval-file` values. If one is missing, the command exits with code 2. `--mock-eval` replaces the eval files with mock questions: use it for tests only. `--mock-eval` runs only when the connected database is `episteme_test` (`select current_database()`); on another database the command exits with code 2.
+- The run id (`EPISTEME_RUN_ID`, default `materialize-<UTC time>`) must match `^[A-Za-z0-9._-]+$` and must not contain `..`. Another run id gives exit code 2.
+- The audit actor (`EPISTEME_ACTOR`) is checked before the first read. If it is not set, the command stops before it reads a source.
+- `--sampled` refuses `--pg-dsn` and `--no-sample-only` (exit code 2). Set `PGDATABASE` to choose the database.
+- A source name in `EPISTEME_SFT_MIX_WEIGHTS` must have only lower-case letters, digits and underscores. Another name gives exit code 2.
+- `--cop-base 0` is for the MedMCQA dev file of this project (its `cop` column starts at 0).
+- `--seed` (default 1) sets the sample. The same seed gives the same sample.
+- `--out-root` sets the corpus folder (default `<corpus>/`).
+- The knobs are in `.env.example`:
+  - `EPISTEME_CORPUS_OVERSHOOT` (1.5): the budget of each source is its share of `--target-words` times this factor.
+  - `EPISTEME_CORPUS_PILOT_PERCENT` (0.05): the first pilot sample percent.
+  - `EPISTEME_CORPUS_PILOT_MIN_ROWS` (200): the pilot grows x10 until it has this many rows, or until 100 percent.
+  - `EPISTEME_CORPUS_PART_ROWS` (50000): the rows of one part.
+  - `EPISTEME_CORPUS_PART_BYTES` (268435456, 256 MiB): the text bytes held in all part buffers together. Over it, the largest buffer is written as a part.
+  - `EPISTEME_CORPUS_ROW_GROUP_ROWS` (2048): the rows of one Parquet row group.
+  - `EPISTEME_CORPUS_CURSOR_ROWS` (1000): the rows of one cursor fetch.
+- The corpus is larger than `--target-words`: about `--target-words` times the overshoot, or more, because the whole sample is read. Plan the disk space for it. `build_slice` takes the final sample.
+- The eval files are in `D:/episteme/eval/`. Their provenance and sha256 are in `D:/episteme/eval/README.md` (outside the repository).
+
+The command prints one line per source (status, rows read, kept, dropped as duplicate, dropped as contaminated, words kept, budget, shortfall) and the manifest path (`<corpus>/pretrain/_manifest-<run id>.json`). The `_DONE.json` of each source also holds `sample_percent`, `pilot_percent` and `pilot_rows`.
+
+Restart rules:
+
+- A source is written to `.tmp-source=<s>/` and renamed when it is done. A killed run leaves no partial parts in `source=<s>/`.
+- Run the same command again to continue. A done source with the same config hash is skipped.
+- If the budget, seed or eval files of a done source changed, the command refuses and names the source. Add `--force-source <s>` to redo that source. Repeat the flag for more sources.
+- A change of one weight in `EPISTEME_SFT_MIX_WEIGHTS` changes the budget of every source (the weights are divided by their sum). Then every done source refuses.
+- `--force` alone redoes every source, done or not. This takes hours.
+- `shortfall_words` above 0 is not a fault by itself. Act only when `words_kept` is less than `budget_words` divided by `EPISTEME_CORPUS_OVERSHOOT`: below that, `build_slice` cannot fill the share of the source.
+  - If `sample_percent` of the source is below 100, the pilot estimate was too high. Raise `EPISTEME_CORPUS_PILOT_MIN_ROWS` (or `EPISTEME_CORPUS_PILOT_PERCENT`) and run again with `--force-source <s>`. These two knobs are not in the config hash, so the other done sources stay done.
+  - If `sample_percent` is 100, the source is smaller than its budget. No knob helps. Lower its weight, or accept the smaller share and record it.
+  - Do not raise `EPISTEME_CORPUS_OVERSHOOT` for one source: it is in the config hash of every source.
+- If the pilot finds no rows even at 100 percent, the command stops and names the source. The source has no commercial, extracted rows with a body: remove its weight.
+- If the rename of a finished source fails (on Windows, a file in use), the command stops and keeps `.tmp-source=<s>/` with its `_DONE.json`. Run the same command again: it finishes the rename and does not read the source again.
+- The near-duplicate index holds only kept rows, in a fresh run and on a resume: duplicate and contaminated rows never enter it. On a resume, all done sources enter the index before the first source is written.
+- An unreadable `_DONE.json` (for example, a killed write) is logged, and the command redoes that source.
+- One run at a time per output root. A run holds the lock file `<corpus>/pretrain/_RUN.lock` (process id and start time) and deletes it at the end, also on an error. A second run on the same output root exits with code 2 and names the lock file. If no run is active (the process was killed), delete the lock file, then run again.
+- A `source=<s>/` folder of a source that has no budget in this run (for example, a weight removed from `EPISTEME_SFT_MIX_WEIGHTS`) is not changed. The command logs a warning, and the manifest names it in `stale_sources`. `build_slice` reads every `source=<s>/` folder. Use a new `--out-root` for each round, or delete the stale folders before `build_slice`.
+
 ### 6.2 `load_articles`
 
 `load` for every literature and structured source is `python -m episteme.data.load_articles --source <source>`, wrapped per source by `scripts/data/<source>/load_<source>.sh`. It reads every shard under `<processed>/staging/<source>/` (`*.parquet`, then `*.jsonl`), commits one transaction per shard, writes a `load_success` marker, and prints `ok <shard> rows=N deleted=N body_deleted=N event=...`, `skip <shard>` for an already-loaded shard, or `FAIL <shard>: <error>`. Exit 0 when nothing failed, 1 if any shard failed, 2 for `--force` without `--reason`. With no shards it prints `no shards under <dir>` and exits 0. Run inside `run_pipeline.sh` it does not add its own bracket (the dispatcher's run id is shared).
@@ -1895,19 +1952,23 @@ Each stage has its own repository, so a resume never takes a checkpoint of the o
 
 Set `EPISTEME_RAW_ROOT=D:/episteme/01_raw` on the laptop. Use one round folder outside `<corpus>/`: below it is `D:/episteme/sft_r1`, and the rehearsal folder is `D:/episteme/sft_r1_rehearsal`. Keep run logs in `D:/episteme/_runlogs/sft-r1/`.
 
-**1. Materialise the corpus.** Section 6.1, on `episteme`. It is a heavy job: run it alone.
+**1. Materialise the corpus.** Section 6.1 (the `--sampled` mode), on `episteme`. It is a heavy job: run it alone. This step reads the real data, so it uses `episteme`, not `episteme_test`.
 
-```bash
-bash scripts/data/run_pipeline.sh corpus materialize
-```
+1. Check the server version: `select current_setting('server_version')` must give `19.x`.
+2. Set `EPISTEME_SFT_MIX_WEIGHTS` to the approved mix: `pmc=0.70,europepmc_manuscript=0.08,openalex=0.08,bookshelf=0.04,europepmc_preprint=0.03,guidelines=0.02,uniprot=0.02,mesh=0.01,reactome=0.01,ontologies=0.01`.
+3. Run a sample of 2,000,000 words, as shown in section 6.1 (`--target-words 2000000`), into a pilot corpus folder (`--out-root D:/episteme/sft_r1_pilot_corpus`).
+4. Check the per-source table and the manifest. Look at `shortfall_words`, `dropped_contam` and `dropped_dup`.
+5. Measure the Qwen3 tokens per word on this sample (step 2, items 2 and 3).
+6. Set `--target-words` to 150 to 200 M Qwen3 tokens divided by the ratio.
+7. Run the real corpus into `<corpus>/` with the same eval files.
 
-**2. Build the Stage A slice.** Set `EPISTEME_SFT_MIX_WEIGHTS` so that `pmc` has at least 70 percent of the weight, for example `pmc=0.7` plus the other `commercial` sources. `build_slice` counts whitespace words, not model tokens. So first measure the ratio of Qwen3 tokens to words:
+**2. Build the Stage A slice.** `build_slice` reads the corpus of step 1 and counts whitespace words, not model tokens. So first measure the ratio of Qwen3 tokens to words:
 
-1. Build a small pilot slice (for example 2,000,000 words) into `D:/episteme/sft_r1_pilot`.
+1. Build a small pilot slice (for example 2,000,000 words) from the pilot corpus into `D:/episteme/sft_r1_pilot`.
 2. On Colab, count the Qwen3 tokens and the words of 1,000 rows of one pilot part. Qwen3-4B and Qwen3-1.7B share the tokenizer.
 3. Record the ratio in the round notes.
 4. Set the word target: 150 to 200 M Qwen3 tokens divided by the ratio.
-5. Build the real slice into the round folder.
+5. Build the real slice from the real corpus into the round folder.
 
 ```python
 # Colab: tokens per word on 1,000 rows of a pilot part

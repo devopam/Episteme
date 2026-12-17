@@ -203,6 +203,127 @@ def _write_shard(path: Path, survivors: list[tuple]) -> None:
     )
 
 
+_EVAL_NAMES = ("medqa", "medmcqa", "pubmedqa")
+
+
+def _parse_eval_files(items: list[str]) -> dict[str, Path]:
+    files: dict[str, Path] = {}
+    for item in items:
+        name, sep, path = item.partition("=")
+        if not sep or name not in _EVAL_NAMES or not path:
+            raise ValueError(
+                f"--eval-file {item!r} must be NAME=PATH with NAME one of {_EVAL_NAMES}"
+            )
+        files[name] = Path(path)
+    return files
+
+
+_MOCK_EVAL_DATABASE = "episteme_test"
+
+
+def _current_database(conn) -> str:
+    return conn.execute("select current_database()").fetchone()[0]
+
+
+def _main_sampled(args, settings, run_id: str) -> int:
+    """The ``--sampled`` path. Returns 2 with a message on a bad argument."""
+    import sys
+
+    from episteme.data import corpus_sample  # lazy: corpus_sample imports _COLUMNS from here
+    from episteme.data.db.connection import connection
+
+    def refuse(msg: str) -> int:
+        print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    # Flags of the old whole-corpus path: refused, so the run never reads a database
+    # other than the one the operator named, or skips the real evaluation files silently.
+    if args.pg_dsn is not None:
+        return refuse(
+            "--sampled reads the database of the configured connection: "
+            "--pg-dsn is not used, set PGDATABASE instead"
+        )
+    if not args.sample_only:
+        return refuse("--sampled takes the evaluation sets from --eval-file: drop --no-sample-only")
+    if not args.target_words or args.target_words <= 0:
+        return refuse("--sampled needs --target-words N (N > 0)")
+    try:
+        corpus_sample.manifest_path(args.out_root, run_id)
+    except ValueError as e:
+        return refuse(f"{e} (set EPISTEME_RUN_ID to a safe value)")
+    if not settings.sft_mix_weights:
+        return refuse("--sampled needs source weights: set EPISTEME_SFT_MIX_WEIGHTS")
+    try:
+        eval_files = _parse_eval_files(args.eval_file)
+    except ValueError as e:
+        return refuse(str(e))
+    if args.mock_eval and eval_files:
+        return refuse("use either --mock-eval or --eval-file, not both")
+    if not args.mock_eval and set(eval_files) != set(_EVAL_NAMES):
+        return refuse(
+            "--sampled needs --eval-file for each of medqa, medmcqa and pubmedqa "
+            "(or --mock-eval for tests)"
+        )
+    try:
+        budgets, skipped = corpus_sample.plan_budgets(
+            settings.sft_mix_weights,
+            args.target_words,
+            overshoot=settings.corpus_overshoot,
+            excluded=settings.corpus_excluded_sources,
+        )
+    except ValueError as e:
+        return refuse(str(e))
+    names = [b.source for b in budgets]
+    if unknown := sorted(set(args.force_source) - set(names)):
+        return refuse(f"--force-source names sources without a budget: {', '.join(unknown)}")
+    force_sources = tuple(names) if args.force else tuple(args.force_source)
+
+    if args.mock_eval:
+        ev = corpus_sample.EvalNgrams(
+            grams=build_test_ngrams(13, sample_only=True), hashes={"mock": "mock"}
+        )
+    else:
+        ev = corpus_sample.eval_ngrams(eval_files, cop_base=args.cop_base)
+
+    with connection() as conn:
+        # Mock n-grams leave real evaluation items in the corpus: test database only.
+        if args.mock_eval and (db := _current_database(conn)) != _MOCK_EVAL_DATABASE:
+            return refuse(
+                f"--mock-eval runs only on the database {_MOCK_EVAL_DATABASE!r}; "
+                f"the connection is on {db!r}: use --eval-file for a real corpus"
+            )
+        try:
+            res = corpus_sample.materialize_sample(
+                conn,
+                out_root=args.out_root,
+                run_id=run_id,
+                budgets=budgets,
+                eval_grams=ev.grams,
+                eval_short_grams=ev.short_grams,
+                eval_unchecked=ev.unchecked,
+                eval_hashes=ev.hashes,
+                settings=settings,
+                seed=args.seed,
+                force_sources=force_sources,
+                skipped_excluded=skipped,
+            )
+        except corpus_sample.RunLocked as e:
+            return refuse(str(e))
+        conn.commit()
+
+    cols = ("status", "rows_read", "rows_kept", "dropped_dup", "dropped_contam", "words_kept")
+    print("source	" + "	".join((*cols, "budget_words", "shortfall_words")))
+    for source, r in res.items():
+        print(
+            f"{source}	"
+            + "	".join(str(r.get(c, "")) for c in (*cols, "budget_words", "shortfall_words"))
+        )
+    if skipped:
+        print(f"skipped (excluded sources): {', '.join(skipped)}")
+    print(f"manifest {corpus_sample.manifest_path(args.out_root, run_id)}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     from datetime import datetime, timezone
@@ -222,11 +343,43 @@ def main(argv: list[str] | None = None) -> int:
         help="use the real HF eval sets for decontamination instead of the mock question list "
         "(requires the datasets to be downloaded)",
     )
+    p.add_argument(
+        "--sampled",
+        action="store_true",
+        help="bounded, per-source sampled materialize (weights from EPISTEME_SFT_MIX_WEIGHTS)",
+    )
+    p.add_argument("--target-words", type=int, default=None, help="--sampled: words in the corpus")
+    p.add_argument(
+        "--eval-file",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="--sampled: evaluation file; NAME is medqa, medmcqa or pubmedqa; give all three",
+    )
+    p.add_argument("--cop-base", type=int, choices=(0, 1), default=1, help="MedMCQA cop base")
+    p.add_argument("--seed", type=int, default=1, help="--sampled: sample seed")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="--sampled: redo every source, done or not (hours)",
+    )
+    p.add_argument(
+        "--force-source",
+        action="append",
+        default=[],
+        metavar="SOURCE",
+        help="--sampled: redo this source, done or not; repeat for more sources",
+    )
+    p.add_argument(
+        "--mock-eval", action="store_true", help="--sampled: mock evaluation n-grams (tests only)"
+    )
     args = p.parse_args(argv)
 
     run_id = (
         settings.run_id or f"materialize-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     )
+    if args.sampled:
+        return _main_sampled(args, settings, run_id)
     with connection() as conn:
         res = materialize(
             conn,
