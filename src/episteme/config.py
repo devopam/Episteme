@@ -177,7 +177,7 @@ DEFAULT_REFERENCE_DOCS_ICH_PAGES = (
 )
 # A fixed project string, with no e-mail address (EPISTEME_REFERENCE_DOCS_USER_AGENT).
 DEFAULT_REFERENCE_DOCS_USER_AGENT = "Episteme-reference-docs/1.0 (open biomedical data pipeline)"
-DEFAULT_TEACHER_MODEL = "deepseek-chat"
+DEFAULT_TEACHER_MODEL = "deepseek-flash"
 DEFAULT_TEACHER_BUDGET_TOKENS = 2_000_000
 # Seconds one teacher request may take (EPISTEME_TEACHER_REQUEST_TIMEOUT_S); no retry in v1.
 DEFAULT_TEACHER_REQUEST_TIMEOUT_S = 120

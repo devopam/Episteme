@@ -135,7 +135,7 @@ def test_teacher_settings_defaults_and_api_key_not_in_repr(clean_settings):
     s = cfg.get_settings()
     assert s.teacher_api_key is None
     assert s.teacher_base_url == "https://api.deepseek.com/v1"
-    assert s.teacher_model == "deepseek-chat"
+    assert s.teacher_model == "deepseek-flash"
     assert s.teacher_budget_tokens == 2000000
     assert s.harness_base_url == "http://127.0.0.1:8080/v1"
     assert s.harness_max_tool_calls == 24

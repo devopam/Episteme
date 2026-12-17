@@ -8,7 +8,7 @@ from episteme.train.model_card import MEDQUAD_ATTRIBUTION, default_card, render
 
 
 def _card(**over) -> dict:
-    card = default_card("Qwen/Qwen3-4B")
+    card = default_card("Qwen/Qwen3-4B", "deepseek-flash")
     card.update(
         slice_manifest_hash="a" * 64,
         licence_classes=["cc0", "cc-by"],
@@ -60,7 +60,7 @@ def test_card_content():
     assert "license: apache-2.0" in head
     assert "base_model: Qwen/Qwen3-4B" in head
     assert "CC BY" not in head  # attribution stays in the body, not in YAML
-    assert "deepseek-chat" in body
+    assert "deepseek-flash" in body
     assert "r1" in body
     assert "a" * 64 in body and "b" * 64 in body
     assert "episteme-sft-r1-data" in body
@@ -74,9 +74,10 @@ def test_card_without_scores_says_not_measured():
 
 
 def test_default_card_values():
-    card = default_card("Qwen/Qwen3-1.7B")
+    card = default_card("Qwen/Qwen3-1.7B", "deepseek-flash")
     assert card["base_licence"] == "apache-2.0"
-    assert card["teacher"] == "deepseek-chat"
+    assert card["teacher"] == "deepseek-flash"
+    assert default_card("Qwen/Qwen3-1.7B", "other-model")["teacher"] == "other-model"
     assert card["round"] == "r1"
     assert card["data_repo"] == "episteme-sft-r1-data"
     assert card["datasets"][0] == ("MedQuAD, Ben Abacha and Demner-Fushman (2019), CC BY 4.0")

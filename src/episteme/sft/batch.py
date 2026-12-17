@@ -343,11 +343,14 @@ def generate_batch(
             record = {
                 "kind": kind,
                 "example": example_to_json(ex),
-                "messages": ex.to_chat(),
                 "source_row": _source_row(kind, row),
                 "teacher": teacher.model,
                 "tools_sha256": TOOLS_SHA256,
             }
+            # Informational only. ``background`` and ``tool_question`` have no chat form
+            # (the harness builds their training records later): the key is then absent.
+            if hasattr(ex, "to_chat"):
+                record["messages"] = ex.to_chat()
             _append(out, record)
             _append(
                 ledger,

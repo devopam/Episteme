@@ -182,7 +182,9 @@ def export(
 
 
 def _card(cfg: TrainConfig, card_path: Path) -> dict:
-    card = default_card(cfg.base_model)
+    from episteme.config import get_settings  # lazy: the train modules stay light
+
+    card = default_card(cfg.base_model, get_settings().teacher_model)
     card.update(json.loads(Path(card_path).read_text(encoding="utf-8")))
     return card
 

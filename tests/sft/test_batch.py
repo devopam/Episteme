@@ -574,3 +574,35 @@ def test_tool_question_seed_rows_pass_the_licence_check():
     assert licence_reason("tool_question", seed, ("pmc",), {}) is None
     # Other kinds still need a commercial subset.
     assert licence_reason("background", seed, ("pmc",), {}) is not None
+
+
+# --- background and tool_question: no to_chat -------------------------------------
+
+
+def test_background_batch_keeps_example_without_chat(fakes, tmp_path):
+    reply = json.dumps(
+        {
+            "question": "Why adjust the dose in renal impairment?",
+            "background": ["Clearance falls with kidney function."],
+        }
+    )
+    session = fakes.FakeSession([fakes.chat_reply(reply, {"total_tokens": 10})])
+    out = generate_batch(_teacher(session), [_passage(1)], "background", 1, tmp_path)
+    assert out["kept"] == 1 and out["stopped"] is None
+    rows = _jsonl(tmp_path / "examples.jsonl")
+    assert rows[0]["example"]["background"] == ["Clearance falls with kidney function."]
+    assert "messages" not in rows[0]
+
+
+def test_tool_question_batch_keeps_example_without_chat(fakes, tmp_path):
+    reply = json.dumps({"question": "Is metformin approved in the EU?"})
+    session = fakes.FakeSession([fakes.chat_reply(reply, {"total_tokens": 10})])
+    seed = {"id": "seed:7", "kind": "drug_fact", "topic": "metformin"}
+    out = generate_batch(_teacher(session), [seed], "tool_question", 1, tmp_path)
+    assert out["kept"] == 1 and out["stopped"] is None
+    rows = _jsonl(tmp_path / "examples.jsonl")
+    assert rows[0]["example"]["question"] == "Is metformin approved in the EU?"
+    assert "messages" not in rows[0]
+    # A re-run reads the same file and skips the kept row.
+    again = generate_batch(_teacher(fakes.FakeSession([])), [seed], "tool_question", 1, tmp_path)
+    assert again["kept_before"] == 1 and again["kept"] == 0
