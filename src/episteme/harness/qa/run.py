@@ -77,6 +77,7 @@ SNAPSHOT_FIELDS: tuple[str, ...] = (
     "qa_max_descriptors",
     "qa_min_articles",
     "qa_tool_result_chars",
+    "qa_tool_text_floor_chars",
 )
 # The shortest HMAC key ``ask`` accepts (characters).
 HMAC_KEY_MIN_CHARS = 32
