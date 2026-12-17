@@ -4,6 +4,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from episteme import config as cfg
 from episteme.sft.slice import build_slice
 
 
@@ -124,3 +125,37 @@ def test_slice_rows_carry_subset_and_source(tmp_path):
     assert {r["subset"] for r in rows} == {"commercial"}
     by_id = {r["id"]: r["source"] for r in rows}
     assert by_id == {"x1": "pmc", "x2": "pmc", "q0": "pmcx", "q1": "pmcx"}
+
+
+def test_all_null_column_in_first_buffer_keeps_string_schema(tmp_path, monkeypatch):
+    """A column that is all None in the first flush must not become a null-typed column."""
+    monkeypatch.setenv("EPISTEME_SFT_SLICE_BATCH_ROWS", "2")
+    cfg.get_settings.cache_clear()
+    try:
+        root, out = tmp_path / "c", tmp_path / "o"
+        for source, pmids in (("bookshelf", [None, None]), ("pmc", ["111", "222"])):
+            d = root / "pretrain" / f"source={source}" / "year=2024"
+            d.mkdir(parents=True)
+            pq.write_table(
+                pa.table(
+                    {
+                        "text": ["a b c", "d e f"],
+                        "source": [source] * 2,
+                        "year": pa.array([2024, 2024], type=pa.int64()),
+                        "id": [f"{source}1", f"{source}2"],
+                        "pmid": pa.array(pmids, type=pa.string()),
+                        "doi": pa.array([None, None], type=pa.string()),
+                        "license": ["cc-by"] * 2,
+                        "content_hash": [f"{source}1", f"{source}2"],
+                    }
+                ),
+                d / "part-000.parquet",
+            )
+        build_slice(root, out, 10_000, weights={}, excluded=(), seed=1)
+        files = sorted((out / "stage_a").glob("part-*.parquet"))
+        assert pq.read_schema(files[0]).field("pmid").type == pa.string()
+        rows = _read(out)
+        assert {r["pmid"] for r in rows} == {None, "111", "222"}
+    finally:
+        monkeypatch.undo()
+        cfg.get_settings.cache_clear()

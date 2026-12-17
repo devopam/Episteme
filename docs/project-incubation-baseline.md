@@ -902,3 +902,7 @@
     - M6: `build_minhash` (`curate/deduplicate_corpus.py`, shared with the old path) updates one shingle at a time; `MinHash.update_batch` is several times faster on long pmc bodies. CPU only.
     - The 8-gram check of rows runs only when the short set is not empty; it adds one n-gram pass per row. A few more false drops are the accepted cost.
     - Rename retries (5 tries, 2 s apart) are module constants, not config knobs.
+- 2026-12-17: Stage A slice schema fix and mix change.
+  - **Bug.** `build_slice` took the Parquet schema from the first flushed buffer. A column that was all None there (for example `pmid` for `bookshelf`) got type `null`, and a later buffer with strings failed with `Unsupported cast from string to null`.
+  - **Fix.** `src/episteme/sft/slice.py` has one fixed `_OUT_SCHEMA` (text, source, year int64, id, pmid, doi, license, content_hash, subset). Every flushed table uses it. A missing column is all-null of its type. Test: `test_all_null_column_in_first_buffer_keeps_string_schema`.
+  - **Mix.** The sample run showed that `europepmc_manuscript` (0.08) and `uniprot` (0.02) hold `text_mining` rows only, and `guidelines` (0.02) holds `other` rows. They have no commercial rows. The owner moved their 0.12 to `pmc`. The approved mix in runbook 6.5 step 1 is now `pmc=0.82,openalex=0.08,bookshelf=0.04,europepmc_preprint=0.03,mesh=0.01,reactome=0.01,ontologies=0.01`. The plan and spec of 2026-12-09 keep the old mix as history.

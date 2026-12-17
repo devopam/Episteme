@@ -1955,7 +1955,7 @@ Set `EPISTEME_RAW_ROOT=D:/episteme/01_raw` on the laptop. Use one round folder o
 **1. Materialise the corpus.** Section 6.1 (the `--sampled` mode), on `episteme`. It is a heavy job: run it alone. This step reads the real data, so it uses `episteme`, not `episteme_test`.
 
 1. Check the server version: `select current_setting('server_version')` must give `19.x`.
-2. Set `EPISTEME_SFT_MIX_WEIGHTS` to the approved mix: `pmc=0.70,europepmc_manuscript=0.08,openalex=0.08,bookshelf=0.04,europepmc_preprint=0.03,guidelines=0.02,uniprot=0.02,mesh=0.01,reactome=0.01,ontologies=0.01`.
+2. Set `EPISTEME_SFT_MIX_WEIGHTS` to the approved mix: `pmc=0.82,openalex=0.08,bookshelf=0.04,europepmc_preprint=0.03,mesh=0.01,reactome=0.01,ontologies=0.01`. `europepmc_manuscript` and `uniprot` hold `text_mining` rows only, and `guidelines` holds `other` rows, so they have no commercial rows to sample.
 3. Run a sample of 2,000,000 words, as shown in section 6.1 (`--target-words 2000000`), into a pilot corpus folder (`--out-root D:/episteme/sft_r1_pilot_corpus`).
 4. Check the per-source table and the manifest. Look at `shortfall_words`, `dropped_contam` and `dropped_dup`.
 5. Measure the Qwen3 tokens per word on this sample (step 2, items 2 and 3).
