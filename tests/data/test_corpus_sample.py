@@ -462,6 +462,62 @@ def test_rename_failure_keeps_finished_tmp_and_rerun_finishes(tmp_path, monkeypa
     assert sorted(_kept_ids(tmp_path)) == ["id0", "id1", "id2"]
 
 
+def test_failed_delete_of_old_final_never_looks_done(tmp_path, monkeypatch, audit_events):
+    # A forced redo with the same hash; the delete of the old folder stops halfway.
+    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(_unique_rows(3)))
+    _run(tmp_path, budget_words=10_000)
+    rows = [_row(i, " ".join(f"n{i}w{j}" for j in range(10))) for i in range(10, 14)]
+    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(rows))
+    real_rmtree = shutil.rmtree
+    final = tmp_path / "pretrain" / "source=pmc"
+
+    def half_rmtree(path, *a, **k):
+        if Path(path) == final:
+            next(final.glob("year=*/part-*.parquet")).unlink()
+            raise PermissionError("file in use")
+        return real_rmtree(path, *a, **k)
+
+    monkeypatch.setattr(corpus_sample.shutil, "rmtree", half_rmtree)
+    with pytest.raises(PermissionError):
+        _run(tmp_path, budget_words=10_000, force_sources=("pmc",))
+    monkeypatch.setattr(corpus_sample.shutil, "rmtree", real_rmtree)
+
+    def no_read(*a, **k):
+        raise AssertionError("the finished source must not be read again")
+
+    monkeypatch.setattr(corpus_sample, "_iter_sample", no_read)
+    res = _run(tmp_path, budget_words=10_000)
+    assert res["pmc"]["status"] == "skipped_done"
+    assert sorted(_kept_ids(tmp_path)) == ["id10", "id11", "id12", "id13"]
+    assert not (tmp_path / "pretrain" / ".tmp-source=pmc").exists()
+
+
+@pytest.mark.parametrize("bad", ["../x", "a/b", "a\\b", "PMC", "", "pmc "])
+def test_unsafe_source_names_refused(tmp_path, monkeypatch, audit_events, bad):
+    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(_unique_rows(3)))
+    with pytest.raises(ValueError, match="source name"):
+        plan_budgets({bad: 1.0}, 100, overshoot=1.0, excluded=())
+    with pytest.raises(ValueError, match="source name"):
+        materialize_sample(
+            None,
+            out_root=tmp_path,
+            run_id="t1",
+            budgets=[SourceBudget(bad, 1.0, 50)],
+            eval_grams=set(),
+            eval_hashes={},
+            settings=_settings(),
+        )
+    assert not (tmp_path / "pretrain").exists()
+
+
+def test_sampled_unsafe_source_name_exits_2(cli, capsys):
+    cli["weights"].clear()
+    cli["weights"]["../x"] = 1.0
+    assert cli["main"](["--sampled", "--target-words", "1000", "--mock-eval"]) == 2
+    assert "source name" in capsys.readouterr().err
+    assert cli["calls"] == []
+
+
 def test_end_read_error_has_no_dsn():
     import psycopg
 

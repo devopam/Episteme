@@ -48,6 +48,19 @@ class SourceBudget:
     words: int
 
 
+# A source name becomes a folder name (source=<s>, .tmp-source=<s>) that is deleted and
+# renamed: only lower-case letters, digits and underscores, so no path can escape.
+_SOURCE_NAME = re.compile(r"[a-z0-9_]+")
+
+
+def check_source_names(names) -> None:
+    """Raise ``ValueError`` if a name does not match ``^[a-z0-9_]+$``."""
+    if bad := sorted(repr(n) for n in names if not _SOURCE_NAME.fullmatch(str(n))):
+        raise ValueError(
+            f"unsafe source name {', '.join(bad)}: a source name must match ^[a-z0-9_]+$"
+        )
+
+
 def plan_budgets(
     weights: dict[str, float],
     target_words: int,
@@ -59,6 +72,7 @@ def plan_budgets(
 
     Returns ``(budgets, skipped_excluded)``. Excluded sources and zero weights are dropped.
     """
+    check_source_names(weights)
     skipped = [s for s in weights if s in excluded]
     kept = {s: w for s, w in weights.items() if s not in excluded and w > 0}
     total = sum(kept.values())
@@ -337,6 +351,8 @@ def _promote(tmp_dir: Path, final_dir: Path) -> None:
     rename and does not read the source again.
     """
     if final_dir.exists():
+        # Marker first: a delete that stops halfway never leaves a folder that looks done.
+        (final_dir / _DONE).unlink(missing_ok=True)
         shutil.rmtree(final_dir)
     for attempt in range(1, _RENAME_TRIES + 1):
         try:
@@ -390,6 +406,7 @@ def materialize_sample(
     import psycopg
     from datasketch import MinHashLSH
 
+    check_source_names(b.source for b in budgets)
     excluded = set(settings.corpus_excluded_sources)
     if bad := sorted(b.source for b in budgets if b.source in excluded):
         raise ValueError(f"budgets name excluded sources {bad}; they are never read")

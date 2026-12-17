@@ -1759,6 +1759,7 @@ python -m episteme.data.corpus_materializer --sampled --target-words 2000000 \
 
 - `--sampled` needs `--target-words`, `EPISTEME_SFT_MIX_WEIGHTS` and all three `--eval-file` values. If one is missing, the command exits with code 2. `--mock-eval` replaces the eval files with mock questions: use it for tests only.
 - `--sampled` refuses `--pg-dsn` and `--no-sample-only` (exit code 2). Set `PGDATABASE` to choose the database.
+- A source name in `EPISTEME_SFT_MIX_WEIGHTS` must have only lower-case letters, digits and underscores. Another name gives exit code 2.
 - `--cop-base 0` is for the MedMCQA dev file of this project (its `cop` column starts at 0).
 - `--seed` (default 1) sets the sample. The same seed gives the same sample.
 - `--out-root` sets the corpus folder (default `<corpus>/`).
