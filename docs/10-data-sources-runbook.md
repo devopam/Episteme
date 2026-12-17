@@ -2025,7 +2025,7 @@ folder = download(s.raw_root, settings=s)
 build_examples(folder, Path("D:/episteme/sft_r1/stage_b/medquad"), 3000, seed=1)
 ```
 
-**5. Capture the `tool_use` trajectories.** The teacher runs as the agent model of the harness, on the laptop, against `episteme`. Set `EPISTEME_HARNESS_DISABLE_THINKING=0` for DeepSeek during this step only. Load the kept `tool_question` examples of step 3 as questions. The capture drops questions too close to the verification set, and runs that fail a harness check or the licence check.
+**5. Capture the `tool_use` trajectories.** The teacher runs as the agent model of the harness, on the laptop, against `episteme`. Set `EPISTEME_HARNESS_DISABLE_THINKING=0` for DeepSeek during this step only. Load the kept `tool_question` examples of step 3 as questions. The capture drops questions too close to the verification set, and runs that fail a harness check or the licence check. When `finalize` removed statements, gaps or background items, the capture keeps the checked answer: the removed items go from the `final_result` call, without the "a statement was removed" gap note. A run with no statement left is dropped. `lineage.trimmed` and the manifest count `kept_trimmed` show these runs.
 
 ```python
 from datetime import date

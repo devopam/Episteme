@@ -13,12 +13,14 @@ from pydantic_ai.models.function import FunctionModel
 
 import episteme.config as cfg
 from episteme.config import LOOKUP_SOURCE_SUBSETS
+from episteme.harness.qa.answer import REMOVED_GAP, FinalAnswer
 from episteme.harness.qa.capture import harness_tool_schemas
 from episteme.harness.qa.tools import QATools
 from episteme.sft.examples import ToolQuestion
 from episteme.sft.render import RENDER_MODEL
 from episteme.sft.trajectories import (
     capture_trajectories,
+    checked_answer_messages,
     names_substance,
     question_id,
     too_close,
@@ -383,12 +385,93 @@ def test_capture_drops_passage_without_licence(tmp_path, license):
     assert out["rejected"]["licence"] == 1 and out["kept"] == 0
 
 
-def test_capture_drops_removed_statement(tmp_path):
+def _final_args(record):
+    calls = [
+        c
+        for m in record["messages"]
+        if m["role"] == "assistant"
+        for c in m.get("tool_calls") or []
+        if c["function"]["name"] == "final_result"
+    ]
+    return json.loads(calls[-1]["function"]["arguments"])
+
+
+def test_capture_keeps_checked_answer_when_a_statement_is_removed(tmp_path):
     # qa_answer_retries=0: the failing answer is accepted and finalize removes the statement.
     answer = {"statements": [GOOD, UNKNOWN], "gaps": [], "status": "answered"}
     out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns(answer)))
+    assert out["kept"] == 1 and out["kept_trimmed"] == 1
+    assert out["rejected"]["statements_removed"] == 0
+    plan, ans = _lines(tmp_path / "examples.jsonl")
+    args = _final_args(ans)
+    assert args["statements"] == [GOOD] and args["status"] == "answered"
+    assert args["gaps"] == [] and REMOVED_GAP not in json.dumps(ans["messages"])
+    assert UNKNOWN["cites"][0] not in json.dumps(args)
+    assert ans["lineage"]["trimmed"] == {"statements": 1, "gaps": 0, "background": 0}
+    assert plan["lineage"]["trimmed"] == ans["lineage"]["trimmed"]
+    manifest = json.loads((tmp_path / "manifest.json").read_text("utf-8"))
+    assert manifest["counts"]["kept_trimmed"] == 1
+
+
+def test_capture_clean_run_has_no_trimmed_lineage(tmp_path):
+    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns()))
+    assert out["kept"] == 1 and out["kept_trimmed"] == 0
+    assert all("trimmed" not in r["lineage"] for r in _lines(tmp_path / "examples.jsonl"))
+
+
+def test_capture_drops_run_with_every_statement_removed(tmp_path):
+    answer = {"statements": [UNKNOWN], "gaps": [], "status": "answered"}
+    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns(answer)))
     assert out["kept"] == 0 and out["rejected"]["statements_removed"] == 1
     assert _lines(tmp_path / "examples.jsonl") == []
+
+
+def _answer_messages(args):
+    call = {"id": "c1", "type": "function"}
+    call["function"] = {"name": "final_result", "arguments": json.dumps(args)}
+    return [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+    ]
+
+
+def _checked(statements, removed, gaps_removed=(), background=(), background_removed=()):
+    return FinalAnswer(
+        statements=[{"text": t} for t in statements],
+        removed=[{"index": i} for i in removed],
+        gaps=[],
+        status="answered" if statements else "no_supported_answer",
+        gaps_removed=[{"index": i} for i in gaps_removed],
+        background=list(background),
+        background_removed=[{"index": i} for i in background_removed],
+    )
+
+
+def test_checked_answer_messages_drops_indexed_items():
+    args = {
+        "statements": [{"text": "a", "cites": ["x"]}, {"text": "b", "cites": ["y"]}],
+        "gaps": ["g1", "g2"],
+        "status": "answered",
+        "background": ["k1", "k2"],
+    }
+    msgs = _answer_messages(args)
+    final = _checked(["a"], [2], gaps_removed=[1], background=["k2"], background_removed=[1])
+    out = checked_answer_messages(msgs, final)
+    got = json.loads(out[-1]["tool_calls"][0]["function"]["arguments"])
+    assert got == {
+        "statements": [{"text": "a", "cites": ["x"]}],
+        "gaps": ["g2"],
+        "status": "answered",
+        "background": ["k2"],
+    }
+    assert json.loads(msgs[-1]["tool_calls"][0]["function"]["arguments"]) == args  # unchanged
+
+
+def test_checked_answer_messages_refuses_a_count_mismatch():
+    args = {"statements": [{"text": "a", "cites": ["x"]}], "gaps": [], "status": "answered"}
+    assert checked_answer_messages(_answer_messages(args), _checked(["a"], [2])) is None
+    assert checked_answer_messages([{"role": "user", "content": "q"}], _checked([], [1])) is None
 
 
 def test_capture_drops_no_supported_answer_without_gap(tmp_path):
