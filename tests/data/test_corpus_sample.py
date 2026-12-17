@@ -155,17 +155,24 @@ def test_part_writer_schema_is_stable_with_null_columns(tmp_path):
 
 
 def test_part_writer_flushes_largest_buffer_at_byte_cap(tmp_path):
-    # Many years, each small: no buffer reaches part_rows, but the total text bytes do.
-    w = PartWriter(tmp_path / "source=pmc", part_rows=1_000, part_bytes=100)
-    text = "x" * 30
-    for i in range(10):
-        w.add((text, "pmc", 2000 + (i % 5), f"id{i}", None, None, "CC BY", f"h{i}"))
-        assert w.buffered_bytes <= 100
-    assert list((tmp_path / "source=pmc").glob("year=*/part-*.parquet"))  # before close()
-    paths = w.close()
     import pyarrow.parquet as pq
 
-    assert sum(pq.read_metadata(p).num_rows for p in paths) == 10
+    # Unequal buffers: 2001 holds one small row, 2000 grows; no buffer reaches part_rows.
+    out = tmp_path / "source=pmc"
+    w = PartWriter(out, part_rows=1_000, part_bytes=100)
+    w.add(("y" * 5, "pmc", 2001, "small", None, None, "CC BY", "hs"))
+    for i in range(3):
+        w.add(("x" * 30, "pmc", 2000, f"id{i}", None, None, "CC BY", f"h{i}"))
+    assert not list(out.glob("year=*/part-*.parquet"))  # 95 bytes: under the cap
+    w.add(("x" * 30, "pmc", 2000, "id3", None, None, "CC BY", "h3"))  # 125 bytes: over
+    # The largest buffer (2000, 120 bytes) is written first; the small 2001 buffer stays.
+    assert [p.relative_to(out).as_posix() for p in out.glob("year=*/part-*.parquet")] == [
+        "year=2000/part-000.parquet"
+    ]
+    assert pq.read_metadata(out / "year=2000" / "part-000.parquet").num_rows == 4
+    assert w.buffered_bytes == 5
+    paths = w.close()
+    assert sum(pq.read_metadata(p).num_rows for p in paths) == 5
 
 
 def test_part_writer_bounds_row_groups(tmp_path):
@@ -175,7 +182,10 @@ def test_part_writer_bounds_row_groups(tmp_path):
     for i in range(5):
         w.add(("a b", "pmc", 2020, f"id{i}", None, None, "CC BY", f"h{i}"))
     (path,) = w.close()
-    assert pq.ParquetFile(path).num_row_groups == 3
+    meta = pq.ParquetFile(path).metadata
+    sizes = [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
+    assert all(n <= 2 for n in sizes), sizes
+    assert sum(sizes) == 5
 
 
 def _settings(**kw):
@@ -200,6 +210,12 @@ def _row(i, text, source="pmc", year=2020):
 def _unique_rows(n, words=10, source="pmc"):
     """``n`` rows of ``words`` words, no word shared between rows (no near-dups)."""
     return [_row(i, " ".join(f"r{i}w{j}" for j in range(words)), source) for i in range(n)]
+
+
+@pytest.fixture(autouse=True)
+def _actor(monkeypatch):
+    """The audit actor check (``audit_trail.require_actor``) passes unless a test says no."""
+    monkeypatch.setattr(corpus_sample.audit_trail, "require_actor", lambda: "test-actor")
 
 
 @pytest.fixture
@@ -619,9 +635,14 @@ def test_done_hash_is_per_source(tmp_path, monkeypatch, audit_events):
 
 
 class _Conn:
-    def __init__(self, autocommit=False):
+    def __init__(self, autocommit=False, database="episteme_test"):
         self.autocommit = autocommit
+        self.database = database
         self.events = []
+
+    def execute(self, sql, params=None):
+        assert sql.strip().lower() == "select current_database()"
+        return SimpleNamespace(fetchone=lambda: (self.database,))
 
     def rollback(self):
         self.events.append("rollback")
@@ -631,8 +652,14 @@ class _Conn:
 
 
 def test_each_source_read_ends_its_transaction(tmp_path, monkeypatch, audit_events):
-    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(_unique_rows(3)))
     conn = _Conn()
+
+    def fake(c, source, percent, seed, settings):
+        c.events.append("read_start")
+        yield from _unique_rows(3)
+        c.events.append("read_end")
+
+    monkeypatch.setattr(corpus_sample, "_iter_sample", fake)
     materialize_sample(
         conn,
         out_root=tmp_path,
@@ -642,8 +669,9 @@ def test_each_source_read_ends_its_transaction(tmp_path, monkeypatch, audit_even
         eval_hashes={},
         settings=_settings(),
     )
-    # Rollback after the read, before the audit write; the caller commits the audit.
-    assert conn.events == ["rollback"]
+    # Pilot read, main read, then the rollback after the main read is complete and
+    # before the audit write; the caller commits the audit.
+    assert conn.events == ["read_start", "read_end", "read_start", "read_end", "rollback"]
     assert len(audit_events) == 1
 
 
@@ -847,3 +875,197 @@ def test_sampled_refuses_flags_of_the_old_path(cli, capsys, extra, flag):
     assert flag in err
     assert "episteme_test" not in err
     assert cli["calls"] == []
+
+
+# --- PR 143 review fixes -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", ["../../evil", "a/b", "a\\b", "..", "x..y", "", "a b", "c:x"])
+def test_unsafe_run_id_refused(tmp_path, monkeypatch, audit_events, bad):
+    fake = _fake_iter(_unique_rows(3))
+    monkeypatch.setattr(corpus_sample, "_iter_sample", fake)
+    with pytest.raises(ValueError, match="run_id"):
+        materialize_sample(
+            None,
+            out_root=tmp_path / "corpus",
+            run_id=bad,
+            budgets=[SourceBudget("pmc", 1.0, 10_000)],
+            eval_grams=set(),
+            eval_hashes={},
+            settings=_settings(),
+        )
+    assert fake.calls == []
+    assert not list(tmp_path.rglob("_manifest-*"))
+    with pytest.raises(ValueError, match="run_id"):
+        corpus_sample.manifest_path(tmp_path, bad)
+
+
+def test_safe_run_id_manifest_under_pretrain(tmp_path):
+    path = corpus_sample.manifest_path(tmp_path, "materialize-20261217T010203Z.v1_a")
+    assert path.parent == tmp_path / "pretrain"
+
+
+def test_sampled_unsafe_run_id_exits_2(cli, monkeypatch, tmp_path, capsys):
+    s = _cli_settings(tmp_path, cli["weights"])
+    s.run_id = "../../evil"
+    monkeypatch.setattr("episteme.config.get_settings", lambda: s)
+    assert cli["main"](["--sampled", "--target-words", "1000", "--mock-eval"]) == 2
+    assert "run_id" in capsys.readouterr().err
+    assert cli["calls"] == []
+
+
+def test_sampled_mock_eval_refused_outside_episteme_test(cli, capsys):
+    cli["conn"].database = "episteme"
+    assert cli["main"](["--sampled", "--target-words", "1000", "--mock-eval"]) == 2
+    err = capsys.readouterr().err
+    assert "--mock-eval" in err and "episteme_test" in err
+    assert cli["calls"] == []
+
+
+def test_contaminated_row_does_not_block_clean_near_duplicate(tmp_path, monkeypatch, audit_events):
+    words = [f"a{j}" for j in range(100)]
+    dirty = " ".join(words)
+    clean = " ".join(["zz" if j == 50 else w for j, w in enumerate(words)])
+    grams = {tuple(words[44:57])}  # in the dirty row only
+    assert get_ngrams(normalize_text(clean), 13).isdisjoint(grams)
+    rows = [_row(1, dirty), _row(2, clean)]
+    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(rows))
+    res = _run(tmp_path, budget_words=10_000, grams=grams)
+    assert res["pmc"]["dropped_contam"] == 1
+    assert res["pmc"]["dropped_dup"] == 0
+    assert _kept_ids(tmp_path) == ["id2"]
+
+
+def test_redone_source_dedups_against_later_done_source(tmp_path, monkeypatch, audit_events):
+    shared = " ".join(f"shared{j}" for j in range(40))
+    state = {"pmc_text": " ".join(f"own{j}" for j in range(40))}
+
+    def fake(conn, source, percent, seed, settings):
+        yield _row(1 if source == "pmc" else 2, state["pmc_text"] if source == "pmc" else shared)
+
+    monkeypatch.setattr(corpus_sample, "_iter_sample", fake)
+    kw = dict(
+        out_root=tmp_path,
+        run_id="t1",
+        budgets=[SourceBudget("pmc", 0.5, 10_000), SourceBudget("openalex", 0.5, 10_000)],
+        eval_grams=set(),
+        eval_hashes={},
+        settings=_settings(),
+    )
+    first = materialize_sample(None, **kw)
+    assert first["openalex"]["rows_kept"] == 1
+    # pmc (earlier in the budgets) is redone; openalex (later) is done and in the index.
+    state["pmc_text"] = shared
+    second = materialize_sample(None, force_sources=("pmc",), **kw)
+    assert second["openalex"]["status"] == "skipped_done"
+    assert second["pmc"]["dropped_dup"] == 1
+    assert second["pmc"]["rows_kept"] == 0
+
+
+def test_missing_actor_fails_before_any_read(tmp_path, monkeypatch, audit_events):
+    from episteme.config import ConfigError
+
+    def no_actor():
+        raise ConfigError("EPISTEME_ACTOR is not set")
+
+    monkeypatch.setattr(corpus_sample.audit_trail, "require_actor", no_actor)
+    fake = _fake_iter(_unique_rows(3))
+    monkeypatch.setattr(corpus_sample, "_iter_sample", fake)
+    with pytest.raises(ConfigError, match="EPISTEME_ACTOR"):
+        _run(tmp_path, budget_words=10_000)
+    assert fake.calls == []
+    assert not (tmp_path / "pretrain" / "source=pmc").exists()
+
+
+def test_stale_source_folder_warned_and_in_manifest(tmp_path, monkeypatch, audit_events, caplog):
+    (tmp_path / "pretrain" / "source=oldsrc" / "year=2020").mkdir(parents=True)
+    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(_unique_rows(3)))
+    with caplog.at_level("WARNING", logger=corpus_sample.__name__):
+        _run(tmp_path, budget_words=10_000)
+    doc = json.loads(corpus_sample.manifest_path(tmp_path, "t1").read_text(encoding="utf-8"))
+    assert doc["stale_sources"] == ["oldsrc"]
+    assert any("oldsrc" in r.getMessage() for r in caplog.records)
+    assert (tmp_path / "pretrain" / "source=oldsrc").is_dir()  # warned, not deleted
+
+
+def test_no_stale_sources_is_an_empty_list(tmp_path, monkeypatch, audit_events):
+    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(_unique_rows(3)))
+    _run(tmp_path, budget_words=10_000)
+    doc = json.loads(corpus_sample.manifest_path(tmp_path, "t1").read_text(encoding="utf-8"))
+    assert doc["stale_sources"] == []
+
+
+def test_second_run_refused_while_lock_held(tmp_path, monkeypatch, audit_events):
+    lock = tmp_path / "pretrain" / corpus_sample.LOCK_NAME
+    lock.parent.mkdir(parents=True)
+    lock.write_text('{"pid": 1, "started": "x"}', encoding="utf-8")
+    fake = _fake_iter(_unique_rows(3))
+    monkeypatch.setattr(corpus_sample, "_iter_sample", fake)
+    with pytest.raises(corpus_sample.RunLocked) as e:
+        _run(tmp_path, budget_words=10_000)
+    assert str(lock) in str(e.value)
+    assert fake.calls == []
+    assert lock.is_file()  # the other run's lock is not removed
+
+
+def test_lock_holds_pid_and_is_removed_after_run(tmp_path, monkeypatch, audit_events):
+    import os
+
+    lock = tmp_path / "pretrain" / corpus_sample.LOCK_NAME
+    seen = {}
+
+    def fake(conn, source, percent, seed, settings):
+        seen.update(json.loads(lock.read_text(encoding="utf-8")))
+        yield from _unique_rows(3)
+
+    monkeypatch.setattr(corpus_sample, "_iter_sample", fake)
+    _run(tmp_path, budget_words=10_000)
+    assert seen["pid"] == os.getpid()
+    assert seen["started"]
+    assert not lock.exists()
+
+
+def test_lock_removed_after_error(tmp_path, monkeypatch, audit_events):
+    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(_unique_rows(5), crash_after=2))
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        _run(tmp_path, budget_words=10_000)
+    assert not (tmp_path / "pretrain" / corpus_sample.LOCK_NAME).exists()
+
+
+def test_sampled_lock_held_exits_2(cli, monkeypatch, capsys):
+    def locked(c, **kw):
+        raise corpus_sample.RunLocked("another run holds the lock file X/_RUN.lock")
+
+    monkeypatch.setattr(corpus_sample, "materialize_sample", locked)
+    assert cli["main"](["--sampled", "--target-words", "1000", "--mock-eval"]) == 2
+    assert "_RUN.lock" in capsys.readouterr().err
+
+
+def test_done_marker_written_atomically(tmp_path, monkeypatch, audit_events):
+    import os
+
+    replaced = []
+    real = os.replace
+
+    def spy(src, dst):
+        replaced.append((Path(src).name, Path(dst).name))
+        real(src, dst)
+
+    monkeypatch.setattr(corpus_sample.os, "replace", spy)
+    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(_unique_rows(3)))
+    _run(tmp_path, budget_words=10_000)
+    assert ("_DONE.json.tmp", "_DONE.json") in replaced
+    assert not list((tmp_path / "pretrain").rglob("_DONE.json.tmp"))
+
+
+@pytest.mark.parametrize("junk", ['{"config_hash": "ab', "[1, 2]", "\xff\xfe"])
+def test_unparseable_marker_is_redone(tmp_path, monkeypatch, audit_events, caplog, junk):
+    monkeypatch.setattr(corpus_sample, "_iter_sample", _fake_iter(_unique_rows(3)))
+    _run(tmp_path, budget_words=10_000)
+    marker = tmp_path / "pretrain" / "source=pmc" / "_DONE.json"
+    marker.write_bytes(junk.encode("latin-1"))
+    with caplog.at_level("WARNING", logger=corpus_sample.__name__):
+        res = _run(tmp_path, budget_words=10_000)
+    assert res["pmc"]["status"] == "written"
+    assert json.loads(marker.read_text(encoding="utf-8"))["config_hash"]
+    assert any("_DONE.json" in r.getMessage() for r in caplog.records)

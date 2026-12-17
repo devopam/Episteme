@@ -882,11 +882,23 @@
     - I4: `--force-source S` (repeatable) redoes a source even when its hash matches; `--force` alone redoes every source; an unknown name exits 2. Runbook shortfall rule: act only when `words_kept < budget_words / overshoot`; at `sample_percent` 100 the source is too small, lower its weight.
     - `--sampled` refuses `--pg-dsn` and `--no-sample-only` (exit 2). The runbook 6.1 command has its `\` line continuations back.
     - M1: a failed rename of a finished source is retried 5 times; then the tmp folder with its `_DONE.json` is kept and a rerun finishes the rename without a read. The delete of an old `source=<s>/` (forced redo) removes `_DONE.json` first, so a delete that stops halfway never looks done. Source names must match `^[a-z0-9_]+$` (`plan_budgets` and `materialize_sample`; the CLI exits 2): a name becomes a folder that is deleted and renamed (security review). M7: the per-source rollback error is re-raised without its message.
-  - **Accepted edge case.** On a resume, only the kept rows of the done sources enter the LSH index. A near-duplicate of a row that the first run dropped is not dropped on the resume. The effect is a few extra near-duplicates across a source border. Cost if wrong: a slightly lower dedup rate.
+  - **PR 143 review fixes (2026-12-17).**
+    - The run id must match `^[A-Za-z0-9._-]+$` without `..`, and the manifest path must resolve under `<out>/pretrain/` (path traversal). The CLI exits 2.
+    - `--mock-eval` exits 2 unless `select current_database()` gives `episteme_test`: a mock-decontaminated corpus is never built from `episteme`.
+    - The contamination check runs before the LSH insert: a dropped row no longer makes a clean near-duplicate look like a duplicate.
+    - All done sources are re-indexed before the first source is written, so a redone source is checked against the done sources after it in the budget order.
+    - The audit actor (`audit_trail.require_actor`, the check `audit_trail.record` does) is checked before any source read. This closes the actor half of M2 below.
+    - `source=<s>/` folders without a budget in the run are warned and named in the manifest (`stale_sources`); they are not deleted. Runbook 6.1: a new out root per round, or delete stale folders before `build_slice`.
+    - One run per output root: `<out>/pretrain/_RUN.lock` (exclusive create; pid and start time), removed at the end, also on an error. A second run exits 2 and names the lock file; runbook 6.1 says how to remove a stale lock.
+    - `_DONE.json` is written atomically (temporary file, then `os.replace`). An unreadable marker is logged and the source is redone.
+    - Three tests are tighter: row-group sizes, the rollback after the read is complete, and the largest buffer flushed first.
+    - Runbook 6.1 and 6.5 step 1 have the server-version check. The real corpus build stays on `episteme` (a read of the real data, not a test command).
+  - **Edge case (closed 2026-12-17).** On a resume, only the kept rows of the done sources enter the LSH index; a near-duplicate of a row that the first run dropped as contaminated was not dropped on the resume. Since the PR 143 fixes, a fresh run also inserts only kept rows (contamination is checked before the insert), so the index holds the same rows in both cases.
   - **Deferred.**
     - `eval_ngrams` reads the PubMedQA file twice (once in `load_items`, once for the contexts). A single read needs a change in `episteme.train.mcq`.
     - The sampled run was tested with fakes and `pg` tests; the first real run on `episteme` is the operator's (runbook 6.5 step 1).
-    - M2: the audit actor and the database read-only mode are first hit after all reads. A preflight check (actor set, `db_mode` not read-only) before the first pilot would fail fast.
+    - M2: the database read-only mode (and audit write access) is first hit after all reads. The actor is checked before the first read since 2026-12-17; a `db_mode` preflight is still open.
+    - PR 143 review: `audit_trail.record` appends the JSONL mirror line before the caller commits, so a failed commit leaves a mirror line without an audit row, and a retry can add another line. This is the existing `audit_trail` behaviour for every caller (`deferred_mirror` is the opt-in fix); not changed in this branch.
     - M6: `build_minhash` (`curate/deduplicate_corpus.py`, shared with the old path) updates one shingle at a time; `MinHash.update_batch` is several times faster on long pmc bodies. CPU only.
     - The 8-gram check of rows runs only when the short set is not empty; it adds one n-gram pass per row. A few more false drops are the accepted cost.
     - Rename retries (5 tries, 2 s apart) are module constants, not config knobs.

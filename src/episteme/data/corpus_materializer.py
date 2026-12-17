@@ -218,6 +218,13 @@ def _parse_eval_files(items: list[str]) -> dict[str, Path]:
     return files
 
 
+_MOCK_EVAL_DATABASE = "episteme_test"
+
+
+def _current_database(conn) -> str:
+    return conn.execute("select current_database()").fetchone()[0]
+
+
 def _main_sampled(args, settings, run_id: str) -> int:
     """The ``--sampled`` path. Returns 2 with a message on a bad argument."""
     import sys
@@ -240,6 +247,10 @@ def _main_sampled(args, settings, run_id: str) -> int:
         return refuse("--sampled takes the evaluation sets from --eval-file: drop --no-sample-only")
     if not args.target_words or args.target_words <= 0:
         return refuse("--sampled needs --target-words N (N > 0)")
+    try:
+        corpus_sample.manifest_path(args.out_root, run_id)
+    except ValueError as e:
+        return refuse(f"{e} (set EPISTEME_RUN_ID to a safe value)")
     if not settings.sft_mix_weights:
         return refuse("--sampled needs source weights: set EPISTEME_SFT_MIX_WEIGHTS")
     try:
@@ -275,20 +286,29 @@ def _main_sampled(args, settings, run_id: str) -> int:
         ev = corpus_sample.eval_ngrams(eval_files, cop_base=args.cop_base)
 
     with connection() as conn:
-        res = corpus_sample.materialize_sample(
-            conn,
-            out_root=args.out_root,
-            run_id=run_id,
-            budgets=budgets,
-            eval_grams=ev.grams,
-            eval_short_grams=ev.short_grams,
-            eval_unchecked=ev.unchecked,
-            eval_hashes=ev.hashes,
-            settings=settings,
-            seed=args.seed,
-            force_sources=force_sources,
-            skipped_excluded=skipped,
-        )
+        # Mock n-grams leave real evaluation items in the corpus: test database only.
+        if args.mock_eval and (db := _current_database(conn)) != _MOCK_EVAL_DATABASE:
+            return refuse(
+                f"--mock-eval runs only on the database {_MOCK_EVAL_DATABASE!r}; "
+                f"the connection is on {db!r}: use --eval-file for a real corpus"
+            )
+        try:
+            res = corpus_sample.materialize_sample(
+                conn,
+                out_root=args.out_root,
+                run_id=run_id,
+                budgets=budgets,
+                eval_grams=ev.grams,
+                eval_short_grams=ev.short_grams,
+                eval_unchecked=ev.unchecked,
+                eval_hashes=ev.hashes,
+                settings=settings,
+                seed=args.seed,
+                force_sources=force_sources,
+                skipped_excluded=skipped,
+            )
+        except corpus_sample.RunLocked as e:
+            return refuse(str(e))
         conn.commit()
 
     cols = ("status", "rows_read", "rows_kept", "dropped_dup", "dropped_contam", "words_kept")

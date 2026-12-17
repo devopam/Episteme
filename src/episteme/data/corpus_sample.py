@@ -9,7 +9,8 @@ rolling Parquet parts to ``<out>/pretrain/.tmp-source=<s>/year=<y>/part-NNN.parq
 whole sample is read: a stop at the budget would drop the physical tail of the sample (the
 newest years). When the source is done, the folder gets a ``_DONE.json`` marker and is
 renamed to ``source=<s>``. A rerun skips a done source with the same config hash, refuses a
-different hash, and redoes the sources named in ``force_sources``.
+different hash, and redoes the sources named in ``force_sources``. One run at a time per
+output root: ``<out>/pretrain/_RUN.lock`` (exclusive create) refuses a second run.
 
 This module never reads ``os.environ``; the caller passes ``settings``.
 """
@@ -19,11 +20,14 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
+import os
 import re
 import shutil
 import time
 from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +38,8 @@ from episteme.data.curate.deduplicate_corpus import build_minhash, get_shingles
 from episteme.sft.manifest import config_hash as _config_hash
 from episteme.sft.manifest import write_manifest
 from episteme.train.mcq import load_items
+
+log = logging.getLogger(__name__)
 
 _BENCHMARKS = ("medqa", "medmcqa", "pubmedqa")
 # Evaluation items: n-gram size, and the smaller size for items under _NGRAM_SIZE words.
@@ -289,9 +295,56 @@ def _iter_sample(conn, source: str, percent: float, seed: int, settings) -> Iter
         ) from None
 
 
+# A run id becomes part of the manifest file name: a safe file-name character set only.
+_RUN_ID = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def check_run_id(run_id: str) -> None:
+    """Raise ``ValueError`` unless ``run_id`` matches ``^[A-Za-z0-9._-]+$`` without ``..``."""
+    if not _RUN_ID.fullmatch(str(run_id)) or ".." in str(run_id):
+        raise ValueError(
+            f"unsafe run_id {run_id!r}: a run_id must match ^[A-Za-z0-9._-]+$ "
+            "and must not contain '..'"
+        )
+
+
 def manifest_path(out_root: Path, run_id: str) -> Path:
-    """Where ``materialize_sample`` writes the run manifest."""
-    return Path(out_root) / "pretrain" / f"_manifest-{run_id}.json"
+    """Where ``materialize_sample`` writes the run manifest. Refuses an unsafe ``run_id``
+    and any path that resolves outside ``<out_root>/pretrain``."""
+    check_run_id(run_id)
+    pretrain = Path(out_root) / "pretrain"
+    path = pretrain / f"_manifest-{run_id}.json"
+    if not path.resolve().is_relative_to(pretrain.resolve()):
+        raise ValueError(f"run_id {run_id!r} gives a manifest path outside {pretrain}")
+    return path
+
+
+LOCK_NAME = "_RUN.lock"
+
+
+class RunLocked(RuntimeError):
+    """Another run holds the lock file of the output root."""
+
+
+@contextlib.contextmanager
+def _run_lock(pretrain: Path):
+    """Hold ``<pretrain>/_RUN.lock`` (exclusive create; holds pid and start time) for the
+    run. The lock is removed at the end, also on an error."""
+    pretrain.mkdir(parents=True, exist_ok=True)
+    lock = pretrain / LOCK_NAME
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise RunLocked(
+            f"another corpus materialize run holds the lock file {lock}; wait for it to "
+            "finish. If no run is active (a killed run), delete the lock file and run again."
+        ) from None
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "started": datetime.now(timezone.utc).isoformat()}, f)
+        yield lock
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 def _pilot(conn, source: str, seed: int, settings) -> dict:
@@ -368,12 +421,28 @@ def _promote(tmp_dir: Path, final_dir: Path) -> None:
             time.sleep(_RENAME_WAIT_S)
 
 
-def _is_done(folder: Path, digest: str) -> dict | None:
+def _read_marker(folder: Path) -> dict | None:
+    """The ``_DONE.json`` of ``folder``, or None when it is missing or unreadable. An
+    unreadable marker (a killed write) is logged and treated as not done: redo."""
     marker = folder / _DONE
     if not marker.is_file():
         return None
-    doc = json.loads(marker.read_text(encoding="utf-8"))
-    return doc if doc.get("config_hash") == digest else None
+    try:
+        doc = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        log.warning("unreadable %s (%s): the source is redone", marker, type(e).__name__)
+        return None
+    if not isinstance(doc, dict):
+        log.warning("unreadable %s (not an object): the source is redone", marker)
+        return None
+    return doc
+
+
+def _write_marker(folder: Path, doc: dict) -> None:
+    """Write ``_DONE.json`` atomically: a temporary file, then ``os.replace``."""
+    tmp = folder / f"{_DONE}.tmp"
+    tmp.write_text(json.dumps(doc, indent=2, sort_keys=True), "utf-8")
+    os.replace(tmp, folder / _DONE)
 
 
 def materialize_sample(
@@ -401,11 +470,14 @@ def materialize_sample(
     ``conn``'s transaction (not committed here). The read transaction of each source ends
     (rollback, reads only) when the source is done, so no snapshot stays open for hours.
     ``skipped_excluded`` (excluded sources that had a weight) and ``eval_unchecked``
-    (evaluation items under 8 words, per benchmark) are named in the manifest.
-    """
-    import psycopg
-    from datasketch import MinHashLSH
+    (evaluation items under 8 words, per benchmark) are named in the manifest, and so are
+    ``stale_sources``: ``source=<s>`` folders of sources without a budget (warned, kept).
 
+    Fails before any source read when ``run_id`` is unsafe, the audit actor is not set,
+    or another run holds ``<out_root>/pretrain/_RUN.lock`` (``RunLocked``).
+    """
+    check_run_id(run_id)
+    manifest_path(out_root, run_id)
     check_source_names(b.source for b in budgets)
     excluded = set(settings.corpus_excluded_sources)
     if bad := sorted(b.source for b in budgets if b.source in excluded):
@@ -413,7 +485,44 @@ def materialize_sample(
     forced = set(force_sources)
     if unknown := sorted(forced - {b.source for b in budgets}):
         raise ValueError(f"force_sources names sources without a budget: {unknown}")
-    short_grams = eval_short_grams or set()
+    # The same actor check as audit_trail.record, before hours of reads.
+    audit_trail.require_actor()
+    with _run_lock(Path(out_root) / "pretrain"):
+        return _materialize_locked(
+            conn,
+            out_root=out_root,
+            run_id=run_id,
+            budgets=budgets,
+            eval_grams=eval_grams,
+            eval_hashes=eval_hashes,
+            settings=settings,
+            seed=seed,
+            forced=forced,
+            dedup_threshold=dedup_threshold,
+            skipped_excluded=skipped_excluded,
+            short_grams=eval_short_grams or set(),
+            eval_unchecked=eval_unchecked,
+        )
+
+
+def _materialize_locked(
+    conn,
+    *,
+    out_root: Path,
+    run_id: str,
+    budgets: list[SourceBudget],
+    eval_grams: set,
+    eval_hashes: dict[str, str],
+    settings,
+    seed: int,
+    forced: set[str],
+    dedup_threshold: float,
+    skipped_excluded: list[str] | None,
+    short_grams: set,
+    eval_unchecked: dict[str, int] | None,
+) -> dict:
+    import psycopg
+    from datasketch import MinHashLSH
 
     config = {
         "budgets": [[b.source, b.weight, b.words] for b in budgets],
@@ -437,6 +546,19 @@ def materialize_sample(
     }
 
     pretrain = Path(out_root) / "pretrain"
+    names = {b.source for b in budgets}
+    stale = sorted(
+        d.name.removeprefix("source=")
+        for d in pretrain.glob("source=*")
+        if d.is_dir() and d.name.removeprefix("source=") not in names
+    )
+    if stale:
+        log.warning(
+            "stale source folders in %s (no budget in this run, not touched): %s; "
+            "build_slice reads every source=<s> folder: delete them or use a new out root",
+            pretrain,
+            ", ".join(stale),
+        )
     # Refuse a changed config before any work, so no source is half redone.
     done: dict[str, dict] = {}
     for b in budgets:
@@ -444,13 +566,15 @@ def materialize_sample(
         tmp_dir = pretrain / f".tmp-source={b.source}"
         if b.source in forced:
             continue
-        if not (final_dir / _DONE).is_file() and _is_done(tmp_dir, digests[b.source]):
-            # A finished source whose rename failed: finish the rename.
-            _promote(tmp_dir, final_dir)
-        marker = final_dir / _DONE
-        if not marker.is_file():
+        if not (final_dir / _DONE).is_file():
+            tmp_doc = _read_marker(tmp_dir)
+            if tmp_doc and tmp_doc.get("config_hash") == digests[b.source]:
+                # A finished source whose rename failed: finish the rename.
+                _promote(tmp_dir, final_dir)
+        doc = _read_marker(final_dir)
+        if doc is None:
             continue
-        if doc := _is_done(final_dir, digests[b.source]):
+        if doc.get("config_hash") == digests[b.source]:
             done[b.source] = doc
         else:
             raise ValueError(
@@ -460,11 +584,15 @@ def materialize_sample(
 
     lsh = MinHashLSH(threshold=dedup_threshold, num_perm=_NUM_PERM)
     counter = [0]
+    # Every done source enters the index before any source is written, so a redone source
+    # is checked against the done sources after it in the budget order too.
+    for b in budgets:
+        if b.source in done:
+            _reindex(lsh, pretrain / f"source={b.source}", b.source, counter)
     results: dict[str, dict] = {}
     for b in budgets:
         final_dir = pretrain / f"source={b.source}"
         if b.source in done:
-            _reindex(lsh, final_dir, b.source, counter)
             results[b.source] = {**done[b.source], "status": "skipped_done"}
             continue
 
@@ -497,11 +625,13 @@ def materialize_sample(
                     if lsh.query(sig):
                         stats["dropped_dup"] += 1
                         continue
-                    counter[0] += 1
-                    lsh.insert(f"{b.source}:{counter[0]}", sig)
+                    # Contamination first: a dropped row never enters the index, so it
+                    # cannot make a clean near-duplicate look like a duplicate.
                     if _contaminated(normalize_text(text), eval_grams, short_grams):
                         stats["dropped_contam"] += 1
                         continue
+                    counter[0] += 1
+                    lsh.insert(f"{b.source}:{counter[0]}", sig)
                     writer.add((text, source, year, id_, pmid, doi, license_, content_hash))
                     stats["rows_kept"] += 1
                     stats["words_kept"] += _words(text)
@@ -514,7 +644,7 @@ def materialize_sample(
                 **pilot,
             )
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            (tmp_dir / _DONE).write_text(json.dumps(stats, indent=2, sort_keys=True), "utf-8")
+            _write_marker(tmp_dir, stats)
         except BaseException:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
@@ -539,6 +669,7 @@ def materialize_sample(
                 "run_id": run_id,
                 "sources": results,
                 "skipped_excluded": list(skipped_excluded or []),
+                "stale_sources": stale,
                 "eval_unchecked": dict(eval_unchecked or {}),
             },
         )

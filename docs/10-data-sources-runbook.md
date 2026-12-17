@@ -1750,6 +1750,8 @@ For SFT round 1 use the bounded `--sampled` mode instead. The whole-corpus path 
 - Writes the same layout: `<corpus>/pretrain/source=<s>/year=<y>/part-NNN.parquet`.
 - Never reads the sources in `corpus_excluded_sources`, even if they have a weight. The manifest names them.
 
+Before the command, check the server version: `select current_setting('server_version')` must give `19.x`.
+
 ```bash
 python -m episteme.data.corpus_materializer --sampled --target-words 2000000 \
   --eval-file medqa=D:/episteme/eval/medqa_test.jsonl \
@@ -1757,7 +1759,9 @@ python -m episteme.data.corpus_materializer --sampled --target-words 2000000 \
   --eval-file pubmedqa=D:/episteme/eval/pubmedqa_pqal.json
 ```
 
-- `--sampled` needs `--target-words`, `EPISTEME_SFT_MIX_WEIGHTS` and all three `--eval-file` values. If one is missing, the command exits with code 2. `--mock-eval` replaces the eval files with mock questions: use it for tests only.
+- `--sampled` needs `--target-words`, `EPISTEME_SFT_MIX_WEIGHTS` and all three `--eval-file` values. If one is missing, the command exits with code 2. `--mock-eval` replaces the eval files with mock questions: use it for tests only. `--mock-eval` runs only when the connected database is `episteme_test` (`select current_database()`); on another database the command exits with code 2.
+- The run id (`EPISTEME_RUN_ID`, default `materialize-<UTC time>`) must match `^[A-Za-z0-9._-]+$` and must not contain `..`. Another run id gives exit code 2.
+- The audit actor (`EPISTEME_ACTOR`) is checked before the first read. If it is not set, the command stops before it reads a source.
 - `--sampled` refuses `--pg-dsn` and `--no-sample-only` (exit code 2). Set `PGDATABASE` to choose the database.
 - A source name in `EPISTEME_SFT_MIX_WEIGHTS` must have only lower-case letters, digits and underscores. Another name gives exit code 2.
 - `--cop-base 0` is for the MedMCQA dev file of this project (its `cop` column starts at 0).
@@ -1789,7 +1793,10 @@ Restart rules:
   - Do not raise `EPISTEME_CORPUS_OVERSHOOT` for one source: it is in the config hash of every source.
 - If the pilot finds no rows even at 100 percent, the command stops and names the source. The source has no commercial, extracted rows with a body: remove its weight.
 - If the rename of a finished source fails (on Windows, a file in use), the command stops and keeps `.tmp-source=<s>/` with its `_DONE.json`. Run the same command again: it finishes the rename and does not read the source again.
-- On a resume, only the kept rows of done sources enter the near-duplicate index. This is an accepted edge case (drift log, 2026-12-09).
+- The near-duplicate index holds only kept rows, in a fresh run and on a resume: duplicate and contaminated rows never enter it. On a resume, all done sources enter the index before the first source is written.
+- An unreadable `_DONE.json` (for example, a killed write) is logged, and the command redoes that source.
+- One run at a time per output root. A run holds the lock file `<corpus>/pretrain/_RUN.lock` (process id and start time) and deletes it at the end, also on an error. A second run on the same output root exits with code 2 and names the lock file. If no run is active (the process was killed), delete the lock file, then run again.
+- A `source=<s>/` folder of a source that has no budget in this run (for example, a weight removed from `EPISTEME_SFT_MIX_WEIGHTS`) is not changed. The command logs a warning, and the manifest names it in `stale_sources`. `build_slice` reads every `source=<s>/` folder. Use a new `--out-root` for each round, or delete the stale folders before `build_slice`.
 
 ### 6.2 `load_articles`
 
@@ -1945,14 +1952,15 @@ Each stage has its own repository, so a resume never takes a checkpoint of the o
 
 Set `EPISTEME_RAW_ROOT=D:/episteme/01_raw` on the laptop. Use one round folder outside `<corpus>/`: below it is `D:/episteme/sft_r1`, and the rehearsal folder is `D:/episteme/sft_r1_rehearsal`. Keep run logs in `D:/episteme/_runlogs/sft-r1/`.
 
-**1. Materialise the corpus.** Section 6.1 (the `--sampled` mode), on `episteme`. It is a heavy job: run it alone.
+**1. Materialise the corpus.** Section 6.1 (the `--sampled` mode), on `episteme`. It is a heavy job: run it alone. This step reads the real data, so it uses `episteme`, not `episteme_test`.
 
-1. Set `EPISTEME_SFT_MIX_WEIGHTS` to the approved mix: `pmc=0.70,europepmc_manuscript=0.08,openalex=0.08,bookshelf=0.04,europepmc_preprint=0.03,guidelines=0.02,uniprot=0.02,mesh=0.01,reactome=0.01,ontologies=0.01`.
-2. Run a sample of 2,000,000 words, as shown in section 6.1 (`--target-words 2000000`), into a pilot corpus folder (`--out-root D:/episteme/sft_r1_pilot_corpus`).
-3. Check the per-source table and the manifest. Look at `shortfall_words`, `dropped_contam` and `dropped_dup`.
-4. Measure the Qwen3 tokens per word on this sample (step 2, items 2 and 3).
-5. Set `--target-words` to 150 to 200 M Qwen3 tokens divided by the ratio.
-6. Run the real corpus into `<corpus>/` with the same eval files.
+1. Check the server version: `select current_setting('server_version')` must give `19.x`.
+2. Set `EPISTEME_SFT_MIX_WEIGHTS` to the approved mix: `pmc=0.70,europepmc_manuscript=0.08,openalex=0.08,bookshelf=0.04,europepmc_preprint=0.03,guidelines=0.02,uniprot=0.02,mesh=0.01,reactome=0.01,ontologies=0.01`.
+3. Run a sample of 2,000,000 words, as shown in section 6.1 (`--target-words 2000000`), into a pilot corpus folder (`--out-root D:/episteme/sft_r1_pilot_corpus`).
+4. Check the per-source table and the manifest. Look at `shortfall_words`, `dropped_contam` and `dropped_dup`.
+5. Measure the Qwen3 tokens per word on this sample (step 2, items 2 and 3).
+6. Set `--target-words` to 150 to 200 M Qwen3 tokens divided by the ratio.
+7. Run the real corpus into `<corpus>/` with the same eval files.
 
 **2. Build the Stage A slice.** `build_slice` reads the corpus of step 1 and counts whitespace words, not model tokens. So first measure the ratio of Qwen3 tokens to words:
 
