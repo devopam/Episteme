@@ -14,12 +14,10 @@ Rejection reasons, in the order they are checked:
 - ``too_close``: the question names a verification-set substance, or a descriptor UI of
   a verification entry of its kind (``too_close``). No request is sent.
 - ``status_limit``, ``status_error``: the run ended at a limit or with an error.
-- ``statements_removed``: ``finalize`` removed a statement, a gap or a background item.
-  This also drops a run whose last allowed attempt still failed the checks: its
-  captured ``final_result`` holds the answer before ``finalize``.
-- ``gaps_missing``: ``finalize`` added a gap (``gaps_added``): the model left out a tool
-  gap note. The captured answer holds the model's answer without it, so it would teach
-  the omission.
+- ``statements_removed``: ``finalize`` removed statements and none is left.
+- ``gaps_missing``: ``finalize`` added a tool gap note the model left out (``gaps_added``
+  without ``REMOVED_GAP``). The captured answer holds the model's answer without it, so it
+  would teach the omission.
 - ``licence``: checked on the kept statements and on every evidence item the tools
   returned (the tool replies are in the training messages). An article or passage item
   (from a literature tool, or with an article source such as ``pmc`` or ``pubmed``) is
@@ -30,12 +28,32 @@ Rejection reasons, in the order they are checked:
   carry no source and are not checked.
 - ``no_supported_answer_without_gap``: status ``no_supported_answer`` and no gap of the
   model's own (``FinalAnswer.model_gaps``).
+- ``answer_mismatch``: the last assistant turn of the ``answer`` step does not hold
+  exactly one ``final_result`` call, or its items are not the items ``finalize`` checked
+  (see Checked answer). A capture bug or an odd teacher turn, not answer quality.
+
+Checked answer: when ``finalize`` removed statements, gaps or background items (this
+includes a run whose last allowed attempt still failed the checks), the arguments of the
+``final_result`` call of the last assistant turn of the ``answer`` step are rewritten to
+the checked answer: the removed items go, ``status`` is the status of ``finalize``, and
+the other items keep the model's own text and cites (compact JSON, as the teacher writes
+it). The status is also rewritten when only it differs. ``finalize`` does not add its
+``REMOVED_GAP`` note here: the record teaches the answer without the failing statements,
+not the note about them (a note the model wrote itself stays). Every kept run is
+checked: the kept items must be exactly the items of ``finalize``, else
+``answer_mismatch``. ``lineage.trimmed`` counts the removed items (absent when nothing
+was removed); the manifest counts ``kept_trimmed``.
 
 Ledger and restart (as ``generate_batch``): ``requests.jsonl`` and ``examples.jsonl``
 are append-only. After each run a ``paid`` line with the question id and its input and
 output tokens is written and forced to disk; then both records of a kept run in one
 write; then the ``outcome`` line. A re-run skips every question id with a ``paid`` line;
 the tokens and runs in the ledger count against the budget of the re-run.
+
+Model: ``model_factory`` builds the teacher model; it is called once per run. The
+harness drives each run in its own event loop (``asyncio.run``), and the HTTP client of
+a model is bound to the loop of its first request, so a model used for a second run
+fails with "Event loop is closed" (as ``verify``, one model per question).
 
 Budget: before a run, the capture stops (``stopped = "budget"``) when the tokens used
 (earlier runs included) plus the mean tokens of the runs so far would pass
@@ -49,7 +67,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -57,8 +75,8 @@ from typing import Any
 
 from episteme.config import LOOKUP_SOURCE_SUBSETS
 from episteme.data.article_schema import subset_from_license
-from episteme.harness.qa.answer import _DESCRIPTOR_UI
-from episteme.harness.qa.capture import harness_tool_schemas
+from episteme.harness.qa.answer import _DESCRIPTOR_UI, REMOVED_GAP, FinalAnswer
+from episteme.harness.qa.capture import OUTPUT_TOOL, harness_tool_schemas
 from episteme.harness.qa.evidence import EvidenceStore
 from episteme.harness.qa.run import RunResult, ToolsFactory, run_question
 from episteme.sft.batch import (
@@ -87,6 +105,7 @@ REJECT_REASONS: tuple[str, ...] = (
     "gaps_missing",
     "licence",
     "no_supported_answer_without_gap",
+    "answer_mismatch",
 )
 
 
@@ -262,15 +281,83 @@ def _reject_reason(
         return "status_error", "the run ended with an error"
     if not result.messages or any(step not in result.messages for step in STEPS):
         return "status_error", "the run captured no messages of both steps"
-    if final.removed or final.gaps_removed or final.background_removed:
-        return "statements_removed", "finalize removed a statement, gap or background item"
-    if final.gaps_added:
-        return "gaps_missing", f"finalize added {len(final.gaps_added)} gap(s) the model left out"
+    if final.removed and not final.statements:
+        return "statements_removed", "finalize removed every statement"
+    missing = [g for g in final.gaps_added if g != REMOVED_GAP]
+    if missing:
+        return "gaps_missing", f"finalize added {len(missing)} gap(s) the model left out"
     if (detail := licence.refusal(lookup_subsets)) is not None:
         return "licence", detail
     if final.status == "no_supported_answer" and not final.model_gaps():
         return "no_supported_answer_without_gap", "no supported answer and no gap"
     return None
+
+
+def _trimmed(final: FinalAnswer) -> dict[str, int]:
+    """The counts of the items ``finalize`` removed; empty when it removed none."""
+    counts = {
+        "statements": len(final.removed),
+        "gaps": len(final.gaps_removed),
+        "background": len(final.background_removed),
+    }
+    return counts if any(counts.values()) else {}
+
+
+def checked_answer_messages(
+    messages: list[dict], final: FinalAnswer
+) -> tuple[list[dict], bool] | None:
+    """``messages`` (the ``answer`` step) with the arguments of the ``final_result`` call
+    rewritten to the checked answer (module docstring), and whether they changed. The
+    input is not changed. None when the last assistant turn does not hold exactly one
+    ``final_result`` call (pydantic-ai takes the first valid call; ``finalize`` saw only
+    that one), when its arguments do not parse, or when the kept items are not exactly
+    the items of ``final`` (statement texts, the model's own gaps, background)."""
+    out = json.loads(json.dumps(messages))
+    turns = [m for m in out if m.get("role") == "assistant"]
+    if not turns:
+        return None
+    calls = [c for c in turns[-1].get("tool_calls") or [] if c["function"]["name"] == OUTPUT_TOOL]
+    if len(calls) != 1:
+        return None
+    call = calls[0]
+    try:
+        args = json.loads(call["function"]["arguments"])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(args, dict):
+        return None
+    drop_s = {r["index"] for r in final.removed}
+    drop_g = {r["index"] for r in final.gaps_removed}
+    drop_b = {r["index"] for r in final.background_removed}
+    raw = {k: args.get(k) or [] for k in ("statements", "gaps", "background")}
+    if not all(isinstance(v, list) for v in raw.values()):
+        return None
+    for key, drop in (("statements", drop_s), ("gaps", drop_g), ("background", drop_b)):
+        if any(not 1 <= i <= len(raw[key]) for i in drop):
+            return None  # an index of finalize that is not in this call
+    statements = [x for i, x in enumerate(raw["statements"], 1) if i not in drop_s]
+    gaps = [x for i, x in enumerate(raw["gaps"], 1) if i not in drop_g]
+    background = [x for i, x in enumerate(raw["background"], 1) if i not in drop_b]
+    try:
+        texts = [x["text"] for x in statements]
+    except (TypeError, KeyError):
+        return None
+    own = final.gaps[: len(final.gaps) - len(final.gaps_added)]
+    if texts != [x["text"] for x in final.statements] or gaps != own:
+        return None
+    if background != final.background:
+        return None
+    changed = bool(drop_s or drop_g or drop_b) or args.get("status") != final.status
+    if not changed:
+        return out, False
+    args["statements"] = statements
+    args["gaps"] = gaps
+    if "background" in args or background:
+        args["background"] = background
+    args["status"] = final.status
+    # Compact, as the raw arguments of the teacher.
+    call["function"]["arguments"] = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+    return out, True
 
 
 def _status_tokens(result: RunResult) -> tuple[int, int]:
@@ -310,32 +397,34 @@ def capture_trajectories(
     out_dir: Path,
     *,
     settings: Any,
-    model: Any,
+    model_factory: Callable[[], Any],
     tools_factory: ToolsFactory,
     verification: list[dict],
     budget_tokens: int,
     today: date,
 ) -> dict:
-    """Run each question through the harness with the teacher ``model`` and keep the runs
-    that pass the rules (module docstring). Appends records to ``out_dir/examples.jsonl``,
-    every run to ``out_dir/requests.jsonl`` and writes ``out_dir/manifest.json`` (kind
-    ``batch``); the manifest of an earlier capture is kept as ``manifest.run-<k>.json``.
-    ``stopped`` is None when the questions run out, ``budget`` at the budget rule,
-    ``error`` when an exception ends the capture (the manifest is written, then the
-    exception propagates)."""
+    """Run each question through the harness with a teacher model from ``model_factory``
+    (a new one per run) and keep the runs that pass the rules (module docstring).
+    Appends records to ``out_dir/examples.jsonl``, every run to ``out_dir/requests.jsonl``
+    and writes ``out_dir/manifest.json`` (kind ``batch``); the manifest of an earlier
+    capture is kept as ``manifest.run-<k>.json``. ``stopped`` is None when the questions
+    run out, ``budget`` at the budget rule, ``error`` when an exception ends the capture
+    (the manifest is written, then the exception propagates)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     examples_path = out_dir / "examples.jsonl"
     ledger_path = out_dir / LEDGER_NAME
     manifest_path = out_dir / "manifest.json"
-    teacher = getattr(model, "model_name", None) or type(model).__name__
+    probe = model_factory()  # no request: only the name for the manifest and lineage
+    teacher = getattr(probe, "model_name", None) or type(probe).__name__
     lookup_subsets = dict(LOOKUP_SOURCE_SUBSETS)
 
     kept_ids, paid_ids, tokens_before, runs_before = _prior_state(examples_path, ledger_path)
     kept_before = len(kept_ids)
     rejected = dict.fromkeys(REJECT_REASONS, 0)
     inputs: list[dict] = []
-    state: dict = {"kept": 0, "skipped_done": 0, "runs": 0, "tokens": 0, "stopped": None}
+    state: dict = {"kept": 0, "kept_trimmed": 0, "skipped_done": 0, "runs": 0, "tokens": 0}
+    state["stopped"] = None
     state["error"] = None
     schemas: dict[str, list[dict]] = {}
 
@@ -381,7 +470,7 @@ def capture_trajectories(
             result = run_question(
                 q.question,
                 settings=settings,
-                model=model,
+                model=model_factory(),
                 tools_factory=_keeping_store(tools_factory, stores),
                 today=today,
                 mode="verify",
@@ -410,6 +499,14 @@ def capture_trajectories(
                 note(q, qid, refusal[0], ledger, refusal[1])
                 continue
             assert result.messages is not None and result.final is not None  # checked above
+            messages = dict(result.messages)
+            trimmed = _trimmed(result.final)
+            checked = checked_answer_messages(messages["answer"], result.final)
+            if checked is None:
+                detail = "the final_result call does not match the checked answer"
+                note(q, qid, "answer_mismatch", ledger, detail)
+                continue
+            messages["answer"] = checked[0]
             lineage_base = {
                 "row": qid,
                 "source": KIND,
@@ -420,10 +517,12 @@ def capture_trajectories(
                 "sources": licence.sources(),
                 "licenses": sorted({str(x) for x in licence.article_licenses}),
             }
+            if trimmed:
+                lineage_base["trimmed"] = trimmed
             records = [
                 {
                     "kind": KIND,
-                    "messages": result.messages[step],
+                    "messages": messages[step],
                     "tools": tools_of(step),
                     "lineage": {**lineage_base, "step": step},
                 }
@@ -436,10 +535,12 @@ def capture_trajectories(
             os.fsync(out.fileno())
             note(q, qid, "kept", ledger)
             state["kept"] += 1
+            state["kept_trimmed"] += 1 if trimmed else 0
 
     def finish() -> str:
         counts = {
             "kept": state["kept"],
+            "kept_trimmed": state["kept_trimmed"],
             "kept_before": kept_before,
             "skipped_done": state["skipped_done"],
             "runs": state["runs"],
@@ -456,6 +557,7 @@ def capture_trajectories(
             "lookup_subsets": dict(sorted(lookup_subsets.items())),
             "verification_ids": sorted(str(e.get("id")) for e in verification),
             "today": today.isoformat(),
+            "answer_policy": "checked_answer",
         }
         _keep_old_manifest(manifest_path)
         return write_manifest(
@@ -486,8 +588,9 @@ def capture_trajectories(
         raise
     digest = finish()
     log.info(
-        "tool_use: kept %d (%d before), rejected %s, %d tokens, stopped %s",
+        "tool_use: kept %d (%d trimmed, %d before), rejected %s, %d tokens, stopped %s",
         state["kept"],
+        state["kept_trimmed"],
         kept_before,
         rejected,
         state["tokens"],
@@ -495,6 +598,7 @@ def capture_trajectories(
     )
     return {
         "kept": state["kept"],
+        "kept_trimmed": state["kept_trimmed"],
         "kept_before": kept_before,
         "skipped_done": state["skipped_done"],
         "runs": state["runs"],

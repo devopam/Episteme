@@ -2025,7 +2025,7 @@ folder = download(s.raw_root, settings=s)
 build_examples(folder, Path("D:/episteme/sft_r1/stage_b/medquad"), 3000, seed=1)
 ```
 
-**5. Capture the `tool_use` trajectories.** The teacher runs as the agent model of the harness, on the laptop, against `episteme`. Set `EPISTEME_HARNESS_DISABLE_THINKING=0` for DeepSeek during this step only. Load the kept `tool_question` examples of step 3 as questions. The capture drops questions too close to the verification set, and runs that fail a harness check or the licence check.
+**5. Capture the `tool_use` trajectories.** The teacher runs as the agent model of the harness, on the laptop, against `episteme`. Set `EPISTEME_HARNESS_DISABLE_THINKING=0` for DeepSeek during this step only. Load the kept `tool_question` examples of step 3 as questions. The capture drops questions too close to the verification set, and runs that fail a harness check or the licence check. When `finalize` removed statements, gaps or background items, the capture keeps the checked answer: the removed items go from the `final_result` call, without the "a statement was removed" gap note. A run with no statement left is dropped. `lineage.trimmed` and the manifest count `kept_trimmed` show these runs. A run whose last answer turn does not hold exactly one `final_result` call, or whose call does not match the checked answer, is dropped as `answer_mismatch`. Run the sample into its own folder: a re-run skips every question that has a `paid` line in the folder.
 
 ```python
 from datetime import date
@@ -2040,10 +2040,12 @@ lines = Path("D:/episteme/sft_r1/stage_b/tool_question/examples.jsonl").read_tex
 questions = [ToolQuestion(**json.loads(x)["example"]) for x in lines.splitlines() if x.strip()]
 db = ReaderDB(reader_conninfo(s), s.passage_statement_timeout_s)
 capture_trajectories(questions, Path("D:/episteme/sft_r1/stage_b/tool_use"), settings=s,
-                     model=build_teacher_model(s),
+                     model_factory=lambda: build_teacher_model(s),
                      tools_factory=reader_tools_factory(db, s, date.today(), None),
                      verification=verification, budget_tokens=<tokens>, today=date.today())
 ```
+
+`model_factory` builds a new teacher model for each question: each run has its own event loop, and a model used for a second run fails with "Event loop is closed" (status `error`).
 
 `tool_use` records are training records already. One question gives two records (plan and answer), so 1,000 questions give up to 2,000 records.
 
