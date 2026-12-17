@@ -14,8 +14,7 @@ Rejection reasons, in the order they are checked:
 - ``too_close``: the question names a verification-set substance, or a descriptor UI of
   a verification entry of its kind (``too_close``). No request is sent.
 - ``status_limit``, ``status_error``: the run ended at a limit or with an error.
-- ``statements_removed``: ``finalize`` removed statements and none is left, or the
-  captured ``final_result`` call does not match the checked answer (see Checked answer).
+- ``statements_removed``: ``finalize`` removed statements and none is left.
 - ``gaps_missing``: ``finalize`` added a tool gap note the model left out (``gaps_added``
   without ``REMOVED_GAP``). The captured answer holds the model's answer without it, so it
   would teach the omission.
@@ -29,14 +28,21 @@ Rejection reasons, in the order they are checked:
   carry no source and are not checked.
 - ``no_supported_answer_without_gap``: status ``no_supported_answer`` and no gap of the
   model's own (``FinalAnswer.model_gaps``).
+- ``answer_mismatch``: the last assistant turn of the ``answer`` step does not hold
+  exactly one ``final_result`` call, or its items are not the items ``finalize`` checked
+  (see Checked answer). A capture bug or an odd teacher turn, not answer quality.
 
 Checked answer: when ``finalize`` removed statements, gaps or background items (this
 includes a run whose last allowed attempt still failed the checks), the arguments of the
-last ``final_result`` call of the ``answer`` step are rewritten to the checked answer: the
-removed items go, ``status`` is the status of ``finalize``, and the other items keep the
-model's own text and cites. ``REMOVED_GAP`` is not added: the record teaches the answer
-without the failing statements, not the note about them. ``lineage.trimmed`` counts the
-removed items (absent when nothing was removed); the manifest counts ``kept_trimmed``.
+``final_result`` call of the last assistant turn of the ``answer`` step are rewritten to
+the checked answer: the removed items go, ``status`` is the status of ``finalize``, and
+the other items keep the model's own text and cites (compact JSON, as the teacher writes
+it). The status is also rewritten when only it differs. ``finalize`` does not add its
+``REMOVED_GAP`` note here: the record teaches the answer without the failing statements,
+not the note about them (a note the model wrote itself stays). Every kept run is
+checked: the kept items must be exactly the items of ``finalize``, else
+``answer_mismatch``. ``lineage.trimmed`` counts the removed items (absent when nothing
+was removed); the manifest counts ``kept_trimmed``.
 
 Ledger and restart (as ``generate_batch``): ``requests.jsonl`` and ``examples.jsonl``
 are append-only. After each run a ``paid`` line with the question id and its input and
@@ -99,6 +105,7 @@ REJECT_REASONS: tuple[str, ...] = (
     "gaps_missing",
     "licence",
     "no_supported_answer_without_gap",
+    "answer_mismatch",
 )
 
 
@@ -296,47 +303,61 @@ def _trimmed(final: FinalAnswer) -> dict[str, int]:
     return counts if any(counts.values()) else {}
 
 
-def checked_answer_messages(messages: list[dict], final: FinalAnswer) -> list[dict] | None:
-    """``messages`` (the ``answer`` step) with the arguments of the last ``final_result``
-    call rewritten to the checked answer (module docstring). The input is not changed.
-    None when the call is missing, its arguments do not parse, or its item counts do not
-    match ``final`` (the indexes of ``finalize`` would point at other items)."""
+def checked_answer_messages(
+    messages: list[dict], final: FinalAnswer
+) -> tuple[list[dict], bool] | None:
+    """``messages`` (the ``answer`` step) with the arguments of the ``final_result`` call
+    rewritten to the checked answer (module docstring), and whether they changed. The
+    input is not changed. None when the last assistant turn does not hold exactly one
+    ``final_result`` call (pydantic-ai takes the first valid call; ``finalize`` saw only
+    that one), when its arguments do not parse, or when the kept items are not exactly
+    the items of ``final`` (statement texts, the model's own gaps, background)."""
     out = json.loads(json.dumps(messages))
-    call = None
-    for m in reversed(out):
-        if m.get("role") != "assistant":
-            continue
-        calls = [c for c in m.get("tool_calls") or [] if c["function"]["name"] == OUTPUT_TOOL]
-        if calls:
-            call = calls[-1]
-            break
-    if call is None:
+    turns = [m for m in out if m.get("role") == "assistant"]
+    if not turns:
         return None
+    calls = [c for c in turns[-1].get("tool_calls") or [] if c["function"]["name"] == OUTPUT_TOOL]
+    if len(calls) != 1:
+        return None
+    call = calls[0]
     try:
         args = json.loads(call["function"]["arguments"])
     except (TypeError, ValueError):
         return None
     if not isinstance(args, dict):
         return None
-    statements = list(args.get("statements") or [])
-    gaps = list(args.get("gaps") or [])
-    background = list(args.get("background") or [])
-    if len(statements) != len(final.statements) + len(final.removed):
-        return None
-    if len(background) != len(final.background) + len(final.background_removed):
-        return None
     drop_s = {r["index"] for r in final.removed}
     drop_g = {r["index"] for r in final.gaps_removed}
     drop_b = {r["index"] for r in final.background_removed}
-    if any(i > len(gaps) for i in drop_g):
+    raw = {k: args.get(k) or [] for k in ("statements", "gaps", "background")}
+    if not all(isinstance(v, list) for v in raw.values()):
         return None
-    args["statements"] = [x for i, x in enumerate(statements, start=1) if i not in drop_s]
-    args["gaps"] = [x for i, x in enumerate(gaps, start=1) if i not in drop_g]
+    for key, drop in (("statements", drop_s), ("gaps", drop_g), ("background", drop_b)):
+        if any(not 1 <= i <= len(raw[key]) for i in drop):
+            return None  # an index of finalize that is not in this call
+    statements = [x for i, x in enumerate(raw["statements"], 1) if i not in drop_s]
+    gaps = [x for i, x in enumerate(raw["gaps"], 1) if i not in drop_g]
+    background = [x for i, x in enumerate(raw["background"], 1) if i not in drop_b]
+    try:
+        texts = [x["text"] for x in statements]
+    except (TypeError, KeyError):
+        return None
+    own = final.gaps[: len(final.gaps) - len(final.gaps_added)]
+    if texts != [x["text"] for x in final.statements] or gaps != own:
+        return None
+    if background != final.background:
+        return None
+    changed = bool(drop_s or drop_g or drop_b) or args.get("status") != final.status
+    if not changed:
+        return out, False
+    args["statements"] = statements
+    args["gaps"] = gaps
     if "background" in args or background:
-        args["background"] = [x for i, x in enumerate(background, start=1) if i not in drop_b]
+        args["background"] = background
     args["status"] = final.status
-    call["function"]["arguments"] = json.dumps(args, ensure_ascii=False)
-    return out
+    # Compact, as the raw arguments of the teacher.
+    call["function"]["arguments"] = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+    return out, True
 
 
 def _status_tokens(result: RunResult) -> tuple[int, int]:
@@ -480,13 +501,12 @@ def capture_trajectories(
             assert result.messages is not None and result.final is not None  # checked above
             messages = dict(result.messages)
             trimmed = _trimmed(result.final)
-            if trimmed:
-                answer = checked_answer_messages(messages["answer"], result.final)
-                if answer is None:
-                    detail = "the final_result call does not match the checked answer"
-                    note(q, qid, "statements_removed", ledger, detail)
-                    continue
-                messages["answer"] = answer
+            checked = checked_answer_messages(messages["answer"], result.final)
+            if checked is None:
+                detail = "the final_result call does not match the checked answer"
+                note(q, qid, "answer_mismatch", ledger, detail)
+                continue
+            messages["answer"] = checked[0]
             lineage_base = {
                 "row": qid,
                 "source": KIND,
@@ -537,6 +557,7 @@ def capture_trajectories(
             "lookup_subsets": dict(sorted(lookup_subsets.items())),
             "verification_ids": sorted(str(e.get("id")) for e in verification),
             "today": today.isoformat(),
+            "answer_policy": "checked_answer",
         }
         _keep_old_manifest(manifest_path)
         return write_manifest(

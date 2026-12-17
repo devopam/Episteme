@@ -436,16 +436,21 @@ def _answer_messages(args):
     ]
 
 
-def _checked(statements, removed, gaps_removed=(), background=(), background_removed=()):
+def _checked(statements, removed=(), gaps=(), gaps_removed=(), background=(), bg_removed=()):
+    """A FinalAnswer as finalize builds it: ``gaps`` are the model's own kept gaps."""
     return FinalAnswer(
         statements=[{"text": t} for t in statements],
         removed=[{"index": i} for i in removed],
-        gaps=[],
+        gaps=list(gaps),
         status="answered" if statements else "no_supported_answer",
         gaps_removed=[{"index": i} for i in gaps_removed],
         background=list(background),
-        background_removed=[{"index": i} for i in background_removed],
+        background_removed=[{"index": i} for i in bg_removed],
     )
+
+
+def _args_of(messages):
+    return json.loads(messages[-1]["tool_calls"][0]["function"]["arguments"])
 
 
 def test_checked_answer_messages_drops_indexed_items():
@@ -456,22 +461,155 @@ def test_checked_answer_messages_drops_indexed_items():
         "background": ["k1", "k2"],
     }
     msgs = _answer_messages(args)
-    final = _checked(["a"], [2], gaps_removed=[1], background=["k2"], background_removed=[1])
-    out = checked_answer_messages(msgs, final)
-    got = json.loads(out[-1]["tool_calls"][0]["function"]["arguments"])
-    assert got == {
+    final = _checked(["a"], [2], gaps=["g2"], gaps_removed=[1], background=["k2"], bg_removed=[1])
+    out, changed = checked_answer_messages(msgs, final)
+    assert changed is True
+    assert _args_of(out) == {
         "statements": [{"text": "a", "cites": ["x"]}],
         "gaps": ["g2"],
         "status": "answered",
         "background": ["k2"],
     }
-    assert json.loads(msgs[-1]["tool_calls"][0]["function"]["arguments"]) == args  # unchanged
+    assert ", " not in out[-1]["tool_calls"][0]["function"]["arguments"]  # compact JSON
+    assert _args_of(msgs) == args  # the input is not changed
 
 
-def test_checked_answer_messages_refuses_a_count_mismatch():
+def test_checked_answer_messages_keeps_a_clean_call_unchanged():
     args = {"statements": [{"text": "a", "cites": ["x"]}], "gaps": [], "status": "answered"}
-    assert checked_answer_messages(_answer_messages(args), _checked(["a"], [2])) is None
-    assert checked_answer_messages([{"role": "user", "content": "q"}], _checked([], [1])) is None
+    msgs = _answer_messages(args)
+    out, changed = checked_answer_messages(msgs, _checked(["a"]))
+    assert changed is False and out == msgs
+
+
+def test_checked_answer_messages_rewrites_a_status_that_differs():
+    args = {
+        "statements": [{"text": "a", "cites": ["x"]}],
+        "gaps": ["g"],
+        "status": "no_supported_answer",
+    }
+    out, changed = checked_answer_messages(_answer_messages(args), _checked(["a"], gaps=["g"]))
+    assert changed is True and _args_of(out)["status"] == "answered"
+
+
+@pytest.mark.parametrize(
+    "args, final",
+    [
+        # counts that do not match
+        (
+            {"statements": [{"text": "a", "cites": ["x"]}], "gaps": [], "status": "answered"},
+            _checked(["a"], [2]),
+        ),
+        # same count, other text (another call than the one finalize saw)
+        (
+            {"statements": [{"text": "b", "cites": ["x"]}], "gaps": [], "status": "answered"},
+            _checked(["a"]),
+        ),
+        # the kept gaps are not the model's own gaps of finalize
+        (
+            {
+                "statements": [{"text": "a", "cites": ["x"]}],
+                "gaps": ["g1", "g2"],
+                "status": "answered",
+            },
+            _checked(["a"], gaps=[], gaps_removed=[1]),
+        ),
+        # background that does not match
+        (
+            {"statements": [], "gaps": ["g"], "status": "no_supported_answer", "background": ["k"]},
+            _checked([], gaps=["g"]),
+        ),
+        # a statement without text
+        ({"statements": [{"cites": ["x"]}], "gaps": [], "status": "answered"}, _checked(["a"])),
+    ],
+)
+def test_checked_answer_messages_refuses_a_mismatch(args, final):
+    assert checked_answer_messages(_answer_messages(args), final) is None
+
+
+def test_checked_answer_messages_refuses_a_bad_call():
+    final = _checked(["a"])
+    assert checked_answer_messages([{"role": "user", "content": "q"}], final) is None
+    msgs = _answer_messages({})
+    msgs[-1]["tool_calls"][0]["function"]["arguments"] = "{not json"
+    assert checked_answer_messages(msgs, final) is None
+    msgs[-1]["tool_calls"][0]["function"]["arguments"] = "[1, 2]"
+    assert checked_answer_messages(msgs, final) is None
+    two = _answer_messages(
+        {"statements": [{"text": "a", "cites": ["x"]}], "gaps": [], "status": "answered"}
+    )
+    two[-1]["tool_calls"].append(json.loads(json.dumps(two[-1]["tool_calls"][0])))
+    assert checked_answer_messages(two, final) is None  # two final_result calls
+
+
+def test_capture_drops_a_turn_with_two_final_calls(tmp_path):
+    # pydantic-ai takes the first valid call; the record must not hold the other one.
+    first = {"statements": [GOOD, UNKNOWN], "gaps": [], "status": "answered"}
+    second = {"statements": [GOOD, GOOD], "gaps": [], "status": "answered"}
+
+    def two_calls(messages, info):
+        name = info.output_tools[0].name
+        return ModelResponse(parts=[ToolCallPart(name, first), ToolCallPart(name, second)])
+
+    turns = Turns(_clean_turns()[:3] + [two_calls])
+    out = _capture(tmp_path, _questions("Liver fat?"), turns)
+    assert out["kept"] == 0 and out["rejected"]["answer_mismatch"] == 1
+    assert _lines(tmp_path / "examples.jsonl") == []
+    ledger = _lines(tmp_path / "requests.jsonl")
+    assert [e.get("reason") for e in ledger if e["event"] == "outcome"] == ["answer_mismatch"]
+
+
+def test_capture_trims_after_a_refused_attempt(tmp_path):
+    # qa_answer_retries=1: the first attempt is refused (retry prompt), the second is the
+    # last allowed one and is accepted while it still fails; finalize removes UNKNOWN.
+    bad = {"statements": [GOOD, UNKNOWN], "gaps": [], "status": "answered"}
+    turns = Turns(_clean_turns(bad) + [_final(**bad)])
+    out = _capture(
+        tmp_path, _questions("Liver fat?"), turns, settings=_settings(qa_answer_retries=1)
+    )
+    assert out["kept"] == 1 and out["kept_trimmed"] == 1
+    _plan, ans = _lines(tmp_path / "examples.jsonl")
+    finals = [
+        c
+        for m in ans["messages"]
+        if m["role"] == "assistant"
+        for c in m.get("tool_calls") or []
+        if c["function"]["name"] == "final_result"
+    ]
+    assert len(finals) == 1  # the refused attempt is gone
+    assert json.loads(finals[0]["function"]["arguments"])["statements"] == [GOOD]
+    assert "PMC9" not in json.dumps(ans["messages"])
+
+
+def test_capture_trims_a_background_item(tmp_path):
+    # A background item that holds an evidence id fails background_findings.
+    answer = {
+        "statements": [GOOD],
+        "gaps": [],
+        "status": "answered",
+        "background": ["Fatty liver is common.", "See pmcid:PMC1#2 for the trial."],
+    }
+    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns(answer)))
+    assert out["kept"] == 1 and out["kept_trimmed"] == 1
+    _plan, ans = _lines(tmp_path / "examples.jsonl")
+    assert _final_args(ans)["background"] == ["Fatty liver is common."]
+    assert ans["lineage"]["trimmed"] == {"statements": 0, "gaps": 0, "background": 1}
+
+
+def test_capture_removed_statement_does_not_hide_a_missing_tool_note(tmp_path):
+    answer = {"statements": [GOOD, UNKNOWN], "gaps": [], "status": "answered"}
+    out = _capture(
+        tmp_path,
+        _questions("Liver fat?"),
+        Turns(_clean_turns(answer)),
+        notes=["unmatched: steatosis"],
+    )
+    assert out["kept"] == 0 and out["rejected"]["gaps_missing"] == 1
+
+
+def test_capture_manifest_names_the_answer_policy(tmp_path):
+    _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns()))
+    manifest = json.loads((tmp_path / "manifest.json").read_text("utf-8"))
+    assert manifest["config"]["answer_policy"] == "checked_answer"
 
 
 def test_capture_drops_no_supported_answer_without_gap(tmp_path):
