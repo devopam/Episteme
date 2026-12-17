@@ -37,6 +37,11 @@ output tokens is written and forced to disk; then both records of a kept run in 
 write; then the ``outcome`` line. A re-run skips every question id with a ``paid`` line;
 the tokens and runs in the ledger count against the budget of the re-run.
 
+Model: ``model_factory`` builds the teacher model; it is called once per run. The
+harness drives each run in its own event loop (``asyncio.run``), and the HTTP client of
+a model is bound to the loop of its first request, so a model used for a second run
+fails with "Event loop is closed" (as ``verify``, one model per question).
+
 Budget: before a run, the capture stops (``stopped = "budget"``) when the tokens used
 (earlier runs included) plus the mean tokens of the runs so far would pass
 ``budget_tokens``. The first run of an empty ledger always goes.
@@ -49,7 +54,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -310,25 +315,26 @@ def capture_trajectories(
     out_dir: Path,
     *,
     settings: Any,
-    model: Any,
+    model_factory: Callable[[], Any],
     tools_factory: ToolsFactory,
     verification: list[dict],
     budget_tokens: int,
     today: date,
 ) -> dict:
-    """Run each question through the harness with the teacher ``model`` and keep the runs
-    that pass the rules (module docstring). Appends records to ``out_dir/examples.jsonl``,
-    every run to ``out_dir/requests.jsonl`` and writes ``out_dir/manifest.json`` (kind
-    ``batch``); the manifest of an earlier capture is kept as ``manifest.run-<k>.json``.
-    ``stopped`` is None when the questions run out, ``budget`` at the budget rule,
-    ``error`` when an exception ends the capture (the manifest is written, then the
-    exception propagates)."""
+    """Run each question through the harness with a teacher model from ``model_factory``
+    (a new one per run) and keep the runs that pass the rules (module docstring).
+    Appends records to ``out_dir/examples.jsonl``, every run to ``out_dir/requests.jsonl``
+    and writes ``out_dir/manifest.json`` (kind ``batch``); the manifest of an earlier
+    capture is kept as ``manifest.run-<k>.json``. ``stopped`` is None when the questions
+    run out, ``budget`` at the budget rule, ``error`` when an exception ends the capture
+    (the manifest is written, then the exception propagates)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     examples_path = out_dir / "examples.jsonl"
     ledger_path = out_dir / LEDGER_NAME
     manifest_path = out_dir / "manifest.json"
-    teacher = getattr(model, "model_name", None) or type(model).__name__
+    probe = model_factory()  # no request: only the name for the manifest and lineage
+    teacher = getattr(probe, "model_name", None) or type(probe).__name__
     lookup_subsets = dict(LOOKUP_SOURCE_SUBSETS)
 
     kept_ids, paid_ids, tokens_before, runs_before = _prior_state(examples_path, ledger_path)
@@ -381,7 +387,7 @@ def capture_trajectories(
             result = run_question(
                 q.question,
                 settings=settings,
-                model=model,
+                model=model_factory(),
                 tools_factory=_keeping_store(tools_factory, stores),
                 today=today,
                 mode="verify",

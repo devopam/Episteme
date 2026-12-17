@@ -2040,10 +2040,12 @@ lines = Path("D:/episteme/sft_r1/stage_b/tool_question/examples.jsonl").read_tex
 questions = [ToolQuestion(**json.loads(x)["example"]) for x in lines.splitlines() if x.strip()]
 db = ReaderDB(reader_conninfo(s), s.passage_statement_timeout_s)
 capture_trajectories(questions, Path("D:/episteme/sft_r1/stage_b/tool_use"), settings=s,
-                     model=build_teacher_model(s),
+                     model_factory=lambda: build_teacher_model(s),
                      tools_factory=reader_tools_factory(db, s, date.today(), None),
                      verification=verification, budget_tokens=<tokens>, today=date.today())
 ```
+
+`model_factory` builds a new teacher model for each question: each run has its own event loop, and a model used for a second run fails with "Event loop is closed" (status `error`).
 
 `tool_use` records are training records already. One question gives two records (plan and answer), so 1,000 questions give up to 2,000 records.
 

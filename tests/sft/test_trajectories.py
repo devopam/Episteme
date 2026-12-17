@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 from datetime import date
@@ -210,7 +211,7 @@ def _capture(
         questions,
         tmp_path,
         settings=settings,
-        model=turns.model(),
+        model_factory=turns.model,
         tools_factory=_factory(settings, source, license, rows, notes),
         verification=VERIFICATION,
         budget_tokens=budget,
@@ -282,6 +283,42 @@ def test_capture_keeps_clean_run(tmp_path):
     assert manifest["kind"] == "batch" and manifest["teacher"] == "teacher-x"
     assert manifest["budget_used"] == paid[0]["tokens"] > 0
     assert manifest["counts"]["kept"] == 1
+
+
+def test_capture_builds_a_model_per_run(tmp_path):
+    # A real model's HTTP client is bound to the event loop of its first request; each
+    # run has its own loop, so a model used for a second run fails ("Event loop is
+    # closed"). This model fails in the same way when it sees a second loop.
+    turns = Turns(_clean_turns(), _clean_turns())
+    built = []
+
+    def factory():
+        loops = []  # loop objects, not ids: a closed loop's id can be reused
+
+        async def call(messages, info):  # async: a sync function runs in a thread
+            loop = asyncio.get_running_loop()
+            if loops and loops[0] is not loop:
+                raise RuntimeError("Event loop is closed")
+            loops.append(loop)
+            return turns(messages, info)
+
+        built.append(loops)
+        return FunctionModel(call, model_name="teacher-x")
+
+    settings = _settings()
+    qs = _questions("Does it reduce liver fat?", "Does it lower the HbA1c?")
+    out = capture_trajectories(
+        qs,
+        tmp_path,
+        settings=settings,
+        model_factory=factory,
+        tools_factory=_factory(settings, "pmc", "CC BY", None, None),
+        verification=VERIFICATION,
+        budget_tokens=10**9,
+        today=TODAY,
+    )
+    assert out["kept"] == 2 and out["rejected"]["status_error"] == 0
+    assert sum(1 for loops in built if loops) == 2  # one model per run (plus the name probe)
 
 
 DRUG_PLAN = {"subquestions": [{"text": "x", "kind": "drug_fact", "tools": ["resolve_entity"]}]}
