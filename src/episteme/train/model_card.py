@@ -21,14 +21,14 @@ REQUIRED = (
 )
 
 
-def default_card(base_model: str) -> dict:
+def default_card(base_model: str, teacher_model: str) -> dict:
     """The fixed fields of a round 1 card; the caller adds the slice hash,
-    licence classes and scores."""
+    licence classes and scores. ``teacher_model`` comes from ``Settings.teacher_model``."""
     return {
         "base_model": base_model,
         "base_licence": "apache-2.0",
         "datasets": [MEDQUAD_ATTRIBUTION],
-        "teacher": "deepseek-chat",
+        "teacher": teacher_model,
         "round": "r1",
         "data_repo": DATA_REPO,
     }
