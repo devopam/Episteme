@@ -467,9 +467,8 @@ def test_label_changes_maps_the_envelope():
     assert "one release only: r2" in store.gap_notes()
 
 
-def test_tool_result_capped_keeps_readable_text_and_drops_items():
-    # Texts are cut to the floor (qa_tool_text_floor_chars), not to nothing; then the
-    # last items go.
+def test_tool_result_capped_keeps_ids_and_notes():
+    # trials is not in FLOOR_TOOLS: its texts are cut to nothing first, its items stay.
     rows = [claim("x" * 3000, "v", f"K{i}", group=i + 1) for i in range(10)]
     rows.append(note("capped: 10 rows"))
     tools, store = _resolved(
@@ -477,14 +476,33 @@ def test_tool_result_capped_keeps_readable_text_and_drops_items():
     )
     out = tools.trials(1)
     assert len(json.dumps(out)) <= 1500
-    kept = [i["id"] for i in out["items"]]
-    assert 1 <= len(kept) < 10 and kept == [f"trials:K{i}" for i in range(len(kept))]
-    assert all(i["text"] == "x" * 400 + "..." for i in out["items"])
-    assert out["omitted"] == 10 - len(kept)
+    assert [i["id"] for i in out["items"]] == [f"trials:K{i}" for i in range(10)]
     assert "capped: 10 rows" in out["notes"]
-    assert f"capped: {len(kept)} of 10 items shown (result size)" in out["notes"]
-    # The store keeps the full text of every item.
-    assert store.get("trials:K9").text == "x" * 3000
+    # The store keeps the full text.
+    assert store.get("trials:K0").text == "x" * 3000
+
+
+def test_search_passages_capped_keeps_text_at_the_floor():
+    long = "Metformin lowered the liver fat in adults with steatosis. " * 30  # ~1,700 chars
+    articles = [
+        {
+            **ARTICLE,
+            "article_id": f"pmcid:PMC{i}",
+            "pmcid": f"PMC{i}",
+            "passages": [{**ARTICLE["passages"][0], "ord": i, "text": long}],
+        }
+        for i in range(10)
+    ]
+    tools, store = _tools(
+        service=FakeService(articles), qa_tool_result_chars=4000, qa_tool_text_floor_chars=400
+    )
+    tools.translate_question("q")
+    out = tools.search_passages(["D1"])
+    assert len(json.dumps(out)) <= 4000
+    texts = [p["text"] for item in out["items"] for p in item["passages"]]
+    assert texts and all(len(t) >= 400 for t in texts)
+    assert out["omitted"] == 10 - len(out["items"])
+    assert f"capped: {len(out['items'])} of 10 items shown (result size)" in store.gap_notes()
 
 
 def _passages(n, chars):
@@ -525,10 +543,22 @@ def test_compact_without_a_floor_cuts_texts_before_items():
 def test_compact_cuts_the_last_item_below_the_floor():
     from episteme.harness.qa.tools import compact
 
-    out, dropped = compact(_passages(3, 1800), 300, 400)
-    assert len(json.dumps(out)) <= 300
-    assert dropped == (1, 3) and out["items"][0]["id"] == "pmcid:PMC0"
-    assert len(out["items"][0]["passages"][0]["text"]) < 400
+    # 160 characters of text fit, 400 do not: the first item stays, cut below the floor.
+    out, dropped = compact(_passages(3, 1800), 600, 400)
+    assert len(json.dumps(out)) <= 600
+    assert dropped == (1, 3) and [i["id"] for i in out["items"]] == ["pmcid:PMC0"]
+    assert len(out["items"][0]["passages"][0]["text"]) == 160 + 3
+
+
+def test_compact_one_item_result_is_cut_without_a_drop_note():
+    from episteme.harness.qa.tools import compact
+
+    # It fits with the text cut to nothing; a drop note (about 45 more) would not fit.
+    result = {**_passages(1, 5000), "notes": ["n" * 200]}
+    out, dropped = compact(result, 400, 400)
+    assert dropped is None and "omitted" not in out
+    assert len(out["items"]) == 1 and out["notes"] == ["n" * 200]
+    assert len(json.dumps(out)) <= 400
 
 
 def test_compact_fits_texts_above_the_floor_without_dropping():

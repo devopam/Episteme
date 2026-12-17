@@ -42,6 +42,10 @@ _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # Text lengths tried, longest first, when a result is over the size cap.
 _TEXT_STEPS = (1000, 400, 160, 60, 0)
 _ELLIPSIS = "..."
+# Tools whose capped results keep texts at ``qa_tool_text_floor_chars`` (``compact``):
+# passages are the evidence and hold no other value. The other tools keep the old order
+# (texts cut to nothing first): their items keep a ``value``, and their order is no rank.
+FLOOR_TOOLS = frozenset({"search_passages"})
 
 
 class ToolRefused(Exception):
@@ -100,9 +104,11 @@ def compact(
 
     Texts and titles are cut first (``truncated``), but only down to ``floor``
     characters: a text cut to nothing gives the model an id it cannot read. Then items
-    are dropped from the end (the lowest ranked; ``omitted`` counts them, and the notes
+    are dropped from the end (last in result order; ``omitted`` counts them, and the notes
     get ``drop_note``). Only the last item left is cut below ``floor``, and dropped when
-    that is not enough. ``floor`` 0 cuts every text to nothing before any item goes.
+    that is not enough; a result of one item gets no drop note until it is dropped.
+    ``floor`` 0 (the tools outside ``FLOOR_TOOLS``) cuts every text to nothing before
+    any item goes.
     Notes are never cut, so a result with more notes than ``limit`` stays over it; a
     result with no ``items`` is never given one."""
 
@@ -140,14 +146,19 @@ def compact(
         trial = keep(items, out)
         if size(trial) <= limit:
             return trial, (len(items), total)
-    # One item left at the floor and still over: cut it further, then drop it.
+    # One item left at the floor and still over: cut it further, then drop it. A result
+    # of one item drops nothing until then, so it gets no drop note.
     first = result["items"][:1]
     for step in low:
-        trial = keep(_shorten(first, step), {**_shorten(result, step), "truncated": True})
+        base = {**_shorten(result, step), "truncated": True}
+        if total == 1:
+            if size(base) <= limit:
+                return base, None
+            continue
+        trial = keep(_shorten(first, step), base)
         if size(trial) <= limit:
             return trial, (1, total)
-    trial = keep([], out)
-    return trial, (0, total)
+    return keep([], out), (0, total)
 
 
 def drop_note(kept: int, total: int) -> str:
@@ -264,9 +275,8 @@ class QATools:
         else:
             full = {"tool": tool, **full}
             full["notes"] = [*(pre_notes or []), *full.get("notes", [])]
-        out, dropped = compact(
-            full, self._settings.qa_tool_result_chars, self._settings.qa_tool_text_floor_chars
-        )
+        floor = self._settings.qa_tool_text_floor_chars if tool in FLOOR_TOOLS else 0
+        out, dropped = compact(full, self._settings.qa_tool_result_chars, floor)
         if dropped is not None:
             full["notes"].append(drop_note(*dropped))
         for n in full["notes"]:

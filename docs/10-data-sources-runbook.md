@@ -3002,7 +3002,7 @@ All keys are read in `src/episteme/config.py`. Values are in `.env` or in the en
 | `EPISTEME_QA_MAX_DESCRIPTORS` | 3 | Most descriptor UIs in one search |
 | `EPISTEME_QA_MIN_ARTICLES` | 1 | A search with fewer articles gets a hint to drop descriptors |
 | `EPISTEME_QA_TOOL_RESULT_CHARS` | 6000 | Size cap of one tool result shown to the model |
-| `EPISTEME_QA_TOOL_TEXT_FLOOR_CHARS` | 400 | Shortest text or title of a capped tool result; below it, the last items are dropped instead |
+| `EPISTEME_QA_TOOL_TEXT_FLOOR_CHARS` | 400 | Shortest passage text or title of a capped `search_passages` result; below it, the last items are dropped instead |
 | `EPISTEME_QA_MAX_REQUESTS` | 12 | Model requests per question |
 | `EPISTEME_QA_QUESTION_TIME_S` | 1200 | Wall clock per question |
 | `EPISTEME_QA_MAX_SUBQUESTIONS` | 4 | Sub-questions in the plan |
