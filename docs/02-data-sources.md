@@ -254,7 +254,7 @@ A Stage B `tool_draft` or `rule_check` example is built on lookup results, not o
 | `Provenance.source` | Class in `LOOKUP_SOURCE_SUBSETS` | Effect on a `tool_draft` or `rule_check` example |
 |---|---|---|
 | `substance` | `commercial` | Allowed |
-| `dailymed` | `pending` | Held (`licence_pending`). **Open (owner):** whether DailyMed facts may appear in tool examples (DailyMed text stays out of the corpus) |
+| `dailymed` | `commercial` | **Owner decision 2026-12-17:** DailyMed facts may appear in tool examples (US government work; in a `tool_use` record the label text is in the tool replies, which the student reads but is not trained to write). DailyMed text stays out of the corpus (`corpus_excluded_sources`). Run `python -m episteme.reference.api_settings sync` after the change |
 | `ema_epar` | `pending` | Held (`licence_pending`). `current_label`, `label_section_text` and `search_text` emit it (the EU labels, since 2026-11-17). **Open (owner):** whether EPAR facts may appear in tool examples |
 | `aact` | `commercial` | Allowed |
 | `fda_drugsfda` | `commercial` | Allowed |

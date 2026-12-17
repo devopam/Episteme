@@ -42,6 +42,10 @@ _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # Text lengths tried, longest first, when a result is over the size cap.
 _TEXT_STEPS = (1000, 400, 160, 60, 0)
 _ELLIPSIS = "..."
+# Tools whose capped results keep texts at ``qa_tool_text_floor_chars`` (``compact``):
+# passages are the evidence and hold no other value. The other tools keep the old order
+# (texts cut to nothing first): their items keep a ``value``, and their order is no rank.
+FLOOR_TOOLS = frozenset({"search_passages"})
 
 
 class ToolRefused(Exception):
@@ -92,11 +96,19 @@ def _is_key(value: str) -> bool:
     return value.isascii() and value.isdecimal()
 
 
-def compact(result: dict[str, Any], limit: int) -> tuple[dict[str, Any], tuple[int, int] | None]:
+def compact(
+    result: dict[str, Any], limit: int, floor: int = 0
+) -> tuple[dict[str, Any], tuple[int, int] | None]:
     """``result`` within ``limit`` characters of JSON (ASCII escapes), and ``(kept,
-    total)`` when items were dropped, else None. Texts and titles are cut first
-    (``truncated``), then items are dropped from the end (``omitted`` counts them, and
-    the notes get ``drop_note``).
+    total)`` when items were dropped, else None.
+
+    Texts and titles are cut first (``truncated``), but only down to ``floor``
+    characters: a text cut to nothing gives the model an id it cannot read. Then items
+    are dropped from the end (last in result order; ``omitted`` counts them, and the notes
+    get ``drop_note``). Only the last item left is cut below ``floor``, and dropped when
+    that is not enough; a result of one item gets no drop note until it is dropped.
+    ``floor`` 0 (the tools outside ``FLOOR_TOOLS``) cuts every text to nothing before
+    any item goes.
     Notes are never cut, so a result with more notes than ``limit`` stays over it; a
     result with no ``items`` is never given one."""
 
@@ -105,25 +117,48 @@ def compact(result: dict[str, Any], limit: int) -> tuple[dict[str, Any], tuple[i
 
     if size(result) <= limit:
         return result, None
+    high = sorted({s for s in _TEXT_STEPS if s > floor} | {floor}, reverse=True)
+    low = [s for s in _TEXT_STEPS if s < floor]
     out = result
-    for step in _TEXT_STEPS:
+    for step in high:
         out = _shorten(result, step)
         out["truncated"] = True
         if size(out) <= limit:
             return out, None
     if not out.get("items"):
+        for step in low:
+            out = _shorten(result, step)
+            out["truncated"] = True
+            if size(out) <= limit:
+                break
         return out, None
-    items = list(out["items"])
-    total = len(items)
+    total = len(out["items"])
     notes = list(out.get("notes") or [])
-    trial = out
-    while items:
-        items.pop()
+
+    def keep(items: list[Any], base: dict[str, Any]) -> dict[str, Any]:
         note = drop_note(len(items), total)
-        trial = {**out, "items": items, "omitted": total - len(items), "notes": [*notes, note]}
+        return {**base, "items": items, "omitted": total - len(items), "notes": [*notes, note]}
+
+    items = list(out["items"])
+    trial = out
+    while len(items) > 1:
+        items.pop()
+        trial = keep(items, out)
         if size(trial) <= limit:
-            break
-    return trial, (len(items), total)
+            return trial, (len(items), total)
+    # One item left at the floor and still over: cut it further, then drop it. A result
+    # of one item drops nothing until then, so it gets no drop note.
+    first = result["items"][:1]
+    for step in low:
+        base = {**_shorten(result, step), "truncated": True}
+        if total == 1:
+            if size(base) <= limit:
+                return base, None
+            continue
+        trial = keep(_shorten(first, step), base)
+        if size(trial) <= limit:
+            return trial, (1, total)
+    return keep([], out), (0, total)
 
 
 def drop_note(kept: int, total: int) -> str:
@@ -240,7 +275,8 @@ class QATools:
         else:
             full = {"tool": tool, **full}
             full["notes"] = [*(pre_notes or []), *full.get("notes", [])]
-        out, dropped = compact(full, self._settings.qa_tool_result_chars)
+        floor = self._settings.qa_tool_text_floor_chars if tool in FLOOR_TOOLS else 0
+        out, dropped = compact(full, self._settings.qa_tool_result_chars, floor)
         if dropped is not None:
             full["notes"].append(drop_note(*dropped))
         for n in full["notes"]:

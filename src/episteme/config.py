@@ -190,6 +190,8 @@ DEFAULT_HARNESS_MODEL = "qwen3-4b"
 DEFAULT_QA_MAX_DESCRIPTORS = 3
 DEFAULT_QA_MIN_ARTICLES = 1
 DEFAULT_QA_TOOL_RESULT_CHARS = 6000
+# Shortest text or title a capped tool result keeps before it drops items (tools.compact).
+DEFAULT_QA_TOOL_TEXT_FLOOR_CHARS = 400
 DEFAULT_QA_MAX_REQUESTS = 12
 DEFAULT_QA_QUESTION_TIME_S = 1200
 DEFAULT_QA_MAX_SUBQUESTIONS = 4
@@ -381,12 +383,14 @@ CORPUS_EXCLUDED_SOURCES: tuple[str, ...] = ("dailymed", "ema_epar")
 # Licence class (subset) of each lookup source whose facts may ground a Stage B tool
 # or rule-check example, keyed by ``Provenance.source``. ``commercial`` = "use freely";
 # ``pending`` = an open owner question (FAERS: rights to the MedDRA reaction terms;
-# DailyMed and EPAR: whether their looked-up facts may appear in examples). A source not
+# EPAR: whether its looked-up facts may appear in examples). DailyMed: owner decision
+# 2026-12-17, its facts may appear in tool examples (US government work); its text stays
+# out of the training corpus (CORPUS_EXCLUDED_SOURCES). A source not
 # listed is refused. TODO: keep in step with docs/02-data-sources.md sections 2.2.1 and 2.7; there
 # is no licence registry for lookup sources in code yet.
 LOOKUP_SOURCE_SUBSETS: dict[str, str] = {
     "substance": "commercial",
-    "dailymed": "pending",
+    "dailymed": "commercial",
     "ema_epar": "pending",
     "aact": "commercial",
     "fda_drugsfda": "commercial",
@@ -868,6 +872,7 @@ class Settings:
     qa_max_descriptors: int = DEFAULT_QA_MAX_DESCRIPTORS
     qa_min_articles: int = DEFAULT_QA_MIN_ARTICLES
     qa_tool_result_chars: int = DEFAULT_QA_TOOL_RESULT_CHARS
+    qa_tool_text_floor_chars: int = DEFAULT_QA_TOOL_TEXT_FLOOR_CHARS
     qa_max_requests: int = DEFAULT_QA_MAX_REQUESTS
     qa_question_time_s: int = DEFAULT_QA_QUESTION_TIME_S
     qa_max_subquestions: int = DEFAULT_QA_MAX_SUBQUESTIONS
@@ -1262,6 +1267,9 @@ def get_settings() -> Settings:
         ),
         qa_tool_result_chars=_get_positive_int_or_default(
             "EPISTEME_QA_TOOL_RESULT_CHARS", DEFAULT_QA_TOOL_RESULT_CHARS
+        ),
+        qa_tool_text_floor_chars=_get_positive_int_or_default(
+            "EPISTEME_QA_TOOL_TEXT_FLOOR_CHARS", DEFAULT_QA_TOOL_TEXT_FLOOR_CHARS
         ),
         qa_max_requests=_get_positive_int_or_default(
             "EPISTEME_QA_MAX_REQUESTS", DEFAULT_QA_MAX_REQUESTS

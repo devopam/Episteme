@@ -281,6 +281,7 @@ QA_DEFAULTS = {
     "qa_max_descriptors": 3,
     "qa_min_articles": 1,
     "qa_tool_result_chars": 6000,
+    "qa_tool_text_floor_chars": 400,
     "qa_max_requests": 12,
     "qa_question_time_s": 1200,
     "qa_max_subquestions": 4,
@@ -294,6 +295,7 @@ QA_ENV = {
     "qa_max_descriptors": "EPISTEME_QA_MAX_DESCRIPTORS",
     "qa_min_articles": "EPISTEME_QA_MIN_ARTICLES",
     "qa_tool_result_chars": "EPISTEME_QA_TOOL_RESULT_CHARS",
+    "qa_tool_text_floor_chars": "EPISTEME_QA_TOOL_TEXT_FLOOR_CHARS",
     "qa_max_requests": "EPISTEME_QA_MAX_REQUESTS",
     "qa_question_time_s": "EPISTEME_QA_QUESTION_TIME_S",
     "qa_max_subquestions": "EPISTEME_QA_MAX_SUBQUESTIONS",
@@ -325,6 +327,7 @@ def test_qa_settings_env_overrides(clean_settings, tmp_path):
         "EPISTEME_QA_MAX_DESCRIPTORS": "5",
         "EPISTEME_QA_MIN_ARTICLES": "2",
         "EPISTEME_QA_TOOL_RESULT_CHARS": "100",
+        "EPISTEME_QA_TOOL_TEXT_FLOOR_CHARS": "250",
         "EPISTEME_QA_MAX_REQUESTS": "7",
         "EPISTEME_QA_QUESTION_TIME_S": "30",
         "EPISTEME_QA_MAX_SUBQUESTIONS": "2",
@@ -341,6 +344,7 @@ def test_qa_settings_env_overrides(clean_settings, tmp_path):
     assert (s.qa_max_descriptors, s.qa_min_articles, s.qa_tool_result_chars) == (5, 2, 100)
     assert (s.qa_max_requests, s.qa_question_time_s, s.qa_max_subquestions) == (7, 30, 2)
     assert (s.qa_max_hops, s.qa_answer_retries, s.qa_support_min_overlap) == (9, 0, 1.0)
+    assert s.qa_tool_text_floor_chars == 250
     assert s.qa_hmac_key == "k-secret"
     assert "k-secret" not in repr(s)
     assert s.qa_trace_dir == tmp_path / "tr"
