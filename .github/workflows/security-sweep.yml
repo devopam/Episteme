@@ -3,9 +3,11 @@
 # alerts in one tracking issue (label `security-sweep`). The issue is created when alerts are
 # open, its body is replaced each week, and it is closed when none are left.
 # Code-scanning alerts are read with GITHUB_TOKEN (`security-events: read`). Dependabot alerts
-# cannot be read with GITHUB_TOKEN: they need the repo secret SECURITY_ALERTS_TOKEN, a
-# fine-grained token for this repo with "Dependabot alerts: read" only. Without it the issue
-# says so and the job fails, so the gap is visible. Never checks out or runs repository code.
+# cannot be read with GITHUB_TOKEN: they are read with a 1-hour token from the owner's GitHub
+# App (owner 2026-12-18; installed on this repo only, "Dependabot alerts: read" only). The App
+# ID is the repo variable DEPENDABOT_ALERT_APP_ID and its private key the repo secret
+# DEPENDABOT_ALERT_APP_PRIVATE_KEY. If the token cannot be made, the issue says so and the job
+# fails, so the gap is visible. Never checks out or runs repository code.
 name: security-sweep
 on:
   schedule:
@@ -20,10 +22,18 @@ jobs:
       issues: write
       security-events: read
     steps:
+      - name: Get a Dependabot-alerts token from the GitHub App
+        id: app
+        continue-on-error: true # a missing key is reported by the next step
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.DEPENDABOT_ALERT_APP_ID }}
+          private-key: ${{ secrets.DEPENDABOT_ALERT_APP_PRIVATE_KEY }}
+          permission-vulnerability-alerts: read
       - name: List open alerts and update the tracking issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ALERTS_TOKEN: ${{ secrets.SECURITY_ALERTS_TOKEN }}
+          ALERTS_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -50,7 +60,7 @@ jobs:
             echo
             if [ "$missing" -eq 1 ]; then
               echo "## Dependabot (not read)"
-              echo "The repo secret SECURITY_ALERTS_TOKEN is not set, so Dependabot alerts were not read."
+              echo "No token from the GitHub App (check DEPENDABOT_ALERT_APP_ID, DEPENDABOT_ALERT_APP_PRIVATE_KEY and the App install), so Dependabot alerts were not read."
             else
               echo "## Dependabot ($n_db open)"
               if [ "$n_db" -gt 0 ]; then
@@ -74,6 +84,6 @@ jobs:
           fi
           cat "$body" >> "$GITHUB_STEP_SUMMARY"
           if [ "$missing" -eq 1 ]; then
-            echo "::error::SECURITY_ALERTS_TOKEN is not set; Dependabot alerts were not read."
+            echo "::error::No GitHub App token; Dependabot alerts were not read."
             exit 1
           fi
