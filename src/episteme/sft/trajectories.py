@@ -22,7 +22,9 @@ Rejection reasons, in the order they are checked:
   returned (the tool replies are in the training messages). An article or passage item
   (from a literature tool, or with an article source such as ``pmc`` or ``pubmed``) is
   licensed per row: its provenance ``license`` must map to ``commercial`` by
-  ``subset_from_license``; a missing or empty licence fails. Any other item keeps the
+  ``subset_from_license``, or mark no rights (missing, empty or ``unknown``: owner
+  decision 2026-12-18; ``lineage.licenses`` keeps ``None`` and ``unknown`` so these runs
+  can be found). Any other marked licence fails. Any other item keeps the
   lookup rule: its source must be ``commercial`` in ``config.LOOKUP_SOURCE_SUBSETS``
   (``pending`` included in the refusal), and a missing source fails. MeSH term items
   carry no source and are not checked.
@@ -208,6 +210,24 @@ LITERATURE_TOOLS = frozenset({"search_passages", "literature_by_terms", "literat
 ARTICLE_SOURCES = frozenset({"pmc", "pubmed", "openalex", "bookshelf"})
 
 
+# Article licences that mark no rights: accepted with ``commercial`` (owner 2026-12-18).
+UNKNOWN_LICENCES = frozenset({"unknown"})
+
+
+def _licence_allowed(lic: Any) -> bool:
+    """True for an article licence that maps to ``commercial``, and for one that marks no
+    rights: missing, empty or ``unknown`` (owner 2026-12-18). Every other marked licence
+    (``CC BY-NC``, ``text_mining``, ``NLM`` and so on) is refused."""
+    if lic is None:
+        return True
+    if not isinstance(lic, str):
+        return False
+    text = lic.strip()
+    if not text or text.lower() in UNKNOWN_LICENCES:
+        return True
+    return subset_from_license(text) == "commercial"
+
+
 @dataclass
 class _Licence:
     """The provenance of a run, split by licence rule."""
@@ -222,15 +242,7 @@ class _Licence:
         return sorted(found)
 
     def refusal(self, lookup_subsets: dict[str, str]) -> str | None:
-        bad = sorted(
-            {
-                str(lic)
-                for lic in self.article_licenses
-                if not isinstance(lic, str)
-                or not lic.strip()
-                or subset_from_license(lic.strip()) != "commercial"
-            }
-        )
+        bad = sorted({str(lic) for lic in self.article_licenses if not _licence_allowed(lic)})
         if bad:
             return f"article licences not commercial: {bad}"
         if lookup_sources(self.lookup_row):
