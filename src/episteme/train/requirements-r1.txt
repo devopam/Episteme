@@ -13,6 +13,6 @@ transformers==5.17.0
 trl==1.15.0
 peft==0.22.0
 accelerate==1.16.0
-datasets==4.8.5
+datasets==5.0.1
 huggingface_hub==1.33.0
 torch==2.14.1
