@@ -51,7 +51,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Protocol
 
@@ -410,7 +410,7 @@ class QuestionService:
         encoder_factory: Callable[[], Any] = _default_encoder,
         model_revision: Callable[[], str] = _default_doc_revision,
         model_name: Callable[[], str] = _default_doc_model,
-        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
         scorer_factory: Callable[[], Any] = _default_scorer,
         clock: Callable[[], float] = time.monotonic,
         settings: Callable[[], Any] = config.get_settings,
@@ -975,7 +975,7 @@ class QuestionService:
     ) -> None:
         if self._log_dir is None:
             return  # no question log
-        ts = self._now().astimezone(timezone.utc)
+        ts = self._now().astimezone(UTC)
         record = {
             "event": event,
             "ts": ts.isoformat(),

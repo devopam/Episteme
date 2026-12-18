@@ -18,7 +18,7 @@ import os
 import re
 import shutil
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import formatdate
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -437,7 +437,7 @@ def _write(folder: Path, files: dict[str, bytes]) -> None:
 
 def _provenance(source_key: str, release: str) -> tuple[str, str]:
     """``(PROVENANCE.txt text, fetched_at)``."""
-    when = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    when = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     return f"source_key={source_key}\nrelease={release}\nfetched_at={when}\n", when
 
 

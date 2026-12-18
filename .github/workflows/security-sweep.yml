@@ -1,0 +1,79 @@
+# Weekly security sweep (owner decision 2026-12-18): report only, no fixes.
+# Every Monday after Dependabot's 06:00 UTC run, list the open code-scanning and Dependabot
+# alerts in one tracking issue (label `security-sweep`). The issue is created when alerts are
+# open, its body is replaced each week, and it is closed when none are left.
+# Code-scanning alerts are read with GITHUB_TOKEN (`security-events: read`). Dependabot alerts
+# cannot be read with GITHUB_TOKEN: they need the repo secret SECURITY_ALERTS_TOKEN, a
+# fine-grained token for this repo with "Dependabot alerts: read" only. Without it the issue
+# says so and the job fails, so the gap is visible. Never checks out or runs repository code.
+name: security-sweep
+on:
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      security-events: read
+    steps:
+      - name: List open alerts and update the tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALERTS_TOKEN: ${{ secrets.SECURITY_ALERTS_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          body=body.md
+          missing=0
+          cs=$(gh api "repos/$REPO/code-scanning/alerts?state=open&per_page=100" --paginate --jq \
+            '.[] | "| #\(.number) | \(.rule.security_severity_level // .rule.severity) | \(.rule.id) | `\(.most_recent_instance.location.path):\(.most_recent_instance.location.start_line)` |"')
+          if [ -n "$ALERTS_TOKEN" ]; then
+            db=$(GH_TOKEN="$ALERTS_TOKEN" gh api "repos/$REPO/dependabot/alerts?state=open&per_page=100" --paginate --jq \
+              '.[] | "| #\(.number) | \(.security_advisory.severity) | \(.dependency.package.name) | `\(.dependency.manifest_path)` | \(.security_vulnerability.first_patched_version.identifier // "none") |"')
+          else
+            db=""
+            missing=1
+          fi
+          n_cs=$(printf '%s' "$cs" | grep -c . || true)
+          n_db=$(printf '%s' "$db" | grep -c . || true)
+          {
+            echo "Weekly security sweep, $(date -u +%F). Report only: fix, or dismiss with a reason."
+            echo
+            echo "## Code scanning ($n_cs open)"
+            if [ "$n_cs" -gt 0 ]; then
+              echo "| Alert | Severity | Rule | Location |"; echo "|---|---|---|---|"; echo "$cs"
+            fi
+            echo
+            if [ "$missing" -eq 1 ]; then
+              echo "## Dependabot (not read)"
+              echo "The repo secret SECURITY_ALERTS_TOKEN is not set, so Dependabot alerts were not read."
+            else
+              echo "## Dependabot ($n_db open)"
+              if [ "$n_db" -gt 0 ]; then
+                echo "| Alert | Severity | Package | Manifest | Fixed in |"; echo "|---|---|---|---|---|"; echo "$db"
+              fi
+            fi
+          } > "$body"
+          gh label create security-sweep --repo "$REPO" --color B60205 \
+            --description "Weekly security sweep" --force >/dev/null
+          issue=$(gh issue list --repo "$REPO" --label security-sweep --state open \
+            --json number --jq '.[0].number // empty')
+          if [ "$n_cs" -eq 0 ] && [ "$n_db" -eq 0 ] && [ "$missing" -eq 0 ]; then
+            if [ -n "$issue" ]; then
+              gh issue close "$issue" --repo "$REPO" --comment "No open alerts on $(date -u +%F)."
+            fi
+          elif [ -n "$issue" ]; then
+            gh issue edit "$issue" --repo "$REPO" --body-file "$body"
+          else
+            gh issue create --repo "$REPO" --title "Weekly security sweep: open alerts" \
+              --label security-sweep --body-file "$body"
+          fi
+          cat "$body" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$missing" -eq 1 ]; then
+            echo "::error::SECURITY_ALERTS_TOKEN is not set; Dependabot alerts were not read."
+            exit 1
+          fi

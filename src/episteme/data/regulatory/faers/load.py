@@ -116,7 +116,7 @@ import json
 import logging
 import sys
 from collections.abc import Callable, Iterable, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import ijson
@@ -493,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
     raw_dir = args.raw_dir or (settings.raw_root / "openfda")
     zips = faers_zips(raw_dir)
     external_run_id = settings.run_id
-    run_id = external_run_id or f"{SOURCE}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    run_id = external_run_id or f"{SOURCE}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
     own_bracket = external_run_id is None
     dsn = db_connection.admin_dsn_from_settings()
     holder: list = [None]

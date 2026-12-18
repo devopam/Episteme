@@ -115,7 +115,7 @@ import sys
 import zipfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -594,7 +594,7 @@ def _prepare_schema(
                 seconds = _set_lock_timeout(cur)
                 try:
                     if finished is not None:
-                        prev = f"{ctx.schema}_prev_{datetime.now(timezone.utc):%Y%m%d%H%M%S}"
+                        prev = f"{ctx.schema}_prev_{datetime.now(UTC):%Y%m%d%H%M%S}"
                         cur.execute(
                             sql.SQL("ALTER SCHEMA {} RENAME TO {}").format(
                                 sql.Identifier(ctx.schema), sql.Identifier(prev)
@@ -728,7 +728,7 @@ def _write_marker(ctx: _Ctx, table: str, state: dict) -> None:
             "database": ctx.database,
             "release_id": ctx.release_id,
             "table": table,
-            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "completed_at": datetime.now(UTC).isoformat(),
             "stats": {"rows": state["rows"], "fingerprint": ctx.fp},
         },
     )
@@ -1332,7 +1332,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     raw_dir = args.raw_dir or (settings.raw_root / SOURCE)
     external_run_id = settings.run_id
-    run_id = external_run_id or f"{SOURCE}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    run_id = external_run_id or f"{SOURCE}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
     own_bracket = external_run_id is None
     dsn = db_connection.admin_dsn_from_settings()
     holder: list = [None]

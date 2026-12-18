@@ -31,7 +31,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -64,7 +64,7 @@ def _warn(kind: str, path: Path, exc: BaseException) -> None:
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 now_iso = _now  # public: the stage guard stamps ``started_at`` with it
@@ -237,7 +237,7 @@ def set_current(st: RunStatus | NullStatus) -> None:
 def _age(ts: str, now: datetime) -> float:
     then = datetime.fromisoformat(ts)
     if then.tzinfo is None:  # a naive timestamp counts as UTC
-        then = then.replace(tzinfo=timezone.utc)
+        then = then.replace(tzinfo=UTC)
     return (now - then).total_seconds()
 
 
@@ -246,7 +246,7 @@ def stalled(rec: dict[str, Any], now: datetime | None = None) -> str | None:
         return None
     from episteme.ops.lock import owner_alive
 
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     pids = rec.get("pids") or {}
     runner = pids.get("runner")
     if isinstance(runner, dict):

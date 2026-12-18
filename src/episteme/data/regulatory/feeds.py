@@ -8,11 +8,10 @@ values go into the run record.
 from __future__ import annotations
 
 import hashlib
+import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
-
-import tomllib
 
 FEEDS_PATH = Path(__file__).with_name("feeds.toml")
 # The feed formats that each reference-feed stage reads (``load_reg --source``). The

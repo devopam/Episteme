@@ -42,7 +42,7 @@ import logging
 import sys
 import zipfile
 from collections.abc import Iterable, Iterator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -417,7 +417,7 @@ def run_files(
                     "source": SOURCE,
                     "source_file": key,
                     "database": database,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                    "completed_at": datetime.now(UTC).isoformat(),
                     "stats": {**stats, "file": fp},
                 },
             )
@@ -461,7 +461,7 @@ def main(argv: list[str] | None = None) -> int:
     raw_dir = args.raw_dir or (settings.raw_root / SOURCE)
     files = substance_files(raw_dir)
     external_run_id = settings.run_id
-    run_id = external_run_id or f"{SOURCE}-substance-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    run_id = external_run_id or f"{SOURCE}-substance-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
     own_bracket = external_run_id is None
     dsn = db_connection.admin_dsn_from_settings()
     holder: list = [None]

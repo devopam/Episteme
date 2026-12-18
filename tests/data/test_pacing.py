@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -11,7 +11,7 @@ from episteme.data import pacing
 from episteme.data.pacing import pacing_path, read_last_request, record_request, wait_seconds
 
 _REAL_DEFAULT_DIR = pacing.default_pacing_dir  # the conftest replaces the module attribute
-T = datetime(2026, 11, 12, 10, 0, 0, tzinfo=timezone.utc)
+T = datetime(2026, 11, 12, 10, 0, 0, tzinfo=UTC)
 
 
 def test_missing_file_no_wait(tmp_path, caplog):

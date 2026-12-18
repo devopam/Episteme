@@ -9,7 +9,7 @@ import contextlib
 import json
 from collections import Counter
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psycopg
@@ -289,7 +289,7 @@ def _write_zip_marker(
         {
             "source": SOURCE,
             "source_file": key,
-            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "completed_at": datetime.now(UTC).isoformat(),
             "stats": {**stats, "generation": generation, "file": [st.st_size, st.st_mtime_ns]},
         },
     )

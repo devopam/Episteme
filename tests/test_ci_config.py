@@ -121,6 +121,17 @@ def test_ci_runs_model_smoke_tests():
     assert "slow" not in cmd
 
 
+def test_ci_resolves_the_gpu_training_pins():
+    """CI never installs requirements-r1.txt, so it resolves it: a Dependabot bump that breaks
+    the GPU pins fails the required tests check and never auto-merges (2026-12-18, PR #151)."""
+    _, job = _ci_job()
+    (cmd,) = [r for r in _run_lines(job) if "requirements-r1.txt" in r]
+    cmd = " ".join(cmd.split())
+    assert cmd.startswith("uv pip compile src/episteme/train/requirements-r1.txt")
+    assert "--python-platform x86_64-manylinux_2_28" in cmd
+    assert "--python-version 3.12" in cmd
+
+
 def test_ci_removes_aria2_before_pytest():
     _, job = _ci_job()
     runs = _run_lines(job)
@@ -216,3 +227,27 @@ def test_review_bots_skip_dependabot_pull_requests():
             "github.event.pull_request.user.login != 'dependabot[bot]')"
         ) in cond, name
         assert "github.event_name == 'issue_comment'" in cond, name
+
+
+# --- security-sweep.yml --------------------------------------------------------
+
+
+def test_security_sweep_is_weekly_report_only():
+    """Weekly report of open code-scanning and Dependabot alerts in one tracking issue
+    (owner 2026-12-18): scheduled after Dependabot's Monday run, no checkout, least privilege."""
+    wf = _load(GH / "workflows" / "security-sweep.yml")
+    trig = _triggers(wf)
+    assert trig["schedule"] == [{"cron": "0 8 * * 1"}]
+    assert "workflow_dispatch" in trig
+    assert "pull_request" not in trig and "pull_request_target" not in trig
+    assert wf["permissions"] == {"contents": "read"}
+    (job,) = wf["jobs"].values()
+    assert job["permissions"] == {"issues": "write", "security-events": "read"}
+    assert not _uses(job)  # no actions at all, so no checkout
+    (step,) = job["steps"]
+    assert step["env"]["ALERTS_TOKEN"] == "${{ secrets.SECURITY_ALERTS_TOKEN }}"
+    run = step["run"]
+    for term in ("code-scanning/alerts?state=open", "dependabot/alerts?state=open", "--paginate"):
+        assert term in run, term
+    assert "${{" not in run  # inputs reach the script only through env
+    assert "gh issue close" in run and "gh issue edit" in run and "gh issue create" in run

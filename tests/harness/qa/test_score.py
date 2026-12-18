@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import io
 import json
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 import pytest
 
@@ -488,7 +488,7 @@ def _verify(tmp_path, args, run, check=lambda s: SERVER):
         db_factory=lambda s: db,
         run=run,
         today=TODAY,
-        now=lambda: datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc),
+        now=lambda: datetime(2026, 12, 2, 10, 0, tzinfo=UTC),
         out=out,
         err=err,
     )

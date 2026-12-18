@@ -44,7 +44,7 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -531,7 +531,7 @@ def write_pass(
         "code_hash": code_hash_value or code_hash(source, stage),
         "rules_hash": rules_hash_value or rules_hash(source),
         "report": str(report_path),
-        "passed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "passed_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "git_head": _git_head(),
     }
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")

@@ -39,7 +39,7 @@ import csv
 import gzip
 import sys
 import zlib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -94,7 +94,7 @@ def load_id_mappings(gz_path: Path, conn, *, force: bool = False) -> dict[str, A
         return {"error": f"corrupt or truncated gzip file: {gz_path}"}
 
     source_file = gz_path.name
-    retrieved_at = datetime.now(timezone.utc)
+    retrieved_at = datetime.now(UTC)
     rows_read = 0
 
     with conn.cursor() as cur:

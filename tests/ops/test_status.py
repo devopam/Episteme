@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -15,7 +15,7 @@ from episteme.ops import lock, status
 
 
 def _iso(age_s: float) -> str:
-    return (datetime.now(timezone.utc) - timedelta(seconds=age_s)).isoformat(timespec="seconds")
+    return (datetime.now(UTC) - timedelta(seconds=age_s)).isoformat(timespec="seconds")
 
 
 def _dead_pid() -> int:
@@ -275,7 +275,7 @@ def test_cli_progress_on_unknown_run_exits_2(capsys):
 
 
 def test_stalled_naive_timestamp_counts_as_utc():
-    naive = (datetime.now(timezone.utc) - timedelta(seconds=700)).replace(tzinfo=None)
+    naive = (datetime.now(UTC) - timedelta(seconds=700)).replace(tzinfo=None)
     rec = {"state": "running", "last_progress": naive.isoformat(timespec="seconds")}
     assert status.stalled(rec).startswith("stalled:")
 

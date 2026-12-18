@@ -6,7 +6,7 @@ import io
 import json
 import logging
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -312,7 +312,7 @@ def test_two_feeds_with_one_name_are_refused_before_any_download(env):
 # ---------------------------------------------------------------------------
 # Pacing file: request spacing across runs
 # ---------------------------------------------------------------------------
-T0 = datetime(2026, 11, 12, 10, 0, 0, tzinfo=timezone.utc)
+T0 = datetime(2026, 11, 12, 10, 0, 0, tzinfo=UTC)
 
 
 def _paced_run(env, feed, session, pdir, at, **extra):

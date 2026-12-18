@@ -22,7 +22,7 @@ import math
 import sys
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -256,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     spec = TERM_MODELS["medcpt"]
     report["meta"] = {
         **meta,
-        "finished_utc": datetime.now(timezone.utc).isoformat(),
+        "finished_utc": datetime.now(UTC).isoformat(),
         "acceptance": str(args.acceptance),
         "query_model": spec.query_model,
         "query_revision": spec.query_revision,

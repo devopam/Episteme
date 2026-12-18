@@ -35,7 +35,7 @@ import os
 import sys
 import uuid
 from collections.abc import Callable
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -134,7 +134,7 @@ def _ask(
         # worker thread: close() can wait until the database statement timeout ends it.
         db.close()
     # The folder date and the file stamp come from one UTC time.
-    stamp = now().astimezone(timezone.utc)
+    stamp = now().astimezone(UTC)
     name = f"ask-{stamp:%H%M%S}-{uuid.uuid4().hex[:8]}.json"
     path = Path(settings.qa_trace_dir) / f"{stamp:%Y-%m-%d}" / name
     result.trace.write(path)
@@ -230,7 +230,7 @@ def _verify(
     except ServerNotReady as exc:
         print(f"verify: {exc}", file=err)
         return _EXIT_REFUSED
-    start = now().astimezone(timezone.utc)
+    start = now().astimezone(UTC)
     out_dir = (
         Path(args.out)
         if args.out
@@ -280,7 +280,7 @@ def _verify(
                     mode="verify",
                     server=server,
                 )
-                stamp = now().astimezone(timezone.utc)
+                stamp = now().astimezone(UTC)
                 suffix = "-r2" if n == 1 else ""
                 name = f"verify-{entry['id']}{suffix}-{stamp:%H%M%S}-{uuid.uuid4().hex[:8]}.json"
                 path = Path(settings.qa_trace_dir) / f"{stamp:%Y-%m-%d}" / name
@@ -423,7 +423,7 @@ def main(
     db_factory: Callable[[Any], Any] = _default_db,
     run: Callable[..., RunResult] = run_question,
     today: date | None = None,
-    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
     out: TextIO | None = None,
     err: TextIO | None = None,
 ) -> int:

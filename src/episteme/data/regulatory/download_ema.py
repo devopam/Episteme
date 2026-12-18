@@ -32,7 +32,7 @@ import sys
 import time
 import zipfile
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -91,7 +91,7 @@ MIN_WAIT_S = 1.0
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def parse_retry_after(value: Any) -> float | None:
@@ -110,7 +110,7 @@ def parse_retry_after(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
+        when = when.replace(tzinfo=UTC)
     secs = (when - _utcnow()).total_seconds()
     return secs if secs > 0 else None
 

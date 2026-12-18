@@ -26,6 +26,13 @@ jobs:
         run: uv run --no-sync ruff format --check .
       - name: ruff check
         run: uv run --no-sync ruff check .
+      # The GPU training list (Colab/RunPod) is never installed here; resolving it catches a
+      # bump that breaks its pins (e.g. unsloth caps datasets<5.0). Resolution only, no download
+      # of wheels beyond metadata, no GPU.
+      - name: GPU training pins resolve (requirements-r1.txt)
+        run: >-
+          uv pip compile src/episteme/train/requirements-r1.txt
+          --python-version 3.12 --python-platform x86_64-manylinux_2_28 -q -o /dev/null
       - name: Remove aria2 (the downloader tests shim curl; aria2c would make them skip)
         run: sudo apt-get remove -y aria2
       - name: pytest (no database, no network dispatch smoke test)

@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psycopg
@@ -273,9 +273,7 @@ def test_release_id_of_naming(tmp_path):
     assert snap.release_id_of([monthly, daily]) == "2026-11-04"  # newest wins
     feb = touch("dm_spl_monthly_update_feb2028.zip")
     assert snap.release_id_of([feb]) == "2028-02-29"
-    release = touch(
-        "dm_spl_release_human_rx_part1.zip", datetime(2026, 11, 10, 16, 19, tzinfo=timezone.utc)
-    )
+    release = touch("dm_spl_release_human_rx_part1.zip", datetime(2026, 11, 10, 16, 19, tzinfo=UTC))
     assert snap.release_id_of([release, monthly, daily]) == "2026-11-10"
     with pytest.raises(ValueError, match="--release-id"):
         snap.release_id_of([touch("dm_spl_weekly_update_111725_112125.zip")])
@@ -434,7 +432,7 @@ def test_check_complete_reads_what_the_extract_and_load_write(tmp_path, _run_id)
     assert any("failed label markers of the extract (not accepted)" in c for c in causes)
     assert any("failed inputs of the last extract (not accepted)" in c for c in causes)
     # A zip modified after the extract run has not been extracted.
-    later = datetime.now(timezone.utc).timestamp() + 3600
+    later = datetime.now(UTC).timestamp() + 3600
     os.utime(raw / OUTER, (later, later))
     causes = snap.check_complete(out, raw_paths, discarded=("not-a-uuid",))
     assert causes == [f"raw zips newer than the last extract (extract and load them): {OUTER}"]
@@ -605,7 +603,7 @@ def test_main_refuses_an_undatable_input(tmp_path, _cli, capsys):
     raw.mkdir()
     zp = raw / "dm_spl_weekly_update_111725_112125.zip"
     zp.write_bytes(b"")
-    old = datetime(2026, 11, 1, tzinfo=timezone.utc).timestamp()
+    old = datetime(2026, 11, 1, tzinfo=UTC).timestamp()
     os.utime(zp, (old, old))
     rc = snap.main(["--processed-dir", str(out), "--raw-dir", str(raw)])
     assert rc == 1

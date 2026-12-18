@@ -30,7 +30,7 @@ import argparse
 import logging
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from episteme import audit_trail
@@ -165,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     external_run_id = get_settings().run_id
-    run_id = external_run_id or f"{source}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    run_id = external_run_id or f"{source}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
     # Skip our own run_start/run_end bracket when an orchestrator (e.g.
     # run_pipeline.sh, via EPISTEME_RUN_ID) already supplied the run_id --
     # otherwise a consumer sees two nested brackets for one logical run.

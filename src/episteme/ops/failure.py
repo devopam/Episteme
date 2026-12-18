@@ -11,7 +11,7 @@ import argparse
 import json
 import os
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from episteme.config import get_settings
@@ -35,7 +35,7 @@ def record_failure(
         "stage": stage,
         "unit": unit,
         "error": error[:_ERROR_MAX],
-        "at": datetime.now(timezone.utc).isoformat(),
+        "at": datetime.now(UTC).isoformat(),
     }
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".last_failure.", suffix=".tmp")
     try:

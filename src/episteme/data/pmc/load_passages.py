@@ -44,7 +44,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -443,7 +443,7 @@ def load_passages(
         "missing_articles": sum(int(r.get("missing_articles") or 0) for r in results),
         "failed_files": failed_files[:_FAILED_LISTED],
     }
-    run_id = get_settings().run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_id = get_settings().run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     write_marker(
         ops_root(processed_dir, OPS_SOURCE) / FAILED_INPUTS_FILE,
         {
@@ -610,9 +610,7 @@ def _main(args: argparse.Namespace, holder: list) -> int:
 
     from episteme.data.db.connection import connection
 
-    run_id = settings.run_id or (
-        f"pmc-passages-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
-    )
+    run_id = settings.run_id or (f"pmc-passages-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}")
     print(f"source={SOURCE} stage={STAGE} raw_dir={raw_dir.resolve()}")
     with connection() as conn:
         holder[0] = conn
