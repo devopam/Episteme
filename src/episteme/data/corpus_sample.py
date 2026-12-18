@@ -27,7 +27,7 @@ import shutil
 import time
 from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -341,7 +341,7 @@ def _run_lock(pretrain: Path):
         ) from None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"pid": os.getpid(), "started": datetime.now(timezone.utc).isoformat()}, f)
+            json.dump({"pid": os.getpid(), "started": datetime.now(UTC).isoformat()}, f)
         yield lock
     finally:
         lock.unlink(missing_ok=True)

@@ -35,6 +35,7 @@ This module never reads ``os.environ`` -- the Postgres DSN comes from the
 
 from __future__ import annotations
 
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 
@@ -326,7 +327,7 @@ def _main_sampled(args, settings, run_id: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from episteme.config import get_settings
     from episteme.data.db.connection import connection
@@ -375,9 +376,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = p.parse_args(argv)
 
-    run_id = (
-        settings.run_id or f"materialize-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
-    )
+    run_id = settings.run_id or f"materialize-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
     if args.sampled:
         return _main_sampled(args, settings, run_id)
     with connection() as conn:

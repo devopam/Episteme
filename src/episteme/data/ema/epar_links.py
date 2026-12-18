@@ -50,7 +50,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -304,7 +304,7 @@ def write_links(
     run_id = (
         run_id
         or get_settings().run_id
-        or (f"{SOURCE}-links-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
+        or (f"{SOURCE}-links-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}")
     )
     rel = releases(conn, release_id)  # raises before anything is deleted
     docs, rows, report = _build(conn, rel)

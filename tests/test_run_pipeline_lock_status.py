@@ -12,7 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psutil
@@ -140,7 +140,7 @@ def _foreign_lock() -> str:
             "create_time": me.create_time(),
             "run_id": "other-run",
             "stage": "graph",
-            "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
             "state": "running",
         }
     )

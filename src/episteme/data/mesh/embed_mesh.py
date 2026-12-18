@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from itertools import groupby
 from typing import Any
 
@@ -216,9 +216,7 @@ def main(argv: list[str] | None = None) -> int:
     from episteme.data.db.connection import connection
     from episteme.reference.medcpt import MedCPTEncoder
 
-    run_id = get_settings().run_id or (
-        f"mesh-embed-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
-    )
+    run_id = get_settings().run_id or (f"mesh-embed-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}")
     encoder = MedCPTEncoder.article()
     try:
         with connection() as conn:

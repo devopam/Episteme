@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import signal
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import psutil
 import pytest
@@ -125,7 +125,7 @@ def test_retry_after_is_capped(env):
 
 
 def test_429_with_an_http_date_waits_until_that_date(env, monkeypatch):
-    monkeypatch.setattr(fd, "_utcnow", lambda: datetime(2026, 11, 4, 12, 0, 0, tzinfo=timezone.utc))
+    monkeypatch.setattr(fd, "_utcnow", lambda: datetime(2026, 11, 4, 12, 0, 0, tzinfo=UTC))
     a = doc(1)
     s = _sess(env, (a, [throttle(429, "Wed, 04 Nov 2026 12:02:00 GMT"), _pdf_resp("a")]))
     dl.fetch_documents(env["raw"], [a], session=s, **env["kw"])
@@ -135,7 +135,7 @@ def test_429_with_an_http_date_waits_until_that_date(env, monkeypatch):
 def test_an_http_date_in_the_past_or_an_unreadable_value_falls_back_to_the_backoff(
     env, monkeypatch
 ):
-    monkeypatch.setattr(fd, "_utcnow", lambda: datetime(2026, 11, 4, 12, 0, 0, tzinfo=timezone.utc))
+    monkeypatch.setattr(fd, "_utcnow", lambda: datetime(2026, 11, 4, 12, 0, 0, tzinfo=UTC))
     a, b = doc(1), doc(2)
     s = _sess(
         env,

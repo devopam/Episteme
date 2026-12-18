@@ -81,7 +81,7 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -257,7 +257,7 @@ def _date_of(path: Path) -> date:
         except ValueError as e:
             raise ValueError(f"{name}: not a date ({e})") from None
     if _RELEASE_RE.match(name):
-        return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).date()
+        return datetime.fromtimestamp(path.stat().st_mtime, UTC).date()
     raise ValueError(f"{name}: the release date cannot be read from the name; use --release-id")
 
 
@@ -829,7 +829,7 @@ def _main(args: argparse.Namespace, holder: list, dsn: str) -> int:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
     run_id = settings.run_id or (
-        f"dailymed-snapshot-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+        f"dailymed-snapshot-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
     )
     import psycopg
 

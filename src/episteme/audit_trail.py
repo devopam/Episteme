@@ -32,7 +32,7 @@ import time
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -137,7 +137,7 @@ def _mirror_dir():
 
 
 def _mirror_path():
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    stamp = datetime.now(UTC).strftime("%Y%m%d")
     return _mirror_dir() / f"audit-{stamp}.jsonl"
 
 
@@ -376,7 +376,7 @@ def record(
     # propagate so a broken mirror is loud rather than silent.
     mirror_record = dict(fields)
     mirror_record["record_hash"] = rec_hash
-    mirror_record["ts"] = datetime.now(timezone.utc).isoformat()
+    mirror_record["ts"] = datetime.now(UTC).isoformat()
     queue = _DEFERRED.get(conn)
     if queue is not None:
         # Inside deferred_mirror(): hold the line until commit(conn).
@@ -508,7 +508,7 @@ def mirror_only(event_type: str, **fields: Any) -> None:
 
     mirror_record: dict[str, Any] = {
         "event_type": event_type,
-        "ts": datetime.now(timezone.utc).isoformat(),
+        "ts": datetime.now(UTC).isoformat(),
         "chained": False,
         **fields,
     }

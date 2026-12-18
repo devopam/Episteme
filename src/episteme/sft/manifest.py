@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -35,7 +35,7 @@ def write_manifest(
     digest = config_hash(config)
     doc = {
         "kind": kind,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
         "config_hash": digest,
         "config": config,
         "inputs": inputs,

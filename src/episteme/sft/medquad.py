@@ -14,7 +14,7 @@ import shutil
 import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -104,7 +104,7 @@ def download(dest: Path, *, settings: Any) -> Path:
             "url": url,
             "commit": commit,
             "sha256": hashlib.sha256(body).hexdigest(),
-            "date": datetime.now(timezone.utc).isoformat(),
+            "date": datetime.now(UTC).isoformat(),
         }
         (folder / "_lineage.json").write_text(json.dumps(lineage, indent=2), encoding="utf-8")
     except BaseException:

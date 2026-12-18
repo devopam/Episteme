@@ -13,7 +13,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from episteme.config import get_settings
@@ -34,11 +34,7 @@ def pacing_path(host: str, pacing_dir: Path | None = None) -> Path:
 
 
 def _utc(value: datetime) -> datetime:
-    return (
-        value.replace(tzinfo=timezone.utc)
-        if value.tzinfo is None
-        else value.astimezone(timezone.utc)
-    )
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 def read_last_request(path: Path) -> datetime | None:

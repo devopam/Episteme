@@ -42,7 +42,7 @@ import logging
 import re
 import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -100,7 +100,7 @@ def release_id_for(feed: Feed, paths: Sequence[Path]) -> str:
     modification time: ``2026-10`` (monthly), ``2026-W43`` (weekly), ``2026-10-26``
     (daily). A re-run in the same period reloads the same release."""
     newest = max(Path(p).stat().st_mtime for p in paths)
-    when = datetime.fromtimestamp(newest, tz=timezone.utc)
+    when = datetime.fromtimestamp(newest, tz=UTC)
     cadence = feed.cadence
     if cadence == "monthly":
         return when.strftime("%Y-%m")
@@ -707,7 +707,7 @@ def run_feeds(
                     "source": source,
                     "source_file": key,
                     "database": database,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                    "completed_at": datetime.now(UTC).isoformat(),
                     "stats": stats,
                 },
             )
@@ -829,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     external_run_id = settings.run_id
-    run_id = external_run_id or f"{source}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    run_id = external_run_id or f"{source}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
     own_bracket = external_run_id is None
     dsn = db_connection.admin_dsn_from_settings()
     holder: list = [None]

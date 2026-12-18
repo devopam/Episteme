@@ -12,7 +12,7 @@ import json
 import logging
 import re
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -215,7 +215,7 @@ def test_fetch_keeps_changed_upstream_file_as_new_version(tmp_path, monkeypatch,
     session = FakeSession({ref.url: [FakeResp(body=b"v1"), FakeResp(body=b"version two")]})
     _run([ref], tmp_path, session)
     monkeypatch.setattr(
-        acquire, "_utcnow", lambda: acquire.datetime(2026, 11, 9, tzinfo=acquire.timezone.utc)
+        acquire, "_utcnow", lambda: acquire.datetime(2026, 11, 9, tzinfo=acquire.UTC)
     )
     with caplog.at_level("WARNING"):
         rc, _ = _run([ref], tmp_path, session, refresh=True)
@@ -782,7 +782,7 @@ def test_same_bytes_on_disk_after_a_refresh_are_labelled_adopted(tmp_path):
 
 # ----------------------------------------------------------------------------- pacing file
 
-T0 = datetime(2026, 11, 12, 10, 0, 0, tzinfo=timezone.utc)
+T0 = datetime(2026, 11, 12, 10, 0, 0, tzinfo=UTC)
 
 
 def _paced(refs, raw, session, pacing_dir, at, **kw):

@@ -69,7 +69,7 @@ import argparse
 import json
 import sys
 import tarfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 from urllib.parse import quote
@@ -292,11 +292,11 @@ def enrich_from_lite(
                     {
                         "source": SOURCE,
                         "member": name,
-                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                        "completed_at": datetime.now(UTC).isoformat(),
                         "stats": {
                             "file": fp,
                             "database": database,
-                            "run_at": datetime.now(timezone.utc).isoformat(),
+                            "run_at": datetime.now(UTC).isoformat(),
                             "records": member_read,
                         },
                     },

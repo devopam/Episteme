@@ -69,6 +69,7 @@ import re
 import sys
 import time
 from collections.abc import Iterator
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 
@@ -1041,7 +1042,7 @@ def _neighbours_pgq(conn, pmid: str, hops: int) -> list[str]:
 
 def _facets_main(argv: list[str]) -> int:
     import argparse
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from episteme.config import get_settings
     from episteme.data.db.connection import connection
@@ -1060,9 +1061,7 @@ def _facets_main(argv: list[str]) -> int:
         print(" ".join(f"{k}={v}" for k, v in st.items()))
         return 1 if st["stale_rows"] else 0
 
-    run_id = get_settings().run_id or (
-        f"facets-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
-    )
+    run_id = get_settings().run_id or (f"facets-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}")
     try:
         with connection() as conn:
             res = graph_load.rebuild_facets(
@@ -1077,7 +1076,7 @@ def _facets_main(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from episteme.config import get_settings
     from episteme.data.db.connection import connection
@@ -1110,9 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--reason", default=None, help="why --force is used (recorded in the audit)")
     args = p.parse_args(argv)
 
-    run_id = (
-        settings.run_id or f"{args.source}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
-    )
+    run_id = settings.run_id or f"{args.source}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
 
     holder: list = [None]  # the connection of the attempt in progress, for stage_guard
 

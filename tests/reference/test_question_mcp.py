@@ -10,7 +10,7 @@ import json
 import secrets
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import mcp_types
@@ -197,7 +197,7 @@ class FakeEncoder:
         return np.full((1, 768), 0.5, dtype=np.float32)
 
 
-_NOW = datetime(2026, 11, 24, 23, 30, tzinfo=timezone.utc)
+_NOW = datetime(2026, 11, 24, 23, 30, tzinfo=UTC)
 
 
 class FakeScorer:

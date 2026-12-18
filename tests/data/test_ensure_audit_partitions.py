@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psycopg
@@ -74,7 +74,7 @@ def _run_script(months_ahead: int) -> subprocess.CompletedProcess[str]:
 
 
 def _expected_partition_names(months_ahead: int) -> list[str]:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     names = []
     y, m = now.year, now.month
     for i in range(months_ahead):

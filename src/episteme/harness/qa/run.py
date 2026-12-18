@@ -365,7 +365,7 @@ class _Run:
                     remaining = max(self.deadline - self.clock(), 0.0)
                     try:
                         nxt = await asyncio.wait_for(run.next(node), timeout=remaining)
-                    except asyncio.TimeoutError as exc:
+                    except TimeoutError as exc:
                         raise RunOverTime(
                             f"limit: wall clock {self.settings.qa_question_time_s} s"
                         ) from exc
