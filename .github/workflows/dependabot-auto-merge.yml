@@ -4,6 +4,8 @@
 # committer web-flow, verified signature). A commit pushed by anyone else stops it:
 # auto-merge is turned off again. GitHub merges only after the required `tests` check
 # passes (ruleset on main). Never checks out or runs pull-request code.
+# Accepted risk (owner 2026-12-18; drift log): a GitHub Actions bump changes code that
+# runs in CI with secrets, and the tests check cannot vet a bad action release.
 name: dependabot-auto-merge
 on:
   pull_request:
