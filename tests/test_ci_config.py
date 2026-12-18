@@ -166,23 +166,23 @@ def _step(job: dict, name_part: str) -> dict:
     return step
 
 
-def test_auto_merge_only_for_signed_security_fixes():
-    """Auto-merge is enabled only for the `security-fixes` group and only when every
-    commit is Dependabot's, signed by GitHub (user decision 2026-10-18)."""
+def test_auto_merge_for_every_signed_dependabot_pull_request():
+    """Auto-merge is enabled for every Dependabot pull request (no group filter; owner
+    decision 2026-12-18), only when every commit is Dependabot's, signed by GitHub."""
     _, job = _am()
     meta = _step(job, "Fetch Dependabot metadata")
     assert meta["id"] == "meta"
     signed = _step(job, "every commit is Dependabot's")
     assert signed["id"] == "signed"
-    assert "steps.meta.outputs.dependency-group == 'security-fixes'" in signed["if"]
+    assert "if" not in signed  # every Dependabot pull request is checked
     for term in ('"dependabot[bot]"', '"web-flow"', "verification.verified", "--paginate"):
         assert term in signed["run"], term
     enable = _step(job, "Enable auto-merge")
-    assert "steps.meta.outputs.dependency-group == 'security-fixes'" in enable["if"]
-    assert "steps.signed.outputs.ok == 'true'" in enable["if"]
+    assert enable["if"] == "steps.signed.outputs.ok == 'true'"
     assert "--auto" in enable["run"] and "--merge" in enable["run"]
     merges = [s for s in job["steps"] if "gh pr merge --auto" in s.get("run", "")]
     assert merges == [enable]
+    assert not any("dependency-group" in str(s.get("if", "")) for s in job["steps"])
 
 
 def test_auto_merge_is_turned_off_after_a_foreign_commit():
@@ -200,3 +200,19 @@ def test_fetch_metadata_is_pinned_to_a_commit():
     name, ref = uses.split("@")
     assert name == "dependabot/fetch-metadata"
     assert len(ref) == 40 and all(c in "0123456789abcdef" for c in ref)
+
+
+# --- review bots ---------------------------------------------------------------
+
+
+def test_review_bots_skip_dependabot_pull_requests():
+    """Robin and PR-Agent do not run on a Dependabot pull request (owner 2026-12-18);
+    other pull requests and owner comment commands still start them."""
+    for name, job_id in (("robin.yml", "review"), ("pr_agent.yml", "pr_agent_job")):
+        job = _load(GH / "workflows" / name)["jobs"][job_id]
+        cond = " ".join(job["if"].split())
+        assert (
+            "(github.event_name == 'pull_request' && "
+            "github.event.pull_request.user.login != 'dependabot[bot]')"
+        ) in cond, name
+        assert "github.event_name == 'issue_comment'" in cond, name

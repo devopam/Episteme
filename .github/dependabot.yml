@@ -1,9 +1,10 @@
 # Dependabot: weekly version updates (Monday 06:00 UTC), minor and patch bumps grouped
 # into one pull request per ecosystem, each major bump in its own pull request, and
 # security updates grouped as `security-fixes`. The dependabot-auto-merge workflow
-# auto-merges `security-fixes` only (once the required CI `tests` check passes, and
-# only while every commit is Dependabot's own, signed by GitHub); version updates
-# wait for a person.
+# auto-merges every Dependabot pull request, majors and GitHub Actions included (owner
+# decision 2026-12-18), once the required CI `tests` check passes and only while every
+# commit is Dependabot's own, signed by GitHub. The review bots (Robin, PR-Agent) skip
+# Dependabot pull requests.
 #
 # Commit messages follow Conventional Commits: `chore(deps): ...` for uv,
 # `ci(deps): ...` for GitHub Actions (`include: scope` adds the `(deps)`).
