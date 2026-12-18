@@ -379,8 +379,17 @@ def test_capture_drops_non_commercial_passage_licence(tmp_path):
     assert out["rejected"]["licence"] == 1 and out["kept"] == 0
 
 
-@pytest.mark.parametrize("license", [None, ""])
-def test_capture_drops_passage_without_licence(tmp_path, license):
+@pytest.mark.parametrize("license", [None, "", "unknown", "Unknown"])
+def test_capture_keeps_passage_with_no_marked_licence(tmp_path, license):
+    # Owner 2026-12-18: a licence that marks no rights is accepted with commercial.
+    out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns()), license=license)
+    assert out["kept"] == 1 and out["rejected"]["licence"] == 0
+    lineage = _lines(tmp_path / "examples.jsonl")[0]["lineage"]
+    assert lineage["licenses"] == [str(license)]
+
+
+@pytest.mark.parametrize("license", ["CC BY-NC", "CC BY-NC-SA", "text_mining", "NLM", "other"])
+def test_capture_drops_passage_with_a_marked_non_commercial_licence(tmp_path, license):
     out = _capture(tmp_path, _questions("Liver fat?"), Turns(_clean_turns()), license=license)
     assert out["rejected"]["licence"] == 1 and out["kept"] == 0
 
