@@ -1,9 +1,11 @@
-# Auto-merge for Dependabot SECURITY pull requests only (group `security-fixes`), and
-# only while every commit on the branch is Dependabot's own, signed by GitHub (author
-# dependabot[bot], committer web-flow, verified signature). A commit pushed by anyone
-# else stops it: auto-merge is turned off again. Version updates (grouped minor/patch
-# and single majors) wait for a person. GitHub merges only after the required `tests`
-# check passes (ruleset on main). Never checks out or runs pull-request code.
+# Auto-merge for every Dependabot pull request (security fixes, grouped minor/patch and
+# single majors, uv and GitHub Actions; owner decision 2026-12-18), and only while every
+# commit on the branch is Dependabot's own, signed by GitHub (author dependabot[bot],
+# committer web-flow, verified signature). A commit pushed by anyone else stops it:
+# auto-merge is turned off again. GitHub merges only after the required `tests` check
+# passes (ruleset on main). Never checks out or runs pull-request code.
+# Accepted risk (owner 2026-12-18; drift log): a GitHub Actions bump changes code that
+# runs in CI with secrets, and the tests check cannot vet a bad action release.
 name: dependabot-auto-merge
 on:
   pull_request:
@@ -25,7 +27,6 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Check that every commit is Dependabot's, signed by GitHub
         id: signed
-        if: steps.meta.outputs.dependency-group == 'security-fixes'
         run: |
           bad=$(gh api "repos/$REPO/pulls/$PR_NUMBER/commits" --paginate --jq \
             '.[] | select(.author.login != "dependabot[bot]" or .committer.login != "web-flow" or .commit.verification.verified != true) | .sha')
@@ -39,14 +40,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-      - name: Enable auto-merge for a signed security fix
-        if: steps.meta.outputs.dependency-group == 'security-fixes' && steps.signed.outputs.ok == 'true'
+      - name: Enable auto-merge for a signed Dependabot pull request
+        if: steps.signed.outputs.ok == 'true'
         run: gh pr merge --auto --merge "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Turn auto-merge off after a commit that is not Dependabot's
-        if: steps.meta.outputs.dependency-group == 'security-fixes' && steps.signed.outputs.ok == 'false'
+        if: steps.signed.outputs.ok == 'false'
         run: |
           gh pr merge --disable-auto "$PR_URL" || true
           gh pr comment "$PR_URL" --body "Auto-merge is off: this branch has a commit that Dependabot did not make and sign. It needs a manual review."

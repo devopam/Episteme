@@ -21,8 +21,10 @@ permissions:
 
 jobs:
   review:
+    # Dependabot pull requests get no automatic review on open/sync (owner 2026-12-18):
+    # the tests check gates them. An owner/member comment command still starts one.
     if: |
-      github.event_name == 'pull_request' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]') ||
       (
         github.event_name == 'issue_comment' &&
         github.event.issue.pull_request &&
