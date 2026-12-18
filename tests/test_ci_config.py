@@ -6,6 +6,7 @@ boolean True, so `_triggers()` looks up both spellings.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
@@ -243,9 +244,17 @@ def test_security_sweep_is_weekly_report_only():
     assert wf["permissions"] == {"contents": "read"}
     (job,) = wf["jobs"].values()
     assert job["permissions"] == {"issues": "write", "security-events": "read"}
-    assert not _uses(job)  # no actions at all, so no checkout
-    (step,) = job["steps"]
-    assert step["env"]["ALERTS_TOKEN"] == "${{ secrets.SECURITY_ALERTS_TOKEN }}"
+    # The only action is the pinned GitHub App token step: no checkout.
+    app, step = job["steps"]
+    assert app["uses"].startswith("actions/create-github-app-token@")
+    assert re.fullmatch(r"actions/create-github-app-token@[0-9a-f]{40}", app["uses"])
+    assert app["id"] == "app" and app["continue-on-error"] is True
+    assert app["with"] == {
+        "app-id": "${{ vars.DEPENDABOT_ALERT_APP_ID }}",
+        "private-key": "${{ secrets.DEPENDABOT_ALERT_APP_PRIVATE_KEY }}",
+        "permission-vulnerability-alerts": "read",
+    }
+    assert step["env"]["ALERTS_TOKEN"] == "${{ steps.app.outputs.token }}"
     run = step["run"]
     for term in ("code-scanning/alerts?state=open", "dependabot/alerts?state=open", "--paginate"):
         assert term in run, term

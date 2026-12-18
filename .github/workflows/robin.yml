@@ -21,8 +21,11 @@ permissions:
 
 jobs:
   review:
-    # Dependabot pull requests get no automatic review on open/sync (owner 2026-12-18):
-    # the tests check gates them. An owner/member comment command still starts one.
+    # Dependabot-authored PRs are not reviewed automatically (owner 2026-12-18; the tests
+    # check gates them): a Dependabot-triggered run does not see the repo's Actions secrets
+    # (they live in a separate "Dependabot secrets" store), so the LLM_* inputs arrive empty
+    # and Robin fails on `llm-base-url`. A /review comment from the owner, a member or a
+    # collaborator still works on them.
     if: |
       (github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]') ||
       (
