@@ -61,8 +61,11 @@ the export file list (the upload already sends only the listed files).
 ## Design
 
 - `episteme.train.common`: a pure helper `name_hub_base(model, base_model) -> None` sets
-  `base_model_name_or_path = base_model` on every config in `model.peft_config`.
-  `load_model` calls it after `get_peft_model` when `cfg.init_model` is set.
+  `base_model_name_or_path = base_model` on every config in `model.peft_config`, and sets
+  the base model's `config._name_or_path` and the `name_or_path` of the base model and the
+  PEFT tuner to `base_model` (PEFT reads these for the README `base_model` and its
+  `base_model:adapter:` tag). `load_model` calls it after `get_peft_model` when
+  `cfg.init_model` is set.
 - `episteme.train.data.prepare_messages`: the copy drops the key `reasoning_content`
   from every message.
 - `episteme.harness.qa.capture.strip_failed_attempts`: a turn whose calls all went is

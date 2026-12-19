@@ -180,15 +180,23 @@ def raise_on_failed_pushes(pushes: dict, repo_id: str) -> None:
 
 
 def name_hub_base(model, base_model: str) -> None:
-    """Set ``base_model_name_or_path`` of every adapter config to a Hub id.
+    """Name the Hub id ``base_model`` as the base of the PEFT ``model``.
 
-    PEFT copies this field into each checkpoint README as ``base_model``.
-    A local path there makes the Hub refuse the push ("Invalid metadata in README.md").
-    Export re-targets the adapter onto ``init_model`` (``retarget_adapter``).
-    So the merge base does not change.
+    PEFT writes a README into each checkpoint. It takes ``base_model`` from the base
+    model's ``config._name_or_path`` and the ``base_model:adapter:`` tag from
+    ``name_or_path``. When the run starts from a local ``init_model``, both hold the
+    local path, and the Hub refuses the push ("Invalid metadata in README.md").
+    This sets the adapter configs, the base model config and both ``name_or_path``
+    values to ``base_model``. The weights do not change. Export re-targets the
+    adapter onto ``init_model`` (``retarget_adapter``), so the merge base does not
+    change.
     """
     for adapter_cfg in model.peft_config.values():
         adapter_cfg.base_model_name_or_path = base_model
+    inner = model.get_base_model()
+    inner.config._name_or_path = base_model
+    inner.name_or_path = base_model
+    model.base_model.name_or_path = base_model
 
 
 def load_model(cfg: TrainConfig):

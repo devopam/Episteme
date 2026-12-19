@@ -197,14 +197,23 @@ def test_raise_on_failed_pushes():
 
 
 def test_name_hub_base_sets_every_adapter_config():
+    local = "data/runs/x-cpt-merged"
+    inner = SimpleNamespace(config=SimpleNamespace(_name_or_path=local), name_or_path=local)
+    tuner = SimpleNamespace(name_or_path=local)
     model = SimpleNamespace(
         peft_config={
-            "default": SimpleNamespace(base_model_name_or_path="data/runs/x-cpt-merged"),
+            "default": SimpleNamespace(base_model_name_or_path=local),
             "other": SimpleNamespace(base_model_name_or_path="/abs/path"),
-        }
+        },
+        get_base_model=lambda: inner,
+        base_model=tuner,
     )
     name_hub_base(model, "Qwen/Qwen3-4B")
     assert {c.base_model_name_or_path for c in model.peft_config.values()} == {"Qwen/Qwen3-4B"}
+    # PEFT's checkpoint README reads these two: base_model and the adapter tag.
+    assert inner.config._name_or_path == "Qwen/Qwen3-4B"
+    assert inner.name_or_path == "Qwen/Qwen3-4B"
+    assert tuner.name_or_path == "Qwen/Qwen3-4B"
 
 
 def test_name_hub_base_needs_a_peft_model():
