@@ -54,6 +54,11 @@ def test_load_config_reads_fields_and_defaults(tmp_path):
         cfg.seed = 8  # frozen
 
 
+def test_prune_hub_history_defaults_to_true(tmp_path):
+    assert load_config(_write(tmp_path, _base())).prune_hub_history is True
+    assert load_config(_write(tmp_path, _base(prune_hub_history=False))).prune_hub_history is False
+
+
 def test_load_config_rejects_unknown_key(tmp_path):
     with pytest.raises(ValueError, match="unknown"):
         load_config(_write(tmp_path, _base(lr_typo=1)))
@@ -86,6 +91,7 @@ def test_max_hours_positive(tmp_path, hours):
         {"embedding_learning_rate": 5e-6},  # needs train_embeddings
         {"lora_rank": "8"},
         {"resume": "yes"},
+        {"prune_hub_history": "yes"},
         {"warmup_ratio": 1.5},
         {"save_total_limit": 0},
     ],

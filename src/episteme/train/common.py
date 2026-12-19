@@ -13,12 +13,15 @@ import concurrent.futures
 import hashlib
 import importlib.metadata
 import json
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, replace
 from pathlib import Path
 
 from episteme.sft.manifest import write_manifest
 from episteme.train.config import TrainConfig, load_config
+
+logger = logging.getLogger(__name__)
 
 PINNED_PACKAGES = (
     "unsloth",
@@ -136,13 +139,43 @@ def training_kwargs(cfg: TrainConfig, repo_id: str) -> dict:
     }
 
 
-def track_pushes(trainer) -> list:
+def prune_hub_history(repo_id: str, api=None) -> int:
+    """Delete the LFS files that the current ``main`` tree of ``repo_id`` does not use.
+
+    The Hub keeps every old upload of ``last-checkpoint/``; this removes them and
+    rewrites the history. Returns the number of files deleted. When the current tree
+    has no LFS file, nothing is deleted: a failed or empty listing must never delete
+    everything. Call it only when no push is in flight.
+    """
+    if api is None:
+        from huggingface_hub import HfApi
+
+        api = HfApi()
+    in_use = {
+        item.lfs.sha256
+        for item in api.list_repo_tree(repo_id, recursive=True)
+        if getattr(item, "lfs", None) is not None
+    }
+    if not in_use:
+        return 0
+    stale = [f for f in api.list_lfs_files(repo_id) if f.file_oid not in in_use]
+    if not stale:
+        return 0
+    api.permanently_delete_lfs_files(repo_id, stale, rewrite_history=True)
+    return len(stale)
+
+
+def track_pushes(trainer, on_idle: Callable[[], object] | None = None) -> list:
     """Collect every checkpoint push job (a ``Future``) the trainer starts.
 
     transformers queues each checkpoint upload as a ``Future`` and replaces its
     ``push_in_progress`` once a push is done, so failed jobs are not kept; its own
     wait never re-raises them. This wraps ``trainer._push_from_checkpoint`` to keep
     every job. Raises ``RuntimeError`` if the trainer has no such hook.
+
+    ``on_idle`` runs before a new push starts, when at least one push is tracked and
+    all are done (nothing is in flight). An exception from it is logged as a warning
+    and does not stop training.
     """
     original = getattr(trainer, "_push_from_checkpoint", None)
     if original is None:
@@ -150,6 +183,13 @@ def track_pushes(trainer) -> list:
     jobs: list = []
 
     def push_and_track(checkpoint_folder):
+        if on_idle is not None and jobs and all(job.done() for job in jobs):
+            try:
+                on_idle()
+            except Exception as exc:
+                logger.warning(
+                    "on_idle after checkpoint pushes failed: %s: %s", type(exc).__name__, exc
+                )
         result = original(checkpoint_folder)
         push = getattr(trainer, "push_in_progress", None)
         for job in getattr(push, "jobs", None) or []:

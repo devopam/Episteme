@@ -1948,6 +1948,8 @@ All repositories are private. The configs hold bare names; the training code add
 
 Each stage has its own repository, so a resume never takes a checkpoint of the other stage.
 
+A run keeps only the newest checkpoint on the Hub. After each push, the run deletes the old uploads (`prune_hub_history`, on by default). A prune never runs while a push is in flight. To keep the old uploads, set `"prune_hub_history": false` in the config. Old uploads cannot be downloaded again after a prune; a resume reads only `last-checkpoint`.
+
 #### 6.5.3 Steps
 
 Set `EPISTEME_RAW_ROOT=D:/episteme/01_raw` on the laptop. Use one round folder outside `<corpus>/`: below it is `D:/episteme/sft_r1`, and the rehearsal folder is `D:/episteme/sft_r1_rehearsal`. Keep run logs in `D:/episteme/_runlogs/sft-r1/`.

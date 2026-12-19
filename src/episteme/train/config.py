@@ -59,6 +59,7 @@ class TrainConfig:
     optim: str = "adamw_8bit"
     logging_steps: int = 10
     save_total_limit: int = 3
+    prune_hub_history: bool = True
 
 
 _STR = (str,)
@@ -96,6 +97,7 @@ _TYPES: dict[str, tuple[tuple[type, ...], bool]] = {
     "optim": (_STR, False),
     "logging_steps": (_INT, False),
     "save_total_limit": (_INT, False),
+    "prune_hub_history": ((bool,), False),
 }
 
 

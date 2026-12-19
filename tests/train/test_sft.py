@@ -50,9 +50,10 @@ def _install_fakes(monkeypatch, tok):
     monkeypatch.setitem(sys.modules, "trl", trl)
     monkeypatch.setattr(sft, "load_model", lambda cfg: (object(), tok))
     monkeypatch.setattr(sft, "resolve_repo", lambda name: f"o/{name}")
-    monkeypatch.setattr(sft, "track_pushes", lambda trainer: [])
+    monkeypatch.setattr(sft, "track_pushes", lambda trainer, on_idle=None: [])
     monkeypatch.setattr(sft, "check_pushes", lambda jobs: {"checkpoint_jobs": 0, "failed": []})
     monkeypatch.setattr(sft, "push_manifest", lambda repo, path: None)
+    monkeypatch.setattr(sft, "prune_hub_history", lambda repo: 0)
     monkeypatch.setattr(sft, "package_versions", lambda: {})
 
 
