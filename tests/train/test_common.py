@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +13,7 @@ from episteme.train.common import (
     PINNED_PACKAGES,
     check_pushes,
     fetch_last_checkpoint,
+    name_hub_base,
     package_versions,
     raise_on_failed_pushes,
     resolve_repo,
@@ -192,3 +194,19 @@ def test_raise_on_failed_pushes():
     raise_on_failed_pushes({"checkpoint_jobs": 2, "failed": []}, "o/r")
     with pytest.raises(RuntimeError, match="1 of 2 checkpoint pushes to o/r failed.*folder gone"):
         raise_on_failed_pushes({"checkpoint_jobs": 2, "failed": ["OSError: folder gone"]}, "o/r")
+
+
+def test_name_hub_base_sets_every_adapter_config():
+    model = SimpleNamespace(
+        peft_config={
+            "default": SimpleNamespace(base_model_name_or_path="data/runs/x-cpt-merged"),
+            "other": SimpleNamespace(base_model_name_or_path="/abs/path"),
+        }
+    )
+    name_hub_base(model, "Qwen/Qwen3-4B")
+    assert {c.base_model_name_or_path for c in model.peft_config.values()} == {"Qwen/Qwen3-4B"}
+
+
+def test_name_hub_base_needs_a_peft_model():
+    with pytest.raises(AttributeError):
+        name_hub_base(SimpleNamespace(), "Qwen/Qwen3-4B")

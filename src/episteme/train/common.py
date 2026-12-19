@@ -179,10 +179,23 @@ def raise_on_failed_pushes(pushes: dict, repo_id: str) -> None:
         )
 
 
+def name_hub_base(model, base_model: str) -> None:
+    """Set ``base_model_name_or_path`` of every adapter config to a Hub id.
+
+    PEFT copies this field into each checkpoint README as ``base_model``.
+    A local path there makes the Hub refuse the push ("Invalid metadata in README.md").
+    Export re-targets the adapter onto ``init_model`` (``retarget_adapter``).
+    So the merge base does not change.
+    """
+    for adapter_cfg in model.peft_config.values():
+        adapter_cfg.base_model_name_or_path = base_model
+
+
 def load_model(cfg: TrainConfig):
     """Load ``init_model`` (or ``base_model``) with Unsloth and add the LoRA adapter.
 
     4-bit loading on T4 (``precision == "fp16"``), 16-bit on A100 (``bf16``).
+    When ``init_model`` is set, the adapter config names ``base_model`` for the Hub.
     """
     from unsloth import FastLanguageModel
 
@@ -203,6 +216,8 @@ def load_model(cfg: TrainConfig):
         use_gradient_checkpointing="unsloth",
         random_state=cfg.seed,
     )
+    if cfg.init_model:
+        name_hub_base(model, cfg.base_model)
     return model, tokenizer
 
 
