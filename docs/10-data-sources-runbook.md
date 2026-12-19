@@ -1948,7 +1948,7 @@ All repositories are private. The configs hold bare names; the training code add
 
 Each stage has its own repository, so a resume never takes a checkpoint of the other stage.
 
-A run keeps only the newest checkpoint on the Hub. After each push, the run deletes the old uploads (`prune_hub_history`, on by default). A prune never runs while a push is in flight. To keep the old uploads, set `"prune_hub_history": false` in the config. Old uploads cannot be downloaded again after a prune; a resume reads only `last-checkpoint`.
+A run keeps only the newest checkpoint on the Hub. After each push, the run deletes the old uploads (`prune_hub_history`, on by default). A prune never runs while a push of the same run is in flight. The prune keeps only the files that the `main` branch uses: do not keep files on other branches of a run repository. Do not run `export` into a run repository while its training run is still active. To keep the old uploads, set `"prune_hub_history": false` in the config. Old uploads cannot be downloaded again after a prune; a resume reads only `last-checkpoint`. Colab check (2026-12-19): 18 pushes left 7 files (2.74 GB, 0 old uploads), and `--resume` from the pruned repository worked.
 
 #### 6.5.3 Steps
 

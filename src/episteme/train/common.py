@@ -145,7 +145,9 @@ def prune_hub_history(repo_id: str, api=None) -> int:
     The Hub keeps every old upload of ``last-checkpoint/``; this removes them and
     rewrites the history. Returns the number of files deleted. When the current tree
     has no LFS file, nothing is deleted: a failed or empty listing must never delete
-    everything. Call it only when no push is in flight.
+    everything. Only files of the ``main`` tree are kept: files used only by another
+    branch are deleted. Call it only when no push to ``repo_id`` is in flight, from
+    this process or another.
     """
     if api is None:
         from huggingface_hub import HfApi
