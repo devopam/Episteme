@@ -104,13 +104,29 @@ def test_strip_drops_a_text_turn_whose_calls_all_failed():
     messages = [
         {"role": "system", "content": "s"},
         {"role": "user", "content": "q"},
-        {"role": "assistant", "content": "Let me revise per the validator feedback.",
-         "tool_calls": [{"id": "f1", "type": "function",
-                         "function": {"name": "final_result", "arguments": "{}"}}]},
+        {
+            "role": "assistant",
+            "content": "Let me revise per the validator feedback.",
+            "tool_calls": [
+                {
+                    "id": "f1",
+                    "type": "function",
+                    "function": {"name": "final_result", "arguments": "{}"},
+                }
+            ],
+        },
         {"role": "tool", "tool_call_id": "f1", "content": '{"error": "bad"}'},
-        {"role": "assistant", "content": "",
-         "tool_calls": [{"id": "f2", "type": "function",
-                         "function": {"name": "final_result", "arguments": "{}"}}]},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "f2",
+                    "type": "function",
+                    "function": {"name": "final_result", "arguments": "{}"},
+                }
+            ],
+        },
     ]
     out = strip_failed_attempts(messages)
     assert [m["role"] for m in out] == ["system", "user", "assistant"]
@@ -121,8 +137,8 @@ def test_strip_keeps_text_and_good_calls_of_a_failed_final_turn():
     # Review Focus 3: a turn with a good ordinary call and a failed final_result
     # keeps its text, the good call and its reply.
     ...  # assistant(content="x", calls=[search s1 (ok reply), final_result f1 (error reply)]),
-         # then assistant(final_result f2). Expect the first turn kept with content "x"
-         # and only call s1; the s1 reply kept; the f1 reply gone.
+    # then assistant(final_result f2). Expect the first turn kept with content "x"
+    # and only call s1; the s1 reply kept; the f1 reply gone.
 ```
 
 The second test's body is for the implementer to write from the comment; use the real `OUTPUT_TOOL` name from `capture.py`.
@@ -150,25 +166,32 @@ The second test's body is for the implementer to write from the comment; use the
 def test_place_gguf_renames_and_tidies(tmp_path):
     gguf = tmp_path / "gguf"
     side = tmp_path / "gguf_gguf"
-    gguf.mkdir(); side.mkdir()
+    gguf.mkdir()
+    side.mkdir()
     (gguf / "model.safetensors").write_bytes(b"w")
     (gguf / "config.json").write_text("{}")
-    q4 = gguf / "x-cpt-merged.Q4_K_M.gguf"; q4.write_bytes(b"4")
-    q5 = side / "x-cpt-merged.Q5_K_M.gguf"; q5.write_bytes(b"5")
+    q4 = gguf / "x-cpt-merged.Q4_K_M.gguf"
+    q4.write_bytes(b"4")
+    q5 = side / "x-cpt-merged.Q5_K_M.gguf"
+    q5.write_bytes(b"5")
     out = place_gguf({"q4_k_m": q4, "q5_k_m": q5}, gguf, "episteme-qwen3-4b-r1")
     assert out == {
         "q4_k_m": gguf / "episteme-qwen3-4b-r1.Q4_K_M.gguf",
         "q5_k_m": gguf / "episteme-qwen3-4b-r1.Q5_K_M.gguf",
     }
     assert sorted(p.name for p in gguf.iterdir()) == [
-        "episteme-qwen3-4b-r1.Q4_K_M.gguf", "episteme-qwen3-4b-r1.Q5_K_M.gguf"]
+        "episteme-qwen3-4b-r1.Q4_K_M.gguf",
+        "episteme-qwen3-4b-r1.Q5_K_M.gguf",
+    ]
     assert out["q5_k_m"].read_bytes() == b"5"
     assert not side.exists()
 
 
 def test_place_gguf_keeps_a_file_already_in_place(tmp_path):
-    gguf = tmp_path / "gguf"; gguf.mkdir()
-    f = gguf / "stem.Q4_K_M.gguf"; f.write_bytes(b"4")
+    gguf = tmp_path / "gguf"
+    gguf.mkdir()
+    f = gguf / "stem.Q4_K_M.gguf"
+    f.write_bytes(b"4")
     assert place_gguf({"q4_k_m": f}, gguf, "stem") == {"q4_k_m": f}
     assert f.read_bytes() == b"4"
 ```
