@@ -10,6 +10,7 @@ import pytest
 from episteme.train.export import (
     check_init_model,
     load_sft_run,
+    place_gguf,
     retarget_adapter,
     select_gguf,
 )
@@ -116,3 +117,36 @@ def test_card_only_refreshes_the_readme_hash_in_export_json(tmp_path, monkeypatc
     files = json.loads((out / "export.json").read_text(encoding="utf-8"))["files"]
     assert files == [{"path": "README.md", "sha256": readme_sha}, gguf]
     assert uploads == ["README.md", "export.json"]
+
+
+def test_place_gguf_renames_and_tidies(tmp_path):
+    gguf = tmp_path / "gguf"
+    side = tmp_path / "gguf_gguf"
+    gguf.mkdir()
+    side.mkdir()
+    (gguf / "model.safetensors").write_bytes(b"w")
+    (gguf / "config.json").write_text("{}")
+    q4 = gguf / "x-cpt-merged.Q4_K_M.gguf"
+    q4.write_bytes(b"4")
+    q5 = side / "x-cpt-merged.Q5_K_M.gguf"
+    q5.write_bytes(b"5")
+    out = place_gguf({"q4_k_m": q4, "q5_k_m": q5}, gguf, "episteme-sft-r1-4b")
+    assert out == {
+        "q4_k_m": gguf / "episteme-sft-r1-4b.Q4_K_M.gguf",
+        "q5_k_m": gguf / "episteme-sft-r1-4b.Q5_K_M.gguf",
+    }
+    assert sorted(p.name for p in gguf.iterdir()) == [
+        "episteme-sft-r1-4b.Q4_K_M.gguf",
+        "episteme-sft-r1-4b.Q5_K_M.gguf",
+    ]
+    assert out["q5_k_m"].read_bytes() == b"5"
+    assert not side.exists()
+
+
+def test_place_gguf_keeps_a_file_already_in_place(tmp_path):
+    gguf = tmp_path / "gguf"
+    gguf.mkdir()
+    f = gguf / "stem.Q4_K_M.gguf"
+    f.write_bytes(b"4")
+    assert place_gguf({"q4_k_m": f}, gguf, "stem") == {"q4_k_m": f}
+    assert f.read_bytes() == b"4"

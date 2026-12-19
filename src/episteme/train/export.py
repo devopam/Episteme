@@ -112,6 +112,37 @@ def _gguf_files(gguf_dir: Path) -> list[Path]:
     return found
 
 
+def place_gguf(found: dict[str, Path], gguf_dir: Path, stem: str) -> dict[str, Path]:
+    """Name the selected GGUF files after ``stem`` and remove everything else.
+
+    Unsloth names the files after the merge base (``init_model``) and leaves a
+    staging copy of the weights in ``gguf/``. Only the selected GGUF files stay.
+    Each file is moved before any removal. Return quant -> new path.
+    """
+    gguf_dir = Path(gguf_dir)
+    placed: dict[str, Path] = {}
+    for quant, path in found.items():
+        target = gguf_dir / f"{stem}.{quant.upper()}.gguf"
+        if Path(path).resolve() != target.resolve():
+            shutil.move(str(path), target)
+        placed[quant] = target
+    keep = {p.resolve() for p in placed.values()}
+    for d in (gguf_dir, Path(f"{gguf_dir}_gguf")):
+        if not d.is_dir():
+            continue
+        for item in list(d.iterdir()):
+            if d == gguf_dir and item.resolve() in keep:
+                continue
+            if item.is_dir():
+                shutil.rmtree(item)
+            else:
+                item.unlink()
+    sibling = Path(f"{gguf_dir}_gguf")
+    if sibling.is_dir():
+        sibling.rmdir()
+    return placed
+
+
 def _file_list(out_dir: Path, rel_paths: Iterable[str]) -> list[dict]:
     return [{"path": rel, "sha256": sha256_file(out_dir / rel)} for rel in sorted(rel_paths)]
 
@@ -148,12 +179,9 @@ def export(
     model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")
     model.save_pretrained_gguf(str(gguf_dir), tokenizer, quantization_method=list(quants))
     gguf_dir.mkdir(exist_ok=True)
-    selected = {}
-    for quant, path in select_gguf(_gguf_files(gguf_dir), quants).items():
-        target = gguf_dir / path.name
-        if path.resolve() != target.resolve():
-            shutil.move(str(path), target)
-        selected[quant] = target
+    selected = place_gguf(
+        select_gguf(_gguf_files(gguf_dir), quants), gguf_dir, repo_id.split("/")[-1]
+    )
 
     (out_dir / "README.md").write_text(readme, encoding="utf-8")
     rel = ["README.md"]
