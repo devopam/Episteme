@@ -8,7 +8,9 @@ from pathlib import Path
 import pytest
 
 from episteme.train.export import (
+    _gguf_files,
     check_init_model,
+    clear_gguf_dirs,
     load_sft_run,
     place_gguf,
     retarget_adapter,
@@ -130,14 +132,14 @@ def test_place_gguf_renames_and_tidies(tmp_path):
     q4.write_bytes(b"4")
     q5 = side / "x-cpt-merged.Q5_K_M.gguf"
     q5.write_bytes(b"5")
-    out = place_gguf({"q4_k_m": q4, "q5_k_m": q5}, gguf, "episteme-sft-r1-4b")
+    out = place_gguf({"q4_k_m": q4, "q5_k_m": q5}, gguf, "episteme-qwen3-4b-r1")
     assert out == {
-        "q4_k_m": gguf / "episteme-sft-r1-4b.Q4_K_M.gguf",
-        "q5_k_m": gguf / "episteme-sft-r1-4b.Q5_K_M.gguf",
+        "q4_k_m": gguf / "episteme-qwen3-4b-r1.Q4_K_M.gguf",
+        "q5_k_m": gguf / "episteme-qwen3-4b-r1.Q5_K_M.gguf",
     }
     assert sorted(p.name for p in gguf.iterdir()) == [
-        "episteme-sft-r1-4b.Q4_K_M.gguf",
-        "episteme-sft-r1-4b.Q5_K_M.gguf",
+        "episteme-qwen3-4b-r1.Q4_K_M.gguf",
+        "episteme-qwen3-4b-r1.Q5_K_M.gguf",
     ]
     assert out["q5_k_m"].read_bytes() == b"5"
     assert not side.exists()
@@ -150,3 +152,34 @@ def test_place_gguf_keeps_a_file_already_in_place(tmp_path):
     f.write_bytes(b"4")
     assert place_gguf({"q4_k_m": f}, gguf, "stem") == {"q4_k_m": f}
     assert f.read_bytes() == b"4"
+
+
+def test_clear_gguf_dirs_removes_both_folders_only(tmp_path):
+    gguf = tmp_path / "gguf"
+    side = tmp_path / "gguf_gguf"
+    (gguf / "sub").mkdir(parents=True)
+    side.mkdir()
+    (gguf / "sub" / "a.gguf").write_bytes(b"a")
+    (side / "b.gguf").write_bytes(b"b")
+    (tmp_path / "merged").mkdir()
+    (tmp_path / "merged" / "x").write_text("x")
+    clear_gguf_dirs(gguf)
+    assert not gguf.exists()
+    assert not side.exists()
+    assert (tmp_path / "merged" / "x").read_text() == "x"
+
+
+def test_clear_gguf_dirs_is_a_no_op_without_folders(tmp_path):
+    clear_gguf_dirs(tmp_path / "gguf")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_second_export_run_gives_one_file_per_quant(tmp_path):
+    gguf = tmp_path / "gguf"
+    quants = ["q4_k_m"]
+    for _ in range(2):
+        clear_gguf_dirs(gguf)
+        gguf.mkdir()
+        (gguf / "x-cpt-merged.Q4_K_M.gguf").write_bytes(b"4")
+        place_gguf(select_gguf(_gguf_files(gguf), quants), gguf, "repo")
+        assert [p.name for p in gguf.iterdir()] == ["repo.Q4_K_M.gguf"]

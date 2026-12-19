@@ -69,7 +69,7 @@ the export file list (the upload already sends only the listed files).
   dropped with the messages that answer it, text or not. The docstring changes to match.
 - `episteme.train.export.export`: each selected GGUF moves to
   `gguf/<repo name>.<QUANT>.gguf` (`<repo name>` is the part of `repo_id` after `/`,
-  `<QUANT>` the quant in upper case, for example `episteme-sft-r1-4b.Q4_K_M.gguf`).
+  `<QUANT>` the quant in upper case, for example `episteme-qwen3-4b-r1.Q4_K_M.gguf`).
   After the move, every other file and folder in `gguf/` is removed, and the
   `<gguf>_gguf` sibling is removed.
 - Docs: runbook 6.5 step 8 adds the Colab CLI route (owner-optional) and its Windows

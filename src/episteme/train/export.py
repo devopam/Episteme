@@ -103,6 +103,13 @@ def select_gguf(paths: Iterable[Path], quants: Iterable[str]) -> dict[str, Path]
     return out
 
 
+def clear_gguf_dirs(gguf_dir: Path) -> None:
+    """Remove ``gguf_dir`` and its ``<dir>_gguf`` sibling from an earlier export."""
+    for d in (Path(gguf_dir), Path(f"{gguf_dir}_gguf")):
+        if d.is_dir():
+            shutil.rmtree(d)
+
+
 def _gguf_files(gguf_dir: Path) -> list[Path]:
     # Unsloth versions differ: files land in the directory or in a "<dir>_gguf" sibling.
     found = []
@@ -177,6 +184,7 @@ def export(
     )
     merged_dir, gguf_dir = out_dir / "merged", out_dir / "gguf"
     model.save_pretrained_merged(str(merged_dir), tokenizer, save_method="merged_16bit")
+    clear_gguf_dirs(gguf_dir)
     model.save_pretrained_gguf(str(gguf_dir), tokenizer, quantization_method=list(quants))
     gguf_dir.mkdir(exist_ok=True)
     selected = place_gguf(

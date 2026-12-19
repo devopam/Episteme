@@ -2091,7 +2091,7 @@ Or run it from the laptop with the Colab CLI (`colab`, 0.8.1):
 
 - Start the runtime: `colab new -s r1reh --gpu T4`.
 - Run each notebook cell with `colab exec -s r1reh --timeout 0`. Give the code on stdin.
-- Give the token with `--env HF_TOKEN=...`. Take the value from the sourced `.env`. Never print it. This replaces the secret-store cell.
+- Give the token with `--env "HF_TOKEN=$HF_TOKEN"`. Run the command in the shell where you sourced `.env` (`set -a; . ./.env; set +a`). Never type the value. This replaces the secret-store cell.
 - Send the MedQA file with `colab upload`.
 - At the end, run `colab stop -s r1reh`.
 - On Windows, set `PYTHONIOENCODING=utf-8`. Unsloth prints emoji, and the CLI fails on cp1252.
@@ -2148,8 +2148,8 @@ cmake -S /workspace/llama.cpp -B /workspace/llama.cpp/build -DGGML_CUDA=ON && cm
 |---|---|
 | Qwen3-4B base | the file of section 5.23.1 (check its sha256) |
 | Qwen3-1.7B base | a Qwen3-1.7B Q4_K_M file; record its source repository, revision and sha256 in the round notes |
-| Qwen3-4B tuned | `/workspace/models/episteme-qwen3-4b-r1/gguf/<Q4_K_M file>` |
-| Qwen3-1.7B tuned | `/workspace/models/episteme-qwen3-1.7b-r1/gguf/<Q4_K_M file>` |
+| Qwen3-4B tuned | `/workspace/models/episteme-qwen3-4b-r1/gguf/episteme-qwen3-4b-r1.Q4_K_M.gguf` |
+| Qwen3-1.7B tuned | `/workspace/models/episteme-qwen3-1.7b-r1/gguf/episteme-qwen3-1.7b-r1.Q4_K_M.gguf` |
 
 The server listens on loopback only. Give each model its own alias, for example `qwen3-4b-base` and `qwen3-4b-r1`. PydanticAI chooses the tool-schema profile from this name, and the training records use the profile of `qwen3-4b` (`RENDER_MODEL` in `src/episteme/sft/render.py`). So start every alias with `qwen3-`, and do not put `o3`, `4o` or `4.1` in it.
 
