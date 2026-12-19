@@ -82,3 +82,31 @@ the export file list (the upload already sends only the listed files).
 
 Test doubles for the PEFT model (a simple object with a `peft_config` dict) and for the
 Unsloth GGUF output (files in a temp folder).
+
+## Addendum (owner 2026-12-19): prune old checkpoint uploads on the Hub
+
+The Colab check of this branch hit "Private storage limit reached" on the Hub. Each
+checkpoint push replaces `last-checkpoint/`, but the Hub keeps every old version: the
+CPT rehearsal repo held 95.7 GB (adapter files with the full embedding matrices, and
+optimizer state). The round configs push every 30 minutes; the 4B and 1.7B CPT runs
+would keep about 210 GB. The owner chose "prune old uploads" over a paid plan or fewer
+pushes, and deleted the two rehearsal repos (98 GB freed).
+
+- `episteme.train.common.prune_hub_history(repo_id, api=None) -> int`: lists the LFS
+  files of the current `main` tree (`list_repo_tree(recursive=True)`, `RepoFile.lfs.sha256`)
+  and all LFS files of the repo (`list_lfs_files`, `LFSFileInfo.file_oid`). It deletes the
+  ones that the current tree does not use with
+  `permanently_delete_lfs_files(..., rewrite_history=True)` and returns how many. When the
+  current tree has no LFS file, it deletes nothing (a failed or empty listing must never
+  delete everything).
+- `track_pushes(trainer, on_idle=None)`: before it starts a new checkpoint push, it calls
+  `on_idle()` when there is at least one tracked push and all of them are done. No prune
+  runs while a push is in flight, because the in-flight push has uploaded files that no
+  commit uses yet. An exception from `on_idle` is logged as a warning and does not stop
+  training.
+- CPT and SFT runs pass `on_idle` that prunes their repo, and prune once more after
+  `push_manifest` (best effort, warning on failure). A new config field
+  `prune_hub_history: bool = True` turns it off.
+- Cost if wrong: old checkpoint revisions of the run repo cannot be downloaded (accepted:
+  resume reads only `last-checkpoint`). A bug that deletes a current file breaks resume;
+  the empty-tree guard and the in-flight rule protect against it.

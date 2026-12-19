@@ -192,3 +192,29 @@ def test_place_gguf_keeps_a_file_already_in_place(tmp_path):
 - [ ] **Step 2: Drift log.** Add an entry `- 2026-12-19: SFT round 1 rehearsal (step 8) and its fixes.` with sub-bullets: the check results (1-6, 8, 9 pass; Hub step 36 vs local 45 at the kill; CPT resume to step 219 of 300, time limit; MedQA 8/20 shows only that scoring runs; Hub template differs in text from the GGUF fixture but renders all 240 rehearsal records the same); check 7 failure and fix (Task 1, approach A of the spec, B and C rejected); the data fixes (Task 2; round 1 data was cleaned by a one-off script, sha256 `22f69545fb70a09ceb525d5f233b0cfcf420b33a361e06674e69805693fdecba`); the export tidy (Task 3).
 
 - [ ] **Step 3: Commit** `docs(sft): record the Colab rehearsal and the CLI route`.
+
+### Task 5: Prune old checkpoint uploads on the Hub (owner 2026-12-19)
+
+Spec: the addendum at the end of the design doc.
+
+**Files:**
+- Modify: `src/episteme/train/common.py` (new `prune_hub_history`; `track_pushes` gains `on_idle`)
+- Modify: `src/episteme/train/config.py` (`TrainConfig.prune_hub_history: bool = True`, with its type check like the other bool fields)
+- Modify: `src/episteme/train/cpt.py`, `src/episteme/train/sft.py` (pass `on_idle`; prune after `push_manifest`)
+- Test: `tests/train/test_common.py`, and the config test file that covers the field list
+
+**Interfaces:**
+- Produces: `prune_hub_history(repo_id: str, api=None) -> int`; `track_pushes(trainer, on_idle: Callable[[], object] | None = None) -> list`
+
+- [ ] **Step 1: Write the failing tests** (fake `api` object with `list_repo_tree`, `list_lfs_files`, `permanently_delete_lfs_files` that records its call):
+  - `test_prune_deletes_only_lfs_files_the_head_tree_does_not_use`: head tree has LFS sha `a`; LFS list has `a`, `b`, `c` → deletes `b`, `c` with `rewrite_history=True`; returns 2.
+  - `test_prune_deletes_nothing_when_the_head_tree_has_no_lfs_file`: head tree empty (or only non-LFS files) → no delete call; returns 0.
+  - `test_prune_deletes_nothing_when_nothing_is_stale` → no delete call; returns 0.
+  - `test_track_pushes_calls_on_idle_only_when_every_push_is_done`: fake trainer whose `_push_from_checkpoint` appends a fake job (with `done()`) to `trainer.push_in_progress.jobs`. First push: no call (no job yet). Second push while job 1 is not done: no call. Third push after all done: one call.
+  - `test_track_pushes_logs_and_continues_when_on_idle_raises` (use `caplog`): the push still runs.
+  - Config: `prune_hub_history` defaults to True and rejects a non-bool.
+- [ ] **Step 2: Run** them — expected FAIL.
+- [ ] **Step 3: Implement** per the addendum. In `cpt.py` and `sft.py`: `on_idle=(lambda: prune_hub_history(repo_id)) if cfg.prune_hub_history else None`; after `push_manifest(...)`, when the flag is on, call `prune_hub_history(repo_id)` in a `try`/`except Exception` that logs a warning with the count or the error. Keep `raise_on_failed_pushes` last.
+- [ ] **Step 4: Run** `uv run pytest tests/train -m "not pg" -q` — expected PASS.
+- [ ] **Step 5: Docs.** Runbook 6.5: one short paragraph near the Hub repositories table (6.5.2): runs keep only the newest checkpoint on the Hub; old uploads are deleted after each push (`prune_hub_history`, on by default); set `"prune_hub_history": false` in a config to keep them. Drift log: add a sub-bullet to the 2026-12-19 entry (storage limit, 95.7 GB, owner choice, rehearsal repos deleted by the owner's yes).
+- [ ] **Step 6: Commit** `feat(train): prune old checkpoint uploads on the Hub`.
