@@ -2087,6 +2087,18 @@ hf upload <hf user>/episteme-sft-r1-data D:/episteme/sft_r1_rehearsal sft_r1_reh
 8. The GGUF files of the Unsloth list of quants are where `export` looks for them (`export.json` lists `gguf/` files for `q4_k_m` and `q5_k_m`).
 9. `mcq --limit 20` gives a result file.
 
+Or run it from the laptop with the Colab CLI (`colab`, 0.8.1):
+
+- Start the runtime: `colab new -s r1reh --gpu T4`.
+- Run each notebook cell with `colab exec -s r1reh --timeout 0`. Give the code on stdin.
+- Give the token with `--env HF_TOKEN=...`. Take the value from the sourced `.env`. Never print it. This replaces the secret-store cell.
+- Send the MedQA file with `colab upload`.
+- At the end, run `colab stop -s r1reh`.
+- On Windows, set `PYTHONIOENCODING=utf-8`. Unsloth prints emoji, and the CLI fails on cp1252.
+- In Git Bash, set `MSYS_NO_PATHCONV=1`. Without it, `/content/...` becomes a Windows path.
+
+The 2026-12-19 rehearsal used about 2.3 compute units.
+
 Judge two open minors here and record the decision:
 
 - Minor 2: after a resume on a new disk, CPT tokenizes the whole slice again. Note the time. If it is long for the real slice, keep the run folder on the pod volume.
