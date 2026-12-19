@@ -257,3 +257,13 @@ def test_sft_examples_mask_prompt_and_drop_over_length():
     assert counts["dropped_over_length_grounded_qa"] == 3
     assert counts["dropped_over_length_background"] == 2
     assert counts["dropped_over_length_medquad"] == 0
+
+
+def test_prepare_messages_drops_reasoning_content():
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "a", "reasoning_content": "thinking"},
+    ]
+    out = prepare_messages(messages)
+    assert all("reasoning_content" not in m for m in out)
+    assert messages[1]["reasoning_content"] == "thinking"  # input not changed

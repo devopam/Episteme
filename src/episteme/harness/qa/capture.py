@@ -84,7 +84,8 @@ def strip_failed_attempts(messages: list[dict]) -> list[dict]:
     - An assistant turn with a ``final_result`` call whose tool reply is a retry prompt
       (``{"error": ...}``) lost that call and its reply. Calls of the same turn whose
       replies are retry prompts too go with it; calls that succeeded stay, with their
-      replies. A turn with no call left and no text goes.
+      replies. A turn with no call left goes, text or not: the text is a note on the
+      failed attempt.
     - An assistant turn with no tool calls (plain text) before the last assistant message
       is a refused text output: it goes, with the messages up to the next assistant turn
       (the retry prompt and any system note on it).
@@ -123,11 +124,9 @@ def strip_failed_attempts(messages: list[dict]) -> list[dict]:
             }
             drop_ids |= gone
             kept = [copy.deepcopy(c) for c in calls if c["id"] not in gone]
-            if kept or m.get("content"):
+            if kept:
                 turn = copy.deepcopy(m)
                 turn["tool_calls"] = kept
-                if not kept:
-                    del turn["tool_calls"]
                 out.append(turn)
             else:
                 skipping = True  # the whole request answers the dropped turn

@@ -440,3 +440,41 @@ def test_teacher_key_not_in_trace_on_http_error():
     dumped = json.dumps(result.trace.to_json(), default=str)
     assert KEY not in dumped
     assert KEY not in repr(model) and KEY not in str(model)
+
+
+def test_strip_drops_a_text_turn_whose_calls_all_failed():
+    msgs = [
+        SYS,
+        USER,
+        {
+            "role": "assistant",
+            "content": "Let me revise per the validator feedback.",
+            "tool_calls": [_tc("f1", "final_result")],
+        },
+        {"role": "tool", "tool_call_id": "f1", "content": '{"error": "bad"}'},
+        {"role": "assistant", "content": "", "tool_calls": [_tc("f2", "final_result")]},
+    ]
+    out = strip_failed_attempts(msgs)
+    assert [m["role"] for m in out] == ["system", "user", "assistant"]
+    assert out[-1]["tool_calls"][0]["id"] == "f2"
+
+
+def test_strip_keeps_text_and_good_calls_of_a_failed_final_turn():
+    msgs = [
+        SYS,
+        USER,
+        {
+            "role": "assistant",
+            "content": "x",
+            "tool_calls": [_tc("s1", "search_passages"), _tc("f1", "final_result")],
+        },
+        {"role": "tool", "tool_call_id": "s1", "content": '{"hits": []}'},
+        {"role": "tool", "tool_call_id": "f1", "content": '{"error": "bad"}'},
+        {"role": "assistant", "content": "", "tool_calls": [_tc("f2", "final_result")]},
+    ]
+    out = strip_failed_attempts(msgs)
+    assert out[2]["content"] == "x"
+    assert [c["id"] for c in out[2]["tool_calls"]] == ["s1"]
+    assert out[3] == msgs[3]
+    assert all(m.get("tool_call_id") != "f1" for m in out)
+    assert out[-1]["tool_calls"][0]["id"] == "f2"
