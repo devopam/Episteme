@@ -119,10 +119,14 @@ def prepare_messages(messages: list[dict]) -> list[dict]:
     mapping writes it) set to ``""``: the Qwen3 template runs ``'</think>' in
     message.content`` and fails on None.
 
+    ``reasoning_content`` is dropped: the Qwen3 template renders it as a ``<think>``
+    block, and training has thinking off.
+
     Raises ``ValueError`` when an argument string is not a JSON object.
     """
     out = copy.deepcopy(messages)
     for msg in out:
+        msg.pop("reasoning_content", None)
         if "content" in msg and msg["content"] is None:
             msg["content"] = ""
         for call in msg.get("tool_calls") or []:

@@ -1948,6 +1948,8 @@ All repositories are private. The configs hold bare names; the training code add
 
 Each stage has its own repository, so a resume never takes a checkpoint of the other stage.
 
+A run keeps only the newest checkpoint on the Hub. After each push, the run deletes the old uploads (`prune_hub_history`, on by default). A prune never runs while a push of the same run is in flight. The prune keeps only the files that the `main` branch uses: do not keep files on other branches of a run repository. Do not run `export` into a run repository while its training run is still active. To keep the old uploads, set `"prune_hub_history": false` in the config. Old uploads cannot be downloaded again after a prune; a resume reads only `last-checkpoint`. Colab check (2026-12-19): 18 pushes left 7 files (2.74 GB, 0 old uploads), and `--resume` from the pruned repository worked.
+
 #### 6.5.3 Steps
 
 Set `EPISTEME_RAW_ROOT=D:/episteme/01_raw` on the laptop. Use one round folder outside `<corpus>/`: below it is `D:/episteme/sft_r1`, and the rehearsal folder is `D:/episteme/sft_r1_rehearsal`. Keep run logs in `D:/episteme/_runlogs/sft-r1/`.
@@ -2087,6 +2089,18 @@ hf upload <hf user>/episteme-sft-r1-data D:/episteme/sft_r1_rehearsal sft_r1_reh
 8. The GGUF files of the Unsloth list of quants are where `export` looks for them (`export.json` lists `gguf/` files for `q4_k_m` and `q5_k_m`).
 9. `mcq --limit 20` gives a result file.
 
+Or run it from the laptop with the Colab CLI (`colab`, 0.8.1):
+
+- Start the runtime: `colab new -s r1reh --gpu T4`.
+- Run each notebook cell with `colab exec -s r1reh --timeout 0`. Give the code on stdin.
+- Give the token with `--env "HF_TOKEN=$HF_TOKEN"`. Run the command in the shell where you sourced `.env` (`set -a; . ./.env; set +a`). Never type the value. This replaces the secret-store cell.
+- Send the MedQA file with `colab upload`.
+- At the end, run `colab stop -s r1reh`.
+- On Windows, set `PYTHONIOENCODING=utf-8`. Unsloth prints emoji, and the CLI fails on cp1252.
+- In Git Bash, set `MSYS_NO_PATHCONV=1`. Without it, `/content/...` becomes a Windows path.
+
+The 2026-12-19 rehearsal used about 2.3 compute units.
+
 Judge two open minors here and record the decision:
 
 - Minor 2: after a resume on a new disk, CPT tokenizes the whole slice again. Note the time. If it is long for the real slice, keep the run folder on the pod volume.
@@ -2136,8 +2150,8 @@ cmake -S /workspace/llama.cpp -B /workspace/llama.cpp/build -DGGML_CUDA=ON && cm
 |---|---|
 | Qwen3-4B base | the file of section 5.23.1 (check its sha256) |
 | Qwen3-1.7B base | a Qwen3-1.7B Q4_K_M file; record its source repository, revision and sha256 in the round notes |
-| Qwen3-4B tuned | `/workspace/models/episteme-qwen3-4b-r1/gguf/<Q4_K_M file>` |
-| Qwen3-1.7B tuned | `/workspace/models/episteme-qwen3-1.7b-r1/gguf/<Q4_K_M file>` |
+| Qwen3-4B tuned | `/workspace/models/episteme-qwen3-4b-r1/gguf/episteme-qwen3-4b-r1.Q4_K_M.gguf` |
+| Qwen3-1.7B tuned | `/workspace/models/episteme-qwen3-1.7b-r1/gguf/episteme-qwen3-1.7b-r1.Q4_K_M.gguf` |
 
 The server listens on loopback only. Give each model its own alias, for example `qwen3-4b-base` and `qwen3-4b-r1`. PydanticAI chooses the tool-schema profile from this name, and the training records use the profile of `qwen3-4b` (`RENDER_MODEL` in `src/episteme/sft/render.py`). So start every alias with `qwen3-`, and do not put `o3`, `4o` or `4.1` in it.
 

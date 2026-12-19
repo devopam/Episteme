@@ -15,6 +15,7 @@ completion only. An example longer than ``max_seq_len`` tokens is dropped and co
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from episteme.train.common import (
     load_model,
     load_stage_config,
     package_versions,
+    prune_hub_history,
     push_manifest,
     raise_on_failed_pushes,
     resolve_repo,
@@ -33,6 +35,8 @@ from episteme.train.common import (
     write_run_manifest,
 )
 from episteme.train.data import make_turn_renderer, sft_examples, sft_records
+
+logger = logging.getLogger(__name__)
 
 
 def _split_counts(split: str, counts: dict[str, int]) -> dict[str, int]:
@@ -94,7 +98,9 @@ def run(config_path: Path, *, resume: bool | None = None) -> dict:
         ),
         callbacks=[timer],
     )
-    push_jobs = track_pushes(trainer)
+    push_jobs = track_pushes(
+        trainer, on_idle=(lambda: prune_hub_history(repo_id)) if cfg.prune_hub_history else None
+    )
     trainer.train(resume_from_checkpoint=str(ckpt) if ckpt else None)
     pushes = check_pushes(push_jobs)
     trainer.save_model()  # adapter to output_dir; pushes to the Hub repository
@@ -122,6 +128,13 @@ def run(config_path: Path, *, resume: bool | None = None) -> dict:
         metrics=metrics,
     )
     push_manifest(repo_id, out / "manifest.json")
+    if cfg.prune_hub_history:
+        try:
+            logger.info("pruned %d old Hub uploads of %s", prune_hub_history(repo_id), repo_id)
+        except Exception as exc:
+            logger.warning(
+                "could not prune Hub uploads of %s: %s: %s", repo_id, type(exc).__name__, exc
+            )
     # Recorded first, then raised: the adapter and manifest are saved either way.
     raise_on_failed_pushes(pushes, repo_id)
     return manifest
