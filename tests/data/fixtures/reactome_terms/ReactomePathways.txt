@@ -1,0 +1,4 @@
+R-HSA-109581	Apoptosis	Homo sapiens
+R-HSA-166016	Toll Like Receptor 4 (TLR4) Cascade	Homo sapiens
+R-MMU-109581	Apoptosis	Mus musculus
+R-HSA-999999	No summation pathway	Homo sapiens
