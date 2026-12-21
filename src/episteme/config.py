@@ -410,6 +410,20 @@ LOOKUP_SOURCE_SUBSETS: dict[str, str] = {
     "pubmed": "open_metadata",
     "openfda_faers": "pending",
 }
+# Ontology term lookups (``find_terms``): the licence subsets a trajectory capture accepts
+# per system. The licence of a term is ``<licence> (<subset>)`` (migration 0024). HPO is
+# ``open_metadata`` (owner 2026-12-21: capture accepts commercial and unknown licences);
+# every other system must be ``commercial``.
+TERM_LICENCE_SUBSETS: dict[str, tuple[str, ...]] = {
+    "mesh": ("commercial",),
+    "mondo": ("commercial",),
+    "hpo": ("commercial", "open_metadata"),
+    "go": ("commercial",),
+    "reactome": ("commercial",),
+}
+# A trajectory is kept only when its plan names at most this many tools (SFT round 2:
+# round 1 plans named 5 and the tuned models named too many).
+DEFAULT_CAPTURE_MAX_PLAN_TOOLS = 3
 _SLICE_CAP_PREFIX = "EPISTEME_SLICE_MAX_BYTES_"
 # SQL lookup API (schema episteme_api): rows a public function returns, per family, as
 # (default, max). Env override per family: EPISTEME_API_LIMIT_<FAMILY>=<default>,<max>.

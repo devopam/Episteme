@@ -325,6 +325,23 @@ def _cpt_count(train: list[dict], share: float, cpt_tokens: int | None) -> int:
     return max(0, min(count, len(train)))
 
 
+def _check_shares(
+    counts: dict[str, int], min_share: dict[str, float], max_share: dict[str, float]
+) -> None:
+    """Raise ``ValueError`` when the share of a kind in the train records is outside its
+    bound. ``counts`` holds ``<kind>_train`` record counts."""
+    kinds = sorted(k[: -len("_train")] for k in counts if k.endswith("_train") and k != "train")
+    total = sum(counts[f"{k}_train"] for k in kinds)
+    problems: list[str] = []
+    for bound, limits in (("min", min_share), ("max", max_share)):
+        for kind, limit in sorted(limits.items()):
+            share = counts.get(f"{kind}_train", 0) / total if total else 0.0
+            if (bound == "min" and share < limit) or (bound == "max" and share > limit):
+                problems.append(f"{kind} share {share:.3f} is outside {bound} {limit}")
+    if problems:
+        raise ValueError("train split shares: " + "; ".join(problems))
+
+
 def assemble(
     inputs: dict[str, Path],
     out_dir: Path,
@@ -333,6 +350,8 @@ def assemble(
     seed: int,
     cpt_chat_share: float = 0.05,
     cpt_tokens: int | None = None,
+    min_share: dict[str, float] | None = None,
+    max_share: dict[str, float] | None = None,
 ) -> dict:
     """Assemble one training round from training records (``{kind: path}``).
 
@@ -343,8 +362,11 @@ def assemble(
     ``cpt_chat_share * len(train)`` when ``cpt_tokens`` is None, at most all of train.
 
     Returns ``{"counts": ..., "shortfall": {kind: rows short}, "config_hash": ...}``.
+    ``min_share`` and ``max_share`` (``{kind: fraction}``) bound the share of a kind in
+    the records of the ``train`` split (a ``tool_use`` row has two records).
     Raises ``ValueError`` before writing anything for a kind without a target, a record
-    of another kind or without a row, or a record from ``EVAL_ONLY_SOURCES``."""
+    of another kind or without a row, a record from ``EVAL_ONLY_SOURCES``, or a share
+    outside its bound."""
     no_target = sorted(set(inputs) - set(targets))
     if no_target:
         raise ValueError(f"no target for kinds {no_target}")
@@ -383,6 +405,7 @@ def assemble(
             split_groups[split].append(group)
             counts[f"{kind}_{split}"] += len(group)
 
+    _check_shares(counts, min_share or {}, max_share or {})
     out_dir.mkdir(parents=True, exist_ok=True)
     split_records: dict[str, list[dict]] = {}
     for split in SPLITS:

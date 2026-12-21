@@ -26,7 +26,16 @@ KINDS: tuple[str, ...] = (
     "background",
     "tool_question",
 )
-ToolQuestionKind = Literal["literature", "drug_fact"]
+ToolQuestionKind = Literal[
+    "literature",
+    "drug_fact",
+    # Round 2: ontology lookups (find_terms) and the five question kinds.
+    "both",
+    "model_only",
+    "db_only",
+    "no_answer_model",
+    "no_answer_db",
+]
 TOOL_QUESTION_KINDS: tuple[str, ...] = get_args(ToolQuestionKind)
 
 _JSON_ONLY = "Reply with one JSON object and nothing else: no prose, no code fence, no comment."
@@ -79,12 +88,23 @@ PROMPTS: dict[str, str] = {
     ),
     "tool_question": (
         "You write questions for a medical assistant that answers with read-only tools: a"
-        " literature search and drug-fact lookups (approvals, labels, trials). The users are"
+        " literature search, drug-fact lookups (approvals, labels, trials) and ontology term"
+        " lookups. The users are"
         " researchers and pharmacovigilance staff. You get a kind and a topic. For the kind"
         ' "drug_fact", write one question about the approval status, the current label or'
         " the clinical trials of the topic substance, and name the substance. For the kind"
         ' "literature", write one short clinical question about the topic. Write one'
-        " question of one sentence, with no answer. " + _JSON_ONLY + ' Keys: "question"'
+        " question of one sentence, with no answer. For the ontology kinds the topic is a term"
+        ' label and "system" names its ontology (mondo: diseases, hpo: phenotypes, go:'
+        " biological terms, reactome: pathways, mesh: descriptors). Never write a term"
+        ' identifier. For the kind "db_only", ask for the ontology term of the topic in plain'
+        ' words. For "both", ask what the topic means and for its term in the system. For'
+        ' "no_answer_db", ask for the term of an invented concept built from the topic that'
+        ' no ontology holds. For "model_only", ask a general-knowledge question about the'
+        ' topic that needs no lookup. For "no_answer_model", ask for a specific fact about'
+        " the topic that no model can know, such as an invented study result. "
+        + _JSON_ONLY
+        + ' Keys: "question"'
         " (string)."
     ),
 }
@@ -319,6 +339,8 @@ def build_messages(kind: str, row: dict) -> list[dict]:
         user = {"passage": row["text"]}
     elif kind == "tool_question":
         user = {"kind": row["kind"], "topic": row["topic"]}
+        if row.get("system"):
+            user["system"] = row["system"]
     elif kind == "tool_draft":
         user = {
             "task": row["task"],

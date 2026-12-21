@@ -1,0 +1,26 @@
+{
+  "round": 2,
+  "verification_file": "tests/reference/data/qa_verification_r2.json",
+  "onto_questions": {
+    "per_system": {
+      "mondo": 800,
+      "hpo": 800,
+      "go": 500,
+      "reactome": 300,
+      "mesh": 800
+    },
+    "kinds": ["both", "db_only", "no_answer_db"]
+  },
+  "assemble": {
+    "from_round_1": ["grounded_qa", "background", "medquad"],
+    "targets": {
+      "medquad": 2000,
+      "grounded_qa": 3000,
+      "background": 1500,
+      "abstain": 800,
+      "tool_use": 3000
+    },
+    "min_share": {"tool_use": 0.3},
+    "max_share": {"abstain": 0.08}
+  }
+}

@@ -101,8 +101,13 @@ def test_load_config_rejects_bad_values(tmp_path, over):
         load_config(_write(tmp_path, _base(**over)))
 
 
-def _configs() -> dict[str, TrainConfig]:
+def _all_configs() -> dict[str, TrainConfig]:
     return {p.stem: load_config(p) for p in sorted(CONFIG_DIR.glob("*.json"))}
+
+
+def _configs() -> dict[str, TrainConfig]:
+    """The round 1 configs (round 2 has its own test, ``test_configs_r2``)."""
+    return {k: v for k, v in _all_configs().items() if k.startswith("r1-")}
 
 
 def test_configs_valid():
@@ -143,7 +148,7 @@ def test_configs_valid():
 
 def test_config_hub_repos_and_outputs_unique():
     """Stages never share a Hub repo: both would write ``last-checkpoint/``."""
-    cfgs = _configs().values()
+    cfgs = _all_configs().values()
     repos = [c.hub_repo for c in cfgs]
     outs = [c.output_dir for c in cfgs]
     assert len(set(repos)) == len(repos) and len(set(outs)) == len(outs)

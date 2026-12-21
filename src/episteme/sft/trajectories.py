@@ -15,6 +15,11 @@ Rejection reasons, in the order they are checked:
   a verification entry of its kind (``too_close``). No request is sent.
 - ``status_limit``, ``over_context``, ``status_error``: the run ended at a limit, with a
   model request over the context size, or with an error.
+- ``plan_too_big``: the plan names more than ``max_plan_tools`` tools in all (round 2:
+  3; the tuned models of round 1 named too many).
+- ``tool_use_mismatch`` (round 2 question kinds): a ``model_only`` or ``no_answer_model``
+  run planned or called a tool; a ``both``, ``db_only`` or ``no_answer_db`` run called
+  none.
 - ``statements_removed``: ``finalize`` removed statements and none is left.
 - ``gaps_missing``: ``finalize`` added a tool gap note the model left out (``gaps_added``
   without ``REMOVED_GAP``). The captured answer holds the model's answer without it, so it
@@ -28,9 +33,15 @@ Rejection reasons, in the order they are checked:
   can be found). Any other marked licence fails. Any other item keeps the
   lookup rule: its source must be ``commercial`` in ``config.LOOKUP_SOURCE_SUBSETS``
   (``pending`` included in the refusal), and a missing source fails. MeSH term items
-  carry no source and are not checked.
+  of ``translate_question`` carry no source and are not checked. A ``find_terms`` item
+  (evidence id ``term:<element_id>``) is licensed per system: its provenance ``system``
+  must be in ``config.TERM_LICENCE_SUBSETS`` and the subset in the parentheses of its
+  ``licence`` (``CC BY (commercial)``) must be one of the system's accepted subsets (HPO
+  accepts ``open_metadata`` too: owner 2026-12-21). A missing licence fails.
 - ``no_supported_answer_without_gap``: status ``no_supported_answer`` and no gap of the
-  model's own (``FinalAnswer.model_gaps``).
+  model's own (``FinalAnswer.model_gaps``). Exception: a ``model_only`` run that called no
+  tool and kept background items (a model-only answer; ``finalize`` already removed any
+  background value it could not check).
 - ``answer_mismatch``: the last assistant turn of the ``answer`` step does not hold
   exactly one ``final_result`` call, or its items are not the items ``finalize`` checked
   (see Checked answer). A capture bug or an odd teacher turn, not answer quality.
@@ -71,12 +82,16 @@ import logging
 import os
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
 
-from episteme.config import LOOKUP_SOURCE_SUBSETS
+from episteme.config import (
+    DEFAULT_CAPTURE_MAX_PLAN_TOOLS,
+    LOOKUP_SOURCE_SUBSETS,
+    TERM_LICENCE_SUBSETS,
+)
 from episteme.data.article_schema import subset_from_license
 from episteme.harness.qa.answer import _DESCRIPTOR_UI, REMOVED_GAP, FinalAnswer
 from episteme.harness.qa.capture import OUTPUT_TOOL, harness_tool_schemas
@@ -105,6 +120,8 @@ REJECT_REASONS: tuple[str, ...] = (
     "status_limit",
     "over_context",
     "status_error",
+    "plan_too_big",
+    "tool_use_mismatch",
     "statements_removed",
     "gaps_missing",
     "licence",
@@ -182,13 +199,161 @@ def tool_question_seeds(
     return rows
 
 
+# Round 2 ontology questions: terms of ``onto_term`` (hpo, mondo, go, reactome) and
+# ``mesh_term``. Both tables hold one release per system (the loaders replace a system),
+# so every row is current; ``onto_term`` rows flagged obsolete are skipped.
+_ONTO_SEED_SQL = """
+SELECT t.element_id, t.label
+  FROM episteme.onto_term t
+ WHERE t.system = %s
+   AND NOT t.is_obsolete
+   AND t.label IS NOT NULL
+   AND btrim(t.label) <> ''
+ GROUP BY t.element_id, t.label
+ ORDER BY md5(t.element_id || %s::text), t.element_id
+"""
+_MESH_SEED_SQL = """
+SELECT m.descriptor_ui, m.term
+  FROM episteme.mesh_term m
+ WHERE m.is_preferred
+   AND m.term_kind = 'name'
+   AND btrim(m.term) <> ''
+   AND m.mesh_release = (SELECT max(mesh_release) FROM episteme.mesh_term)
+ GROUP BY m.descriptor_ui, m.term
+ ORDER BY md5(m.descriptor_ui || %s::text), m.descriptor_ui
+"""
+# The question kinds of round 2 that call tools; the seed kinds are cycled over these.
+ONTO_TOOL_KINDS: tuple[str, ...] = ("both", "db_only", "no_answer_db")
+# Kinds whose run must call no tool, and kinds whose run must call one.
+NO_TOOL_KINDS = frozenset({"model_only", "no_answer_model"})
+TOOL_KINDS = frozenset(ONTO_TOOL_KINDS)
+
+
+def verification_elements(verification: list[dict]) -> set[str]:
+    """The ``expected_elements`` ids of the verification set (round 2 entries), upper case."""
+    return {
+        str(x).strip().upper()
+        for e in verification
+        for x in (e.get("expected_elements") or [])
+        if str(x).strip()
+    }
+
+
+def verification_find_texts(verification: list[dict]) -> set[str]:
+    """The ``find_text`` phrases of the verification set (round 2 entries), lower case."""
+    return {
+        e["find_text"].strip().lower()
+        for e in verification
+        if isinstance(e.get("find_text"), str) and e["find_text"].strip()
+    }
+
+
+def onto_question_seeds(
+    db: Any,
+    per_system: dict[str, int],
+    verification: list[dict],
+    seed: int,
+    kinds: tuple[str, ...] = ONTO_TOOL_KINDS,
+) -> list[dict]:
+    """Seed rows ``{id, kind, topic, system, element_id}`` for the ontology
+    ``tool_question`` batch (round 2).
+
+    For each system of ``per_system`` (``hpo``, ``mondo``, ``go``, ``reactome`` from
+    ``episteme.onto_term``; ``mesh`` from ``episteme.mesh_term``, preferred names of the
+    current release) the first ``per_system[system]`` current, non-obsolete terms by
+    ``md5(element_id || seed)`` that pass the closeness filter: the element id is not an
+    ``expected_elements`` id of ``verification`` and the label holds no ``find_text`` of
+    it as a whole word. The filter runs in Python on the ordered rows. ``kinds`` are
+    cycled over the rows of a system in order, so each kind gets a near equal share.
+    ``db`` is a psycopg connection."""
+    elements = verification_elements(verification)
+    texts = verification_find_texts(verification)
+    unknown = sorted(set(per_system) - set(TERM_LICENCE_SUBSETS))
+    if unknown:
+        raise ValueError(f"unknown ontology systems {unknown}")
+    if not kinds:
+        raise ValueError("kinds is empty")
+    rows: list[dict] = []
+    for system in sorted(per_system):
+        want = int(per_system[system])
+        if want <= 0:
+            continue
+        sql, params = (
+            (_MESH_SEED_SQL, (str(seed),))
+            if system == "mesh"
+            else (_ONTO_SEED_SQL, (system, str(seed)))
+        )
+        picked: list[tuple[str, str]] = []
+        with db.cursor() as cur:
+            cur.execute(sql, params)
+            while len(picked) < want and (batch := cur.fetchmany(_SEED_FETCH)):
+                for element_id, label in batch:
+                    if str(element_id).upper() in elements or names_substance(label, texts):
+                        continue
+                    picked.append((element_id, label))
+                    if len(picked) == want:
+                        break
+        for i, (element_id, label) in enumerate(picked):
+            kind = kinds[i % len(kinds)]
+            rows.append(
+                {
+                    "id": _seed_id("onto", f"{system}|{element_id}|{kind}"),
+                    "kind": kind,
+                    "topic": label,
+                    "system": system,
+                    "element_id": element_id,
+                }
+            )
+    return rows
+
+
 # -- closeness to the verification set -----------------------------------------------------
+DEFAULT_VERIFICATION_R1 = (
+    Path(__file__).resolve().parents[3] / "tests/reference/data/qa_verification.json"
+)
+DEFAULT_VERIFICATION_R2 = (
+    Path(__file__).resolve().parents[3] / "tests/reference/data/qa_verification_r2.json"
+)
+
+
+def load_verification(round_: str | int = 2, path: Path | str | None = None) -> list[dict]:
+    """The verification entries the closeness check compares against: ``path`` when
+    given, else the set of the round (``2``: ``qa_verification_r2.json``; ``1``:
+    ``qa_verification.json``). The file is a JSON list of entries."""
+    if path is None:
+        which = str(round_)
+        if which not in ("1", "2"):
+            raise ValueError(f"round must be 1 or 2, not {round_!r}")
+        path = DEFAULT_VERIFICATION_R2 if which == "2" else DEFAULT_VERIFICATION_R1
+    data = json.loads(Path(path).read_text("utf-8"))
+    if not isinstance(data, list) or not all(isinstance(e, dict) for e in data):
+        raise ValueError(f"{path}: expected a JSON list of entries")
+    return data
+
+
+def _squash(text: str) -> str:
+    return " ".join(re.sub(r"[^\w]+", " ", text.lower()).split())
+
+
 def too_close(question: ToolQuestion, verification: list[dict]) -> bool:
     """True when the question names a verification-set ``substance`` (case-insensitive
     word match, any kind), or holds a descriptor UI (``_DESCRIPTOR_UI``) that is in the
-    ``expected_terms`` of a verification entry of the same kind."""
+    ``expected_terms`` of a verification entry of the same kind. Round 2 entries add:
+    the question holds an ``expected_elements`` id or a ``find_text`` phrase of an entry
+    (whole word, case-insensitive), or equals the entry's question (punctuation and case
+    ignored)."""
     text = question.question
     if names_substance(text, verification_substances(verification)):
+        return True
+    if names_substance(text, verification_elements(verification)):
+        return True
+    if names_substance(text, verification_find_texts(verification)):
+        return True
+    squashed = _squash(text)
+    if squashed and any(
+        isinstance(e.get("question"), str) and _squash(e["question"]) == squashed
+        for e in verification
+    ):
         return True
     uis = set(_DESCRIPTOR_UI.findall(text))
     if not uis:
@@ -230,6 +395,28 @@ def _licence_allowed(lic: Any) -> bool:
     return subset_from_license(text) == "commercial"
 
 
+_TERM_SUBSET = re.compile(r"\(([A-Za-z_]+)\)\s*$")
+
+
+def _term_allowed(system: Any, lic: Any) -> bool:
+    """True when ``system`` is an ontology system of ``TERM_LICENCE_SUBSETS`` and the
+    subset in the parentheses of ``lic`` is one of its accepted subsets. A missing or
+    unreadable licence fails."""
+    accepted = TERM_LICENCE_SUBSETS.get(system) if isinstance(system, str) else None
+    if accepted is None or not isinstance(lic, str):
+        return False
+    m = _TERM_SUBSET.search(lic)
+    return m is not None and m.group(1) in accepted
+
+
+def _is_term_item(tool: str | None, prov: dict) -> bool:
+    """A ``find_terms`` item: its tool, or a provenance with ``system`` and ``licence``
+    and no ``source`` (MeSH items of ``translate_question`` have none of these)."""
+    return tool == "find_terms" or (
+        "system" in prov and "licence" in prov and not prov.get("source")
+    )
+
+
 @dataclass
 class _Licence:
     """The provenance of a run, split by licence rule."""
@@ -237,16 +424,29 @@ class _Licence:
     lookup_row: dict  # reference lookups, as a ``tool_results`` row for ``lookup_sources``
     article_licenses: list[Any]  # the ``license`` of each article or passage item
     article_sources: set[str]  # the sources of the article and passage items
+    # ``(system, licence)`` of each ``find_terms`` item
+    term_items: list[tuple[Any, Any]] = field(default_factory=list)
 
     def sources(self) -> list[str]:
-        """Every provenance source: the lookups' and the articles'."""
+        """Every provenance source: the lookups' and the articles', and the ontology
+        systems of the term items."""
         found = {str(s) for s in lookup_sources(self.lookup_row)} | self.article_sources
+        found |= {str(system) for system, _ in self.term_items if system}
         return sorted(found)
 
     def refusal(self, lookup_subsets: dict[str, str]) -> str | None:
         bad = sorted({str(lic) for lic in self.article_licenses if not _licence_allowed(lic)})
         if bad:
             return f"article licences not commercial: {bad}"
+        bad_terms = sorted(
+            {
+                f"{system}: {lic}"
+                for system, lic in self.term_items
+                if not _term_allowed(system, lic)
+            }
+        )
+        if bad_terms:
+            return f"term licences not accepted: {bad_terms}"
         if lookup_sources(self.lookup_row):
             refusal = _lookup_reason(self.lookup_row, lookup_subsets)
             if refusal is not None:
@@ -267,26 +467,55 @@ def _licence_of(result: RunResult, store: EvidenceStore | None) -> _Licence:
     if store is not None:
         for eid in sorted(store.ids()):
             e = store.get(eid)
-            if e is None or e.kind == "term":
-                continue  # MeSH terms carry no source
+            if e is None or (e.kind == "term" and e.source_tool != "find_terms"):
+                continue  # MeSH terms of translate_question carry no source
             items.append((e.source_tool, e.provenance))
     claims: list[dict] = []
     licenses: list[Any] = []
     article_sources: set[str] = set()
+    terms: list[tuple[Any, Any]] = []
     for tool, prov in items:
         prov = prov if isinstance(prov, dict) else {}
-        if tool in LITERATURE_TOOLS or prov.get("source") in ARTICLE_SOURCES:
+        if _is_term_item(tool, prov):
+            terms.append((prov.get("system"), prov.get("licence")))
+        elif tool in LITERATURE_TOOLS or prov.get("source") in ARTICLE_SOURCES:
             licenses.append(prov.get("license"))
             if prov.get("source"):
                 article_sources.add(str(prov["source"]))
         else:
             # No source key gives None, which no subset holds: the check fails closed.
             claims.append({"provenance": {"source": prov.get("source")}})
-    return _Licence({"tool_results": [{"claims": claims}]}, licenses, article_sources)
+    return _Licence({"tool_results": [{"claims": claims}]}, licenses, article_sources, terms)
+
+
+def plan_tools(result: RunResult) -> list[str] | None:
+    """The tools the plan of the run names, in all sub-questions; None when the trace has
+    no plan."""
+    events = result.trace.events("plan")
+    if not events:
+        return None
+    subs = (events[-1].get("plan") or {}).get("subquestions") or []
+    return [str(t) for sub in subs for t in sub.get("tools") or []]
+
+
+def called_tools(messages: list[dict]) -> list[str]:
+    """The names of the tools the ``answer`` step called (``final_result`` excluded)."""
+    return [
+        c["function"]["name"]
+        for m in messages
+        if m.get("role") == "assistant"
+        for c in m.get("tool_calls") or []
+        if c["function"]["name"] != OUTPUT_TOOL
+    ]
 
 
 def _reject_reason(
-    result: RunResult, licence: _Licence, lookup_subsets: dict[str, str]
+    result: RunResult,
+    licence: _Licence,
+    lookup_subsets: dict[str, str],
+    *,
+    question_kind: str = "",
+    max_plan_tools: int | None = None,
 ) -> tuple[str, str] | None:
     if result.status == "limit":
         return "status_limit", "the run ended at a limit"
@@ -297,6 +526,16 @@ def _reject_reason(
         return "status_error", "the run ended with an error"
     if not result.messages or any(step not in result.messages for step in STEPS):
         return "status_error", "the run captured no messages of both steps"
+    planned = plan_tools(result)
+    if planned is None:
+        return "status_error", "the run has no plan in its trace"
+    if max_plan_tools is not None and len(planned) > max_plan_tools:
+        return "plan_too_big", f"the plan names {len(planned)} tools; at most {max_plan_tools}"
+    called = called_tools((result.messages or {}).get("answer") or [])
+    if question_kind in NO_TOOL_KINDS and (planned or called):
+        return "tool_use_mismatch", f"a {question_kind} run planned or called a tool"
+    if question_kind in TOOL_KINDS and not called:
+        return "tool_use_mismatch", f"a {question_kind} run called no tool"
     if final.removed and not final.statements:
         return "statements_removed", "finalize removed every statement"
     missing = [g for g in final.gaps_added if g != REMOVED_GAP]
@@ -305,6 +544,8 @@ def _reject_reason(
     if (detail := licence.refusal(lookup_subsets)) is not None:
         return "licence", detail
     if final.status == "no_supported_answer" and not final.model_gaps():
+        if question_kind == "model_only" and final.background:
+            return None  # a model-only answer: background only, no tool, no gap needed
         return "no_supported_answer_without_gap", "no supported answer and no gap"
     return None
 
@@ -418,6 +659,7 @@ def capture_trajectories(
     verification: list[dict],
     budget_tokens: int,
     today: date,
+    max_plan_tools: int | None = DEFAULT_CAPTURE_MAX_PLAN_TOOLS,
 ) -> dict:
     """Run each question through the harness with a teacher model from ``model_factory``
     (a new one per run) and keep the runs that pass the rules (module docstring).
@@ -425,7 +667,8 @@ def capture_trajectories(
     and writes ``out_dir/manifest.json`` (kind ``batch``); the manifest of an earlier
     capture is kept as ``manifest.run-<k>.json``. ``stopped`` is None when the questions
     run out, ``budget`` at the budget rule, ``error`` when an exception ends the capture
-    (the manifest is written, then the exception propagates)."""
+    (the manifest is written, then the exception propagates). ``max_plan_tools`` is the
+    most tools a kept plan may name (``None``: no limit)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     examples_path = out_dir / "examples.jsonl"
@@ -510,7 +753,13 @@ def capture_trajectories(
             )
             paid_ids.add(qid)
             licence = _licence_of(result, stores[0] if stores else None)
-            refusal = _reject_reason(result, licence, lookup_subsets)
+            refusal = _reject_reason(
+                result,
+                licence,
+                lookup_subsets,
+                question_kind=q.kind,
+                max_plan_tools=max_plan_tools,
+            )
             if refusal is not None:
                 note(q, qid, refusal[0], ledger, refusal[1])
                 continue
@@ -574,6 +823,8 @@ def capture_trajectories(
             "verification_ids": sorted(str(e.get("id")) for e in verification),
             "today": today.isoformat(),
             "answer_policy": "checked_answer",
+            "max_plan_tools": max_plan_tools,
+            "term_licence_subsets": {k: list(v) for k, v in sorted(TERM_LICENCE_SUBSETS.items())},
         }
         _keep_old_manifest(manifest_path)
         return write_manifest(
