@@ -201,6 +201,24 @@ def test_tool_kind_run_without_a_tool_call_is_dropped(tmp_path):
     assert out["rejected"]["tool_use_mismatch"] == 1 and out["kept"] == 0
 
 
+def test_no_answer_model_run_with_background_is_dropped(tmp_path):
+    # A no_answer_model run says it does not know; background text would be a guess.
+    gap = "I have no knowledge of LOINC codes; no tool reaches LOINC."
+    guess = {
+        "statements": [],
+        "gaps": [gap],
+        "background": ["A glucose test measures the sugar in the blood."],
+        "status": "no_supported_answer",
+    }
+    out = _capture(tmp_path, _q("no_answer_model"), Turns([_final(**MODEL_PLAN), _final(**guess)]))
+    assert out["rejected"]["no_answer_with_background"] == 1 and out["kept"] == 0
+    honest = {"statements": [], "gaps": [gap], "background": [], "status": "no_supported_answer"}
+    ok = _capture(
+        tmp_path / "ok", _q("no_answer_model"), Turns([_final(**MODEL_PLAN), _final(**honest)])
+    )
+    assert ok["kept"] == 1
+
+
 def test_no_answer_db_run_keeps_a_gap_answer(tmp_path):
     answer = {"statements": [], "gaps": ["no conclusive match"], "status": "no_supported_answer"}
     turns = _term_turns(answer=answer)

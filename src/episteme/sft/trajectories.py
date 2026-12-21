@@ -20,6 +20,8 @@ Rejection reasons, in the order they are checked:
 - ``tool_use_mismatch`` (round 2 question kinds): a ``model_only`` or ``no_answer_model``
   run planned or called a tool; a ``both``, ``db_only`` or ``no_answer_db`` run called
   none.
+- ``no_answer_with_background``: a ``no_answer_model`` run kept background items (after
+  ``finalize``). The run must say it does not know; background text there is a guess.
 - ``statements_removed``: ``finalize`` removed statements and none is left.
 - ``gaps_missing``: ``finalize`` added a tool gap note the model left out (``gaps_added``
   without ``REMOVED_GAP``). The captured answer holds the model's answer without it, so it
@@ -122,6 +124,7 @@ REJECT_REASONS: tuple[str, ...] = (
     "status_error",
     "plan_too_big",
     "tool_use_mismatch",
+    "no_answer_with_background",
     "statements_removed",
     "gaps_missing",
     "licence",
@@ -590,6 +593,8 @@ def _reject_reason(
         return "tool_use_mismatch", f"a {question_kind} run planned or called a tool"
     if question_kind in TOOL_KINDS and not called:
         return "tool_use_mismatch", f"a {question_kind} run called no tool"
+    if question_kind == "no_answer_model" and final.background:
+        return "no_answer_with_background", "a no_answer_model run kept background text"
     if final.removed and not final.statements:
         return "statements_removed", "finalize removed every statement"
     missing = [g for g in final.gaps_added if g != REMOVED_GAP]
