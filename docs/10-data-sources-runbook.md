@@ -2363,7 +2363,7 @@ capture_trajectories(
 uv run python -m episteme.sft.round2 size --pilot-results D:/episteme/sft_r2/pilot/results.json
 ```
 
-The command prints the seed counts per kind, `kept_rows` (the `tool_use` target for `assemble`), `expected_tokens` and the two shares. It refuses when a kind was never kept (fix its questions or rules first), when the shares cannot be met, or when `budget_tokens` pays for too few rows. Compare `expected_tokens` times the price with USD 50 to 60. If it is above, stop and ask the owner. Then write the full seed rows with the same command as step 8, without `--pilot` (the counts come from the sizing: copy them into `questions` of the plan file first), generate the questions, and capture them into `D:/episteme/sft_r2/stage_b/tool_use`. The teacher cap for the whole capture is USD 60. After each job, add the `budget_used` of the batch manifests and write the sum into the round notes.
+The command prints the seed counts per kind, `kept_rows` (the `tool_use` target for `assemble`), `expected_tokens` and the shares (`tool_use_share`, `lookup_share`: the lookup kinds only, and `abstain_share`). It refuses when a kind was never kept (fix its questions or rules first), when the shares cannot be met, or when `budget_tokens` pays for too few rows. Compare `expected_tokens` times the price with USD 50 to 60. If it is above, stop and ask the owner. Then write the full seed rows with the same command as step 8, without `--pilot` (the counts come from the sizing: copy them into `questions` of the plan file first), generate the questions, and capture them into `D:/episteme/sft_r2/stage_b/tool_use`. The teacher cap for the whole capture is USD 60. After each job, add the `budget_used` of the batch manifests and write the sum into the round notes.
 
 **10. Convert, assemble and upload the data.** Convert the reused round 1 batches (`grounded_qa`, `background`, `medquad`, `abstain`) as in section 6.5 step 6. Do not reuse the round 1 `tool_use` records: they teach plans of 5 tools. Assemble with the targets and the share bounds of the plan:
 
@@ -2376,11 +2376,11 @@ asm = plan["assemble"]
 targets = dict(asm["targets"]); targets["tool_use"] = <kept_rows of the sizing>
 paths["tool_use"] = Path("D:/episteme/sft_r2/stage_b/tool_use/examples.jsonl")
 assemble(paths, Path("D:/episteme/sft_r2/round"), targets=targets, seed=1,
-         min_share=asm["min_share"], max_share=asm["max_share"],
+         max_share=asm["max_share"], min_lookup_share=asm["min_lookup_share"],
          train_estimate={"epochs": 2, "max_seq_len": 16384, **plan["train_estimate"]})
 ```
 
-`assemble` refuses a round in which `tool_use` is under 30 percent of the train records or `abstain` is over 8 percent. Read `round/manifest.json`: the counts, the `shortfall` of each kind, and `train_tokens` (the estimate for the `max_hours` of the configs). Write the two model cards (`card-4b.json`, `card-1.7b.json`, as in section 6.5 step 7). Upload the folder, without `requests.jsonl`:
+`assemble` refuses a round in which the lookup records are under 30 percent of the train records or `abstain` is over 8 percent. A lookup record belongs to a run that called a tool other than `final_result`; `model_only` and `no_answer_model` runs call none, so they do not count. Read `round/manifest.json`: the counts (`train_lookup` is the lookup record count), `lookup_share`, the `shortfall` of each kind, and `train_tokens` (the estimate for the `max_hours` of the configs). Write the two model cards (`card-4b.json`, `card-1.7b.json`, as in section 6.5 step 7). Upload the folder, without `requests.jsonl`:
 
 ```bash
 hf repo create <hf user>/episteme-sft-r2-data --repo-type dataset --private

@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from episteme.config import get_settings
+from episteme.harness.qa.capture import OUTPUT_TOOL
 from episteme.sft.examples import Abstain, Background, GroundedQA
 from episteme.sft.manifest import write_manifest
 from episteme.sft.medquad import MedQuADExample
@@ -373,6 +374,18 @@ def _check_shares(
         raise ValueError("train split shares: " + "; ".join(problems))
 
 
+def _is_lookup(group: list[dict]) -> bool:
+    """A row is a lookup row when one of its records has an assistant tool call other
+    than ``final_result`` (spec 8: lookup records; a model-only run calls no tool)."""
+    return any(
+        (call.get("function") or {}).get("name") != OUTPUT_TOOL
+        for rec in group
+        for msg in rec.get("messages") or []
+        if msg.get("role") == "assistant"
+        for call in msg.get("tool_calls") or []
+    )
+
+
 def assemble(
     inputs: dict[str, Path],
     out_dir: Path,
@@ -383,6 +396,7 @@ def assemble(
     cpt_tokens: int | None = None,
     min_share: dict[str, float] | None = None,
     max_share: dict[str, float] | None = None,
+    min_lookup_share: float | None = None,
     train_estimate: dict[str, Any] | None = None,
 ) -> dict:
     """Assemble one training round from training records (``{kind: path}``).
@@ -396,6 +410,10 @@ def assemble(
     Returns ``{"counts": ..., "shortfall": {kind: rows short}, "config_hash": ...}``.
     ``min_share`` and ``max_share`` (``{kind: fraction}``) bound the share of a kind in
     the records of the ``train`` split (a ``tool_use`` row has two records).
+    ``min_lookup_share`` bounds the share of lookup records in the ``train`` split: the
+    records of rows that call a tool other than ``final_result`` (``_is_lookup``; spec 8).
+    ``counts["train_lookup"]`` holds that record count, and the manifest and the result
+    hold ``lookup_share`` (0.0 for an empty train split).
     Raises ``ValueError`` before writing anything for a kind without a target, a record
     of another kind or without a row, a record from ``EVAL_ONLY_SOURCES``, or a share
     outside its bound. ``train_estimate`` (``epochs``, ``max_seq_len``, ``tokens_per_word``)
@@ -420,6 +438,7 @@ def assemble(
     counts: dict[str, int] = {}
     shortfall: dict[str, int] = {}
     split_groups: dict[str, list[list[dict]]] = {s: [] for s in SPLITS}
+    train_lookup = 0
     for kind in sorted(set(targets) | set(groups)):
         target = int(targets[kind])
         by_row = groups.get(kind, {})
@@ -438,8 +457,19 @@ def assemble(
             group = sorted(by_row[row], key=_record_key)
             split_groups[split].append(group)
             counts[f"{kind}_{split}"] += len(group)
+            if split == "train" and _is_lookup(group):
+                train_lookup += len(group)
 
+    # Not a ``<kind>_train`` key: ``_check_shares`` sums those as the train total.
+    counts["train_lookup"] = train_lookup
     _check_shares(counts, min_share or {}, max_share or {})
+    n_train = sum(len(g) for g in split_groups["train"])
+    lookup_share = train_lookup / n_train if n_train else 0.0
+    if min_lookup_share is not None and lookup_share < min_lookup_share:
+        raise ValueError(
+            f"train split shares: lookup share {lookup_share:.3f} is outside min "
+            f"{min_lookup_share} ({train_lookup} lookup records of {n_train})"
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
     split_records: dict[str, list[dict]] = {}
     for split in SPLITS:
@@ -467,8 +497,12 @@ def assemble(
         "token_count": "whitespace words of message texts and tool-call arguments",
         "eval_only_sources": list(EVAL_ONLY_SOURCES),
     }
-    extra: dict[str, Any] = {"shortfall": shortfall}
-    result: dict[str, Any] = {"counts": counts, "shortfall": shortfall}
+    extra: dict[str, Any] = {"shortfall": shortfall, "lookup_share": lookup_share}
+    result: dict[str, Any] = {
+        "counts": counts,
+        "shortfall": shortfall,
+        "lookup_share": lookup_share,
+    }
     if train_estimate is not None:
         extra["train_tokens"] = result["train_tokens"] = estimate_train_tokens(
             train, **train_estimate

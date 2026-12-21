@@ -18,8 +18,9 @@ config):
   tokens, drift log 2026-12-21); ``budget_tokens`` stays below USD / price.
 - ``assemble``: the ``targets`` of ``episteme.sft.dataset.assemble``, ``from_round_1`` (the
   kinds reused from round 1; ``tool_use`` is never one: round 1 tool_use records teach plans
-  of 5 tools), the ``min_share`` / ``max_share`` bounds on the train records (``tool_use``
-  at least 30 percent, ``abstain`` at most 8) and ``train_estimate`` (``tokens_per_word``).
+  of 5 tools), the bounds on the train records (``min_lookup_share``: lookup records, the
+  records of runs that call a tool, at least 30 percent, spec 8; ``max_share``:
+  ``abstain`` at most 8 percent) and ``train_estimate`` (``tokens_per_word``).
 
 Command line (``python -m episteme.sft.round2``): ``counts [--pilot]`` prints the seed counts;
 ``size --pilot-results F`` prints the counts the pilot results allow; ``seeds --out F
@@ -40,6 +41,7 @@ from typing import Any
 from episteme.config import TERM_LICENCE_SUBSETS
 from episteme.sft.examples import TOOL_QUESTION_KINDS
 from episteme.sft.trajectories import (
+    NO_TOOL_KINDS,
     _seed_id,
     _squash,
     onto_seed_rows_for_counts,
@@ -60,6 +62,8 @@ ONTO_KINDS: tuple[str, ...] = TOPIC_KINDS["ontology"]
 NO_ANSWER_SOURCES: tuple[str, ...] = ("loinc", "edqm", "after_cutoff")
 _KINDS = ("medquad", "grounded_qa", "background", "abstain", "tool_use")
 _QUESTION_KINDS = frozenset(FIVE_KINDS) | {"drug_fact", "literature"}
+# The question kinds whose runs look up (call a tool); the lookup share counts their records.
+LOOKUP_KINDS = _QUESTION_KINDS - NO_TOOL_KINDS
 
 
 def _positive(value: Any, what: str) -> None:
@@ -120,6 +124,11 @@ def load_round2(path: Path | str | None = None) -> dict[str, Any]:
     for bound in ("min_share", "max_share"):
         if not set(asm.get(bound) or {}) <= set(targets):
             raise ValueError(f"round 2 plan: {bound} names a kind without a target")
+    lookup = asm.get("min_lookup_share")
+    if lookup is not None and (
+        isinstance(lookup, bool) or not isinstance(lookup, int | float) or not 0 < lookup < 1
+    ):
+        raise ValueError(f"round 2 plan: min_lookup_share must be in (0, 1), not {lookup!r}")
     return data
 
 
@@ -138,15 +147,19 @@ def size_from_pilot(plan: dict[str, Any], results: dict[str, dict[str, Any]]) ->
     (tokens per run). The kept rows keep the mix of ``plan["questions"]``. Each kind needs
     ``seeds = rows / kept rate``; a run costs ``mean_tokens``.
 
-    The kept rows ``R`` (``tool_use`` rows, two records each) must make the ``tool_use``
-    share of the train records at least ``min_share`` and the ``abstain`` share at most
-    ``max_share``, with the other targets as they are: ``R >= floor``. ``R`` is the
+    The kept rows ``R`` (``tool_use`` rows, two records each) must make the lookup share
+    of the train records at least ``min_lookup_share`` and the ``abstain`` share at most
+    ``max_share``, with the other targets as they are: ``R >= floor``. Only the rows of
+    ``LOOKUP_KINDS`` are lookup rows: their share ``L`` of the mix gives ``2 L R``
+    lookup records (a ``model_only`` or ``no_answer_model`` run calls no tool). A
+    ``min_share`` bound on ``tool_use`` (all its records) is applied too when present. ``R`` is the
     ``tool_use`` target, lowered to what ``budget_tokens`` pays for. Raises ``ValueError``
-    when a kind was never kept, when the targets cannot meet the shares, or when the budget
-    pays for fewer than ``floor`` rows.
+    when a kind was never kept, when the targets cannot meet the shares (also when ``L``
+    is not above ``min_lookup_share``), or when the budget pays for fewer than ``floor``
+    rows.
 
     Returns ``seeds`` (per kind), ``kept_rows`` (the ``tool_use`` target to assemble),
-    ``expected_tokens`` and the two shares."""
+    ``expected_tokens``, ``tool_use_share``, ``lookup_share`` and ``abstain_share``."""
     asm = plan["assemble"]
     targets = {k: int(v) for k, v in asm["targets"].items()}
     questions = plan["questions"]
@@ -172,6 +185,15 @@ def size_from_pilot(plan: dict[str, Any], results: dict[str, dict[str, Any]]) ->
         floor = max(floor, min_tool * others / (2 * (1 - min_tool)))
     if max_abstain < 1:
         floor = max(floor, (abstain / max_abstain - others) / 2)
+    lookup_mix = sum(mix[k] for k in questions if k in LOOKUP_KINDS)
+    min_lookup = float(asm.get("min_lookup_share") or 0.0)
+    if min_lookup > 0:
+        if lookup_mix <= min_lookup:
+            raise ValueError(
+                f"the lookup kinds are {lookup_mix:.3f} of the question mix; the lookup "
+                f"share bound {min_lookup} cannot be met"
+            )
+        floor = max(floor, min_lookup * others / (2 * (lookup_mix - min_lookup)))
     floor_rows = math.ceil(floor)
     wanted = targets["tool_use"]
     if wanted < floor_rows:
@@ -206,6 +228,7 @@ def size_from_pilot(plan: dict[str, Any], results: dict[str, dict[str, Any]]) ->
         "expected_tokens": tokens_for(seeds),
         "budget_tokens": budget,
         "tool_use_share": 2 * rows / total,
+        "lookup_share": 2 * lookup_mix * rows / total,
         "abstain_share": abstain / total,
     }
 

@@ -326,25 +326,39 @@ def test_round2_plan_loads_and_targets_meet_the_share_rules():
     records = {k: v for k, v in t.items()}
     records["tool_use"] = 2 * t["tool_use"]  # plan and answer record per question
     total = sum(records.values())
-    assert records["tool_use"] / total >= plan["assemble"]["min_share"]["tool_use"] >= 0.3
+    # Spec 8: lookup records (runs that call a tool), not all tool_use records, >= 30 %.
+    assert "tool_use" not in plan["assemble"].get("min_share", {})
+    q = plan["questions"]
+    lookup_mix = sum(v for k, v in q.items() if k not in ("model_only", "no_answer_model")) / sum(
+        q.values()
+    )
+    lookup = records["tool_use"] * lookup_mix
+    assert lookup / total >= plan["assemble"]["min_lookup_share"] >= 0.3
     assert records["abstain"] / total <= plan["assemble"]["max_share"]["abstain"] <= 0.08
 
 
-def _write_kind(path, kind, n, steps=("only",)):
+def _tool_call(name):
+    return {"type": "function", "function": {"name": name, "arguments": "{}"}}
+
+
+def _write_kind(path, kind, n, steps=("only",), no_lookup=()):
+    """``n`` rows of ``kind``. The answer record of a ``tool_use`` row calls a tool and
+    then ``final_result``; a row index in ``no_lookup`` calls ``final_result`` only."""
     lines = []
     for i in range(n):
         for step in steps:
             lineage = {"row": f"{kind}-{i}", "source": kind}
+            messages = [{"role": "user", "content": "q"}]
             if kind == "tool_use":
                 lineage["step"] = step
-            rec = {
-                "kind": kind,
-                "messages": [
-                    {"role": "user", "content": "q"},
-                    {"role": "assistant", "content": "a"},
-                ],
-                "lineage": lineage,
-            }
+                if step == "answer" and i not in no_lookup:
+                    messages.append({"role": "assistant", "tool_calls": [_tool_call("find_terms")]})
+                if step == "answer":
+                    messages.append(
+                        {"role": "assistant", "tool_calls": [_tool_call("final_result")]}
+                    )
+            messages.append({"role": "assistant", "content": "a"})
+            rec = {"kind": kind, "messages": messages, "lineage": lineage}
             lines.append(json.dumps(rec))
     path.write_text("\n".join(lines) + "\n", "utf-8")
     return path
@@ -356,7 +370,7 @@ def test_assemble_enforces_the_round2_shares(tmp_path):
         "grounded_qa": _write_kind(tmp_path / "g.jsonl", "grounded_qa", 100),
         "abstain": _write_kind(tmp_path / "a.jsonl", "abstain", 100),
     }
-    shares = {"min_share": {"tool_use": 0.3}, "max_share": {"abstain": 0.08}}
+    shares = {"min_lookup_share": 0.3, "max_share": {"abstain": 0.08}}
     with pytest.raises(ValueError, match="abstain share"):
         assemble(
             inputs,
@@ -374,7 +388,10 @@ def test_assemble_enforces_the_round2_shares(tmp_path):
         **shares,
     )
     assert out["counts"]["tool_use_train"] / out["counts"]["train"] >= 0.3
-    with pytest.raises(ValueError, match="tool_use share"):
+    assert out["lookup_share"] == out["counts"]["train_lookup"] / out["counts"]["train"] >= 0.3
+    manifest = json.loads((tmp_path / "ok" / "manifest.json").read_text("utf-8"))
+    assert manifest["lookup_share"] == out["lookup_share"]
+    with pytest.raises(ValueError, match="lookup share"):
         assemble(
             inputs,
             tmp_path / "low",
@@ -382,6 +399,25 @@ def test_assemble_enforces_the_round2_shares(tmp_path):
             seed=1,
             **shares,
         )
+
+
+def test_lookup_share_counts_only_runs_that_call_a_tool(tmp_path):
+    # Half of the tool_use rows are model-only runs (final_result only): 60 of 168 train
+    # records are tool_use (over 30 %), but only about 30 of them are lookup records.
+    inputs = {
+        "tool_use": _write_kind(
+            tmp_path / "tu.jsonl", "tool_use", 60, ("plan", "answer"), no_lookup=range(0, 60, 2)
+        ),
+        "grounded_qa": _write_kind(tmp_path / "g.jsonl", "grounded_qa", 100),
+        "abstain": _write_kind(tmp_path / "a.jsonl", "abstain", 100),
+    }
+    targets = {"tool_use": 60, "grounded_qa": 100, "abstain": 8}
+    # The old bound on all tool_use records passes ...
+    assemble(inputs, tmp_path / "old", targets=targets, seed=1, min_share={"tool_use": 0.3})
+    # ... the lookup bound does not, and nothing is written.
+    with pytest.raises(ValueError, match="lookup share"):
+        assemble(inputs, tmp_path / "new", targets=targets, seed=1, min_lookup_share=0.3)
+    assert not (tmp_path / "new").exists()
 
 
 def test_onto_seeds_log_the_filtered_counts_per_system(caplog):

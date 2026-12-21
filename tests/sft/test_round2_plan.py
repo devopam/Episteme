@@ -91,7 +91,7 @@ def test_size_from_pilot_hits_the_shares_within_budget():
     res = size_from_pilot(plan, _pilot())
     kept = res["kept_rows"]
     assert kept == plan["assemble"]["targets"]["tool_use"]
-    assert res["tool_use_share"] >= 0.30 and res["abstain_share"] <= 0.08
+    assert res["lookup_share"] >= 0.30 and res["abstain_share"] <= 0.08
     assert res["expected_tokens"] <= plan["budget_tokens"]
     # kept rate 0.5: about twice as many seeds as kept rows, in the mix of the plan
     assert sum(res["seeds"].values()) == pytest.approx(2 * kept, rel=0.02)
@@ -103,11 +103,34 @@ def test_size_from_pilot_hits_the_shares_within_budget():
 
 def test_size_from_pilot_scales_down_to_the_budget_but_keeps_the_shares():
     plan = load_round2()
-    # at kept rate 0.5 and 25,000 tokens a run, 100M tokens pay for 2,000 kept rows, not 3,000.
-    res = size_from_pilot(plan, _pilot(tokens=25_000))
+    # at kept rate 0.5 and 22,000 tokens a run, 100M tokens pay for 2,272 kept rows, not
+    # 3,000 (the lookup floor is about 2,182 rows).
+    res = size_from_pilot(plan, _pilot(tokens=22_000))
     assert res["kept_rows"] < plan["assemble"]["targets"]["tool_use"]
     assert res["expected_tokens"] <= plan["budget_tokens"]
-    assert res["tool_use_share"] >= 0.30 and res["abstain_share"] <= 0.08
+    assert res["lookup_share"] >= 0.30 and res["abstain_share"] <= 0.08
+
+
+def test_size_from_pilot_floor_counts_the_lookup_kinds_only():
+    plan = load_round2()
+    # 25,000 tokens a run pay for 2,000 kept rows: all tool_use records are 35 % of the
+    # train records, but the lookup records (80 % of the mix) are only 28 %.
+    with pytest.raises(ValueError, match="budget"):
+        size_from_pilot(plan, _pilot(tokens=25_000))
+    res = size_from_pilot(plan, _pilot())
+    q = plan["questions"]
+    mix = sum(v for k, v in q.items() if k not in ("model_only", "no_answer_model")) / sum(
+        q.values()
+    )
+    assert res["lookup_share"] == pytest.approx(res["tool_use_share"] * mix)
+
+
+def test_size_from_pilot_raises_when_the_lookup_mix_is_below_the_share():
+    plan = json.loads(json.dumps(load_round2()))
+    for k in ("both", "db_only", "no_answer_db", "drug_fact", "literature"):
+        plan["questions"][k] = 1
+    with pytest.raises(ValueError, match="lookup"):
+        size_from_pilot(plan, _pilot())
 
 
 def test_size_from_pilot_raises_when_the_budget_cannot_reach_the_shares():
