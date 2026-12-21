@@ -2118,6 +2118,8 @@ Do not start step 9 until every check passes.
 - SFT trains one example per assistant turn: the prompt is the history as the server renders it at inference (thinking off), the loss is on the turn only. An example longer than `max_seq_len` (8192) is dropped, not cut. Read `counts.train_dropped_over_length` and `counts.train_examples` of the SFT run manifest: if the drops are more than 5 percent of `train_examples + train_dropped_over_length`, set `max_seq_len` to 16384 in the SFT config and run SFT again.
 - The SFT run ends with the loss on the held-out split (`test_file`, `round/test.jsonl`): `metrics.test_loss` in the run manifest (spec 7.2). Record it in the round notes.
 - The SFT `timeout` must cover `max_hours`, the evaluation of each epoch and the test evaluation (they run after the training clock stops). Per-turn examples make the validation and test sets about 3 times the record count. Read the evaluation time in the rehearsal and set the timeout from it: a kill during the test evaluation loses the run manifest and stops the chain before export.
+- Round 1 (2026-12-19): both SFT runs used `max_seq_len` 16384 with `per_device_batch` 2 and `grad_accum` 8 (the same effective batch). The 4B SFT stopped at its 3 h `max_hours` after about 1.35 of 2 epochs, so its learning rate did not decay fully. The 1.7B SFT did all 3410 steps in about 2.1 h. Give the 4B SFT time for its full epochs (about 4.5 h on an A100 SXM).
+- Round 1: CPT took 8.0 h (4B) and 3.1 h (1.7B); the whole chain was about 18 pod hours (USD 39.64). The pod stops itself: inside the pod, `runpodctl stop pod "$RUNPOD_POD_ID"` works with the pod's own key (`get pod` does not).
 
 ```bash
 apt-get update && apt-get install -y cmake build-essential
@@ -2141,15 +2143,20 @@ hf download <hf user>/episteme-sft-r1-data --repo-type dataset --include "sft_r1
 Build llama.cpp `b12402` (the baseline build) with CUDA, and serve one model at a time:
 
 ```bash
+export PATH=/usr/local/cuda/bin:$PATH HF_UI_VERSION=b12402
 git clone --depth 1 --branch b12402 https://github.com/ggml-org/llama.cpp /workspace/llama.cpp
-cmake -S /workspace/llama.cpp -B /workspace/llama.cpp/build -DGGML_CUDA=ON && cmake --build /workspace/llama.cpp/build --target llama-server -j
+cmake -S /workspace/llama.cpp -B /workspace/llama.cpp/build -DGGML_CUDA=ON -DLLAMA_CURL=OFF -DCMAKE_CUDA_ARCHITECTURES=86 && cmake --build /workspace/llama.cpp/build --target llama-server llama-quantize -j
 /workspace/llama.cpp/build/bin/llama-server -m <gguf> --host 127.0.0.1 --port 8080 -c 16384 -ngl 99 --jinja --no-webui --alias <EPISTEME_HARNESS_MODEL>
 ```
+
+- The build needs `nvcc` on `PATH` (the PyTorch image keeps it in `/usr/local/cuda/bin`) and `HF_UI_VERSION`: the shallow clone cannot find the version of its web UI files, and the build stops without it. Set `CMAKE_CUDA_ARCHITECTURES` to the GPU (86 for A40 and A6000, 80 for A100, 89 for L40S and RTX 4090).
+- Steps 12 and 13 need only the GGUF files once step 13 is done: download `gguf/*Q4_K_M.gguf` alone for a verify-only pod.
+- To restart a server, use `pkill -x llama-server`. `pkill -f llama-server` also matches the SSH command that runs it and ends that session.
 
 | Model | GGUF (Q4_K_M for all four) |
 |---|---|
 | Qwen3-4B base | the file of section 5.23.1 (check its sha256) |
-| Qwen3-1.7B base | a Qwen3-1.7B Q4_K_M file; record its source repository, revision and sha256 in the round notes |
+| Qwen3-1.7B base | a Qwen3-1.7B Q4_K_M file; record its source repository, revision and sha256 in the round notes. Round 1 made it on the pod from `Qwen/Qwen3-1.7B` at `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`: `convert_hf_to_gguf.py --outtype bf16`, then `llama-quantize ... Q4_K_M` (b12402); sha256 `3dad4f583cb896fe27b1f7069207ff1b7f444891ffa29caff56c3cd9f1dc36e6`, the same on two pods |
 | Qwen3-4B tuned | `/workspace/models/episteme-qwen3-4b-r1/gguf/episteme-qwen3-4b-r1.Q4_K_M.gguf` |
 | Qwen3-1.7B tuned | `/workspace/models/episteme-qwen3-1.7b-r1/gguf/episteme-qwen3-1.7b-r1.Q4_K_M.gguf` |
 
@@ -2176,6 +2183,11 @@ Only prompts and tool results cross the tunnel. The database stays on the laptop
 uv run python -m episteme.harness.qa verify --repeat --out D:/episteme/_runlogs/sft-r1/verify-<model>
 ```
 
+- Round 1: each run took 48 to 100 minutes on an A40 (USD 0.59/h); the four runs and the benchmarks cost about USD 6.
+- Run the four runs as one script in a process of its own (on Windows, `Start-Process` of Git Bash), not as a background task of an agent session: a session can end a background task when the laptop is low on memory, and the tunnel goes with it. A `verify` run cannot resume; a run whose tunnel dropped shows many `error` rows of about 2 s and must run again.
+- Retry each SSH call (3 tries) and the tunnel. Do not stop the pod on a failure that can pass: a stopped RunPod pod can lose its GPU to another user, and then it cannot start again ("not enough free GPUs on the host machine"). Round 1 lost two pods that way and set up a third. Stop the pod only when the work is done or failed for good.
+- An `error` row with `exceed_context_size_error` is a conversation longer than the server context (`-c 16384`). It counts as an error for the model: do not raise `-c` for one model only.
+
 **13. Score the evaluation-only benchmarks on the pod.** Run this step while step 12 runs. Copy the MedQA (4-option test split, JSONL), MedMCQA (dev split, JSONL) and PubMedQA (PQA-L, `ori_pqal.json`) files to `/workspace/mcq/` with `scp`. The operator supplies these files. They are evaluation only: never under `01_raw`, never in training data. Run each benchmark for the four models, with the same data file and the same `--limit` for base and tuned:
 
 ```bash
@@ -2186,6 +2198,7 @@ python -m episteme.train mcq --model /workspace/models/episteme-qwen3-4b-r1/merg
 - MedMCQA: check whether `cop` counts from 1 or 0 and set `--cop-base`.
 - Copy `/workspace/eval/` to the laptop.
 - Put the accuracies into `data/sft_r1/card-4b.json` and `data/sft_r1/card-1.7b.json` (`scores`, `{"base": x, "tuned": y}` per benchmark) and upload each card alone: `python -m episteme.train export --sft-run <SFT config> --card data/sft_r1/card-<size>.json --card-only`. It also writes the new README hash into `export.json`.
+- `--card-only` needs no GPU and no training packages: run it on the laptop with `uv run` and the repository config (`train/configs/r1-qwen3-<size>-sft.json`; only its stage and `hub_repo` are read). It updates `export.json` only when the file is in `--out-dir`: download `export.json` from the model repository into that folder first. Write the round manifest (step 16) before, and put its hash into the card as `round_manifest_hash`.
 
 **14. Apply the keep rule.** On the laptop, once per size. Always pass the three benchmark files on both sides: without all three the model is not kept (reason `no benchmark evidence`).
 
