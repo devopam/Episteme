@@ -160,3 +160,59 @@ def test_both_answer_per_element_kind_scores_element_ok(system, element_id, labe
     row = score_question(entry, result)
     assert row["element_ok"] is True
     assert row["invented"] == 0
+
+
+# Controller ruling R13: the term evidence states its system and matched text, so a short
+# correct statement passes the word-overlap check; an unsupported claim still fails.
+SHORT = [
+    (
+        "mesh",
+        "D003924",
+        "Diabetes Mellitus, Type 2",
+        "The MeSH term for type 2 diabetes mellitus is D003924.",
+    ),
+    (
+        "mondo",
+        "MONDO:0009061",
+        "cystic fibrosis",
+        "The MONDO term for cystic fibrosis is MONDO:0009061.",
+    ),
+    ("hpo", "HP:0001250", "Seizure", "The HPO term for seizure is HP:0001250."),
+    ("go", "GO:0008150", "biological process", "The GO term for biological process is GO:0008150."),
+    ("reactome", "R-HSA-109582", "Hemostasis", "The Reactome term for hemostasis is R-HSA-109582."),
+]
+
+
+@pytest.mark.parametrize(("system", "element_id", "label", "text"), SHORT)
+def test_short_system_statement_is_kept_and_scores(system, element_id, label, text):
+    store = _run_find([_term(element_id, label, system)], label, [system])
+    question = f"Which term is {label}?"
+    final = _final(store, question, text, [f"term:{element_id}"])
+    assert final.removed == [], final.removed
+    trace = Trace()
+    trace.event("tool_call", tool="find_terms", args={"text": label, "systems": [system]}, notes=[])
+    result = RunResult(status=final.status, final=final, trace=trace, seconds=1.0)
+    entry = {"id": "b", "kind": "both", "question": question, "expected_elements": [element_id]}
+    row = score_question(entry, result)
+    assert row["element_ok"] is True and row["invented"] == 0
+
+
+def test_unsupported_claim_is_still_removed():
+    store = _run_find([_term("MONDO:0009061", "cystic fibrosis", "mondo")], "cf", ["mondo"])
+    final = _final(
+        store,
+        "Which term is cystic fibrosis?",
+        "The MONDO term for cystic fibrosis is MONDO:0009061, which is caused by a CFTR "
+        "mutation inherited recessively.",
+        ["term:MONDO:0009061"],
+    )
+    assert final.statements == []
+    assert any("not supported" in p for r in final.removed for p in r["problems"])
+
+
+def test_term_evidence_text_states_system_and_matched_text():
+    t = {**_term("HP:0001945", "Fever", "hpo"), "matched_text": "pyrexia", "match": "vector"}
+    store = _run_find([t], "pyrexia", ["hpo"])
+    assert store.get("term:HP:0001945").text == "HPO term Fever (HP:0001945); matched text: pyrexia"
+    store = _run_find([_term("HP:0001250", "Seizure", "hpo")], "seizure", ["hpo"])
+    assert store.get("term:HP:0001250").text == "HPO term Seizure (HP:0001250)"

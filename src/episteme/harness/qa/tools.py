@@ -166,6 +166,28 @@ def drop_note(kept: int, total: int) -> str:
     return f"capped: {kept} of {total} items shown (result size)"
 
 
+# Display names of the find_terms systems in the term evidence text.
+SYSTEM_DISPLAY: dict[str, str] = {
+    "mesh": "MeSH",
+    "mondo": "MONDO",
+    "hpo": "HPO",
+    "go": "GO",
+    "reactome": "Reactome",
+}
+
+
+def term_evidence_text(t: dict[str, Any]) -> str:
+    """The evidence text of a find_terms element: what the lookup returned (controller
+    ruling R13), ``<system> term <label> (<element_id>)`` and, when it differs from the
+    label, ``; matched text: <matched_text>``. The answer's word-overlap check reads it."""
+    system = SYSTEM_DISPLAY.get(str(t.get("system")), str(t.get("system")))
+    text = f"{system} term {t.get('label')} ({t['element_id']})"
+    matched = t.get("matched_text")
+    if matched and str(matched).casefold() != str(t.get("label")).casefold():
+        text += f"; matched text: {matched}"
+    return text
+
+
 class QATools:
     """The tools of one question run. ``question`` is the run's question: the passage
     search re-ranks against it."""
@@ -447,7 +469,7 @@ class QATools:
                     Evidence(
                         eid,
                         "term",
-                        f"{t.get('label')} ({t['element_id']})",
+                        term_evidence_text(t),
                         prov,
                         basis,
                         "find_terms",
