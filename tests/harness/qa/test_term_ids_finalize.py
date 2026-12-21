@@ -216,3 +216,58 @@ def test_term_evidence_text_states_system_and_matched_text():
     assert store.get("term:HP:0001945").text == "HPO term Fever (HP:0001945); matched text: pyrexia"
     store = _run_find([_term("HP:0001250", "Seizure", "hpo")], "seizure", ["hpo"])
     assert store.get("term:HP:0001250").text == "HPO term Seizure (HP:0001250)"
+
+
+# Controller ruling R14: a written Reactome stable id must be a cited (or known) id.
+def _reactome_store():
+    return _run_find(
+        [
+            _term("R-HSA-109582", "Hemostasis", "reactome"),
+            _term("R-HSA-76002", "Platelet activation", "reactome"),
+        ],
+        "hemostasis",
+        ["reactome"],
+    )
+
+
+def test_wrong_reactome_id_is_removed():
+    final = _final(
+        _reactome_store(),
+        "Which Reactome term is hemostasis?",
+        "The reactome term for Hemostasis is R-HSA-109583.",
+        ["term:R-HSA-109582"],
+    )
+    assert final.statements == []
+    assert any(
+        "R-HSA-109583" in p and "not cited" in p for r in final.removed for p in r["problems"]
+    )
+
+
+def test_uncited_stored_reactome_id_is_removed():
+    final = _final(
+        _reactome_store(),
+        "Which Reactome term is hemostasis?",
+        "The reactome term for Hemostasis is R-HSA-76002.",
+        ["term:R-HSA-109582"],
+    )
+    assert final.statements == []
+    assert any(
+        "R-HSA-76002" in p and "not cited" in p for r in final.removed for p in r["problems"]
+    )
+
+
+def test_correct_reactome_id_is_kept_and_scored():
+    question = "Which Reactome term is hemostasis?"
+    final = _final(
+        _reactome_store(),
+        question,
+        "The Reactome term for hemostasis is R-HSA-109582.",
+        ["term:R-HSA-109582"],
+    )
+    assert final.removed == [], final.removed
+    trace = Trace()
+    trace.event("tool_call", tool="find_terms", args={"text": "hemostasis"}, notes=[])
+    result = RunResult(status=final.status, final=final, trace=trace, seconds=1.0)
+    entry = {"id": "r", "kind": "both", "question": question, "expected_elements": ["R-HSA-109582"]}
+    row = score_question(entry, result)
+    assert row["element_ok"] is True and row["invented"] == 0

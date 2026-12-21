@@ -97,6 +97,9 @@ ID_PREFIXES: tuple[str, ...] = (
 )
 _TEXT_ID = re.compile(r"(?<![\w:/.#-])([A-Za-z_][A-Za-z0-9_]*):([^\s\[\](),;]+)")
 _TEXT_PMC = re.compile(r"(?<![\w:/.#-])PMC\d+(?![\w#])")
+# A Reactome stable id written bare (``R-HSA-109582``; the pattern of the background value
+# check). It must be a cited or known id (controller ruling R14).
+_TEXT_REACTOME = re.compile(r"(?<![\w:/.#-])R-[A-Z]{3}-\d+(?![\w#-])")
 _DESCRIPTOR_UI = re.compile(r"(?<![\w:/.#-])[DC]\d{6,9}(?![\w#])")
 # Controller ruling R9: a decimal is always an exact value; a single digit is one when a
 # unit or percent follows it or ``n =`` comes before it. A plain count ("3 studies") is
@@ -432,9 +435,10 @@ def _blank_known(text: str, known: list[str]) -> tuple[str, list[tuple[int, int]
 def _written_ids(
     text: str, prefixes: set[str], known: tuple[str, ...] | list[str] = ()
 ) -> tuple[list[str], str]:
-    """The ids written in ``text`` (``prefix:value`` with a known prefix, or a bare
-    ``PMC<n>``) that are not in ``known``, and the text with all of them (and the ``known``
-    ids) blanked out, so the value scan and the overlap do not read them."""
+    """The ids written in ``text`` (``prefix:value`` with a known prefix, a bare
+    ``PMC<n>``, or a bare Reactome stable id as ``term:R-XXX-<n>``) that are not in
+    ``known``, and the text with all of them (and the ``known`` ids) blanked out, so the
+    value scan and the overlap do not read them."""
     ids: list[str] = []
     text, spans = _blank_known(text, list(known))
     for m in _TEXT_ID.finditer(text):
@@ -449,6 +453,11 @@ def _written_ids(
         if any(a <= m.start() < b for a, b in spans):
             continue
         ids.append(f"pmcid:{m.group(0)}")
+        spans.append((m.start(), m.end()))
+    for m in _TEXT_REACTOME.finditer(text):
+        if any(a <= m.start() < b for a, b in spans):
+            continue
+        ids.append(f"{TERM_EVIDENCE_PREFIX}{m.group(0)}")
         spans.append((m.start(), m.end()))
     chars = list(text)
     for a, b in spans:
