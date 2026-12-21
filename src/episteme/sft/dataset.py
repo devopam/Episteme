@@ -374,10 +374,16 @@ def _check_shares(
         raise ValueError("train split shares: " + "; ".join(problems))
 
 
-def _is_lookup(group: list[dict]) -> bool:
-    """A row is a lookup row when one of its records has an assistant tool call other
-    than ``final_result`` (spec 8: lookup records; a model-only run calls no tool)."""
-    return any(
+# The record kind whose rows can be lookup rows (spec 8: the lookup share is a share of
+# tool-use records; ``episteme.sft.trajectories.KIND``, not imported here).
+LOOKUP_RECORD_KIND = "tool_use"
+
+
+def _is_lookup(kind: str, group: list[dict]) -> bool:
+    """A ``tool_use`` row is a lookup row when one of its records has an assistant tool
+    call other than ``final_result`` (spec 8: lookup records; a model-only run calls no
+    tool). A row of another kind is never one."""
+    return kind == LOOKUP_RECORD_KIND and any(
         (call.get("function") or {}).get("name") != OUTPUT_TOOL
         for rec in group
         for msg in rec.get("messages") or []
@@ -411,7 +417,8 @@ def assemble(
     ``min_share`` and ``max_share`` (``{kind: fraction}``) bound the share of a kind in
     the records of the ``train`` split (a ``tool_use`` row has two records).
     ``min_lookup_share`` bounds the share of lookup records in the ``train`` split: the
-    records of rows that call a tool other than ``final_result`` (``_is_lookup``; spec 8).
+    records of ``tool_use`` rows that call a tool other than ``final_result``
+    (``_is_lookup``; spec 8).
     ``counts["train_lookup"]`` holds that record count, and the manifest and the result
     hold ``lookup_share`` (0.0 for an empty train split).
     Raises ``ValueError`` before writing anything for a kind without a target, a record
@@ -457,7 +464,7 @@ def assemble(
             group = sorted(by_row[row], key=_record_key)
             split_groups[split].append(group)
             counts[f"{kind}_{split}"] += len(group)
-            if split == "train" and _is_lookup(group):
+            if split == "train" and _is_lookup(kind, group):
                 train_lookup += len(group)
 
     # Not a ``<kind>_train`` key: ``_check_shares`` sums those as the train total.

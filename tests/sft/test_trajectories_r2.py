@@ -438,6 +438,29 @@ def test_lookup_share_counts_only_runs_that_call_a_tool(tmp_path):
     assert not (tmp_path / "new").exists()
 
 
+def test_lookup_share_counts_tool_use_rows_only(tmp_path):
+    # A record of another kind with a tool call is not a lookup record (spec 8: the lookup
+    # share is the share of tool-use records that look up).
+    g = tmp_path / "g.jsonl"
+    rec = {
+        "kind": "grounded_qa",
+        "messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "tool_calls": [_tool_call("search_passages")]},
+            {"role": "assistant", "content": "a"},
+        ],
+    }
+    g.write_text(
+        "".join(
+            json.dumps({**rec, "lineage": {"row": f"g-{i}", "source": "grounded_qa"}}) + "\n"
+            for i in range(50)
+        ),
+        "utf-8",
+    )
+    out = assemble({"grounded_qa": g}, tmp_path / "out", targets={"grounded_qa": 50}, seed=1)
+    assert out["counts"]["train_lookup"] == 0 and out["lookup_share"] == 0.0
+
+
 def test_onto_seeds_log_the_filtered_counts_per_system(caplog):
     db = FakeDb(
         {
