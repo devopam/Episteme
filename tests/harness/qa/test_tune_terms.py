@@ -116,3 +116,27 @@ def test_main_prints_chosen_pair(tmp_path):
     assert code == 0
     assert "chosen: find_terms_min_score=" in text
     assert "a: right" in text and "n: right" in text
+
+
+def _ts(eid, score, system):
+    return {"element_id": eid, "score": score, "match": "vector", "system": system}
+
+
+def test_grid_margin_is_against_the_same_system():
+    # The mesh element at 0.75 is another system: the margin is 0.875 - 0.5 in hpo.
+    rows = [
+        _row(
+            "db_only",
+            ["HP:1"],
+            [_ts("HP:1", 0.875, "hpo"), _ts("D1", 0.75, "mesh"), _ts("HP:2", 0.5, "hpo")],
+        )
+    ]
+    _scores, margins = tune_terms._grid(rows)
+    assert margins == [0.0, 0.375]
+
+
+def test_outcome_cross_system_near_tie_is_right():
+    row = _row("db_only", ["HP:1"], [_ts("HP:1", 0.75, "hpo"), _ts("D1", 0.75, "mesh")])
+    assert outcome(row, 0.5, 0.25)["right"]
+    same = _row("db_only", ["HP:1"], [_ts("HP:1", 0.75, "hpo"), _ts("HP:2", 0.625, "hpo")])
+    assert not outcome(same, 0.5, 0.25)["conclusive"]

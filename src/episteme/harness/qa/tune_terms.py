@@ -11,8 +11,9 @@ the database and the MedCPT encoder; the search itself (``best_thresholds``) is 
 Right: a ``db_only`` or ``both`` entry is right when the result is conclusive and its first
 element is an expected element; a ``no_answer_db`` entry is right when the result is not
 conclusive. The grid is 0.0 plus the observed scores (min_score) and the observed
-top-to-next margins (min_margin). The conclusive rule is
-``question_mcp.terms_conclusive``, the same function the service uses. Ties: the higher
+margins of the top element over the best other element of its own system (min_margin,
+``question_mcp.vector_lead``). The conclusive rule is ``question_mcp.terms_conclusive``,
+the same function the service uses; both read the margin from ``vector_lead``. Ties: the higher
 min_score wins, then the higher min_margin. The grid has no value above the highest
 observed score, so a no_answer entry whose top score is the highest of all can be
 rejected only by the margin.
@@ -22,7 +23,7 @@ from __future__ import annotations
 
 from typing import Any, TextIO
 
-from episteme.reference.question_mcp import terms_conclusive
+from episteme.reference.question_mcp import terms_conclusive, vector_lead
 
 TUNE_KINDS = frozenset({"db_only", "both", "no_answer_db"})
 TOP_PAIRS = 5
@@ -61,14 +62,10 @@ def _grid(rows: list[dict[str, Any]]) -> tuple[list[float], list[float]]:
     scores = {0.0}
     margins = {0.0}
     for r in rows:
-        by_element: dict[str, float] = {}
-        for t in r["terms"]:
-            if t["score"] is not None:
-                scores.add(t["score"])
-                by_element[t["element_id"]] = max(by_element.get(t["element_id"], 0.0), t["score"])
-        ranked = sorted(by_element.values(), reverse=True)
-        if len(ranked) > 1:
-            margins.add(ranked[0] - ranked[1])
+        scores.update(t["score"] for t in r["terms"] if t["score"] is not None)
+        lead = vector_lead(r["terms"])
+        if lead is not None and lead[1] is not None:
+            margins.add(lead[1])
     return sorted(scores), sorted(margins)
 
 

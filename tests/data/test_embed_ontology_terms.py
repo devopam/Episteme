@@ -245,3 +245,50 @@ def test_main_rejects_bad_args():
         embed_terms.main(["--limit", "0"])
     with pytest.raises(SystemExit):
         embed_terms.main(["--system", "snomed"])
+
+
+def test_batch_default_comes_from_settings(monkeypatch):
+    # Owner rule: parameters in config. EPISTEME_ONTO_EMBED_BATCH sets the default batch.
+    from episteme import config
+
+    assert config.get_settings().onto_embed_batch == config.DEFAULT_ONTO_EMBED_BATCH
+    monkeypatch.setenv("EPISTEME_ONTO_EMBED_BATCH", "1")
+    config.get_settings.cache_clear()
+    try:
+        conn = FakeConn(_terms())
+        embed(conn, FakeEncoder(), system="mondo")
+        assert [a["step"] for a in conn.audits].count("batch") == 2
+    finally:
+        monkeypatch.undo()
+        config.get_settings.cache_clear()
+
+
+def test_cli_batch_overrides_settings(monkeypatch):
+    seen = {}
+
+    def fake_embed(conn, encoder, **kw):
+        seen.update(kw)
+        return {}
+
+    class _Enc:
+        @staticmethod
+        def article():
+            return object()
+
+    import sys
+    import types
+
+    import episteme.data.db.connection as dbc
+
+    # A stand-in module: the real one loads torch (slow) and the model.
+    monkeypatch.setitem(
+        sys.modules, "episteme.reference.medcpt", types.SimpleNamespace(MedCPTEncoder=_Enc)
+    )
+    monkeypatch.setattr(embed_terms, "embed", fake_embed)
+    monkeypatch.setattr(dbc, "connection", lambda: contextlib.nullcontext(object()))
+    embed_terms.main(["--batch", "7"])
+    assert seen["batch"] == 7
+    embed_terms.main([])
+    assert seen["batch"] is None  # embed reads the setting
+    with pytest.raises(SystemExit):
+        embed_terms.main(["--batch", "0"])

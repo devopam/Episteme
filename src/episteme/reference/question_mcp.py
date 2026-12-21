@@ -129,19 +129,36 @@ _TERM_COLS = ", ".join(TERM_FIELDS)
 _ARTICLE_COLS = ", ".join(ARTICLE_FIELDS)
 
 
+def vector_lead(terms: list[dict[str, Any]]) -> tuple[float, float | None] | None:
+    """The best vector score and its lead: the score minus the best score of another
+    element in the same system as the top element (controller ruling R12: the same concept
+    in two vocabularies is a normal mapping, not a near tie). The lead is None when the
+    system has no other element; the result is None when no term has a score. Used by
+    ``terms_conclusive`` and by tune-terms, so the two never drift apart."""
+    scored = [t for t in terms if t.get("score") is not None]
+    if not scored:
+        return None
+    top = max(scored, key=lambda t: t["score"])
+    others = [
+        t["score"]
+        for t in scored
+        if t["element_id"] != top["element_id"] and t.get("system") == top.get("system")
+    ]
+    return top["score"], (top["score"] - max(others) if others else None)
+
+
 def terms_conclusive(terms: list[dict[str, Any]], min_score: float, min_margin: float) -> bool:
     """The one conclusive rule of ``find_terms``: an exact match exists, or the best
-    vector score is at least ``min_score`` and leads the best score of another element
-    by at least ``min_margin`` (one element alone passes the margin)."""
+    vector score is at least ``min_score`` and leads the best score of another element of
+    its own system by at least ``min_margin`` (``vector_lead``; no other element in that
+    system passes the margin)."""
     if any(t["match"] == "exact" for t in terms):
         return True
-    scored = [t for t in terms if t["score"] is not None]
-    if not scored:
+    lead = vector_lead(terms)
+    if lead is None:
         return False
-    top = max(scored, key=lambda t: t["score"])
-    others = [t["score"] for t in scored if t["element_id"] != top["element_id"]]
-    margin_ok = not others or top["score"] - max(others) >= min_margin
-    return top["score"] >= min_score and margin_ok
+    score, margin = lead
+    return score >= min_score and (margin is None or margin >= min_margin)
 
 
 class QuestionDB(Protocol):
@@ -552,8 +569,11 @@ class QuestionService:
         same database calls, independent of the thresholds (used by tune-terms).
 
         ``systems`` None means all of ``ONTOLOGY_SYSTEMS``; an unknown key or an empty
-        list raises ``ValueError`` before any database call. The MedCPT query encoder and
-        the vector call run only when the exact call gives no term row."""
+        list raises ``ValueError`` before any database call, and so does an empty or
+        whitespace-only ``text``. The MedCPT query encoder and the vector call run only
+        when the exact call gives no term row."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text must be a non-empty text")
         if systems is not None:
             if (
                 not isinstance(systems, list | tuple)
@@ -588,11 +608,11 @@ class QuestionService:
         """Ontology elements for ``text``: exact matches first, then the vector matches
         (see ``find_terms_raw``). Conclusive: an exact match exists, or the best vector
         score is at least ``find_terms_min_score`` and leads the best score of another
-        element by at least ``find_terms_min_margin`` (one element alone passes the
-        margin). A result that is not conclusive has no terms and the note
-        ``no conclusive match: "<text>" in <systems>``. ``n`` is the 1-based rank of a
-        term in ``terms``. The SQL notes pass through. No question log line: the text of
-        this call is a term, not a question."""
+        element of its own system by at least ``find_terms_min_margin`` (no other element
+        in that system passes the margin; ``terms_conclusive``). A result that is not
+        conclusive has no terms and the note ``no conclusive match: "<text>" in
+        <systems>``. ``n`` is the 1-based rank of a term in ``terms``. The SQL notes pass
+        through. No question log line: the text of this call is a term, not a question."""
         terms, notes = self.find_terms_raw(text, systems)
         settings = self._settings()
         conclusive = terms_conclusive(

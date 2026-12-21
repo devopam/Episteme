@@ -238,6 +238,13 @@ BGE_BASE_REVISION = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
 # Torch threads (EPISTEME_MEDCPT_THREADS) and texts per batch (EPISTEME_MEDCPT_BATCH).
 DEFAULT_MEDCPT_THREADS = 4
 DEFAULT_MEDCPT_BATCH = 32
+# Ontology term vectors: elements per transaction of ``embed_terms``
+# (EPISTEME_ONTO_EMBED_BATCH; the CLI ``--batch`` overrides it).
+DEFAULT_ONTO_EMBED_BATCH = 32
+# find_terms conclusive rule (EPISTEME_FIND_TERMS_MIN_SCORE / _MIN_MARGIN): 0 until tune-terms
+# sets them from the tune entries of the verify set r2.
+DEFAULT_FIND_TERMS_MIN_SCORE = 0.0
+DEFAULT_FIND_TERMS_MIN_MARGIN = 0.0
 DEFAULT_HARNESS_MAX_CANDIDATES = 8
 DEFAULT_HARNESS_REQUEST_TIMEOUT_S = 300
 # Round 2 keep rule (``compare --rule r2``) and its judge (``verify --judge``). The judge
@@ -905,6 +912,7 @@ class Settings:
     qa_hmac_key: str | None = field(default=None, repr=False)
     medcpt_threads: int = DEFAULT_MEDCPT_THREADS
     medcpt_batch: int = DEFAULT_MEDCPT_BATCH
+    onto_embed_batch: int = DEFAULT_ONTO_EMBED_BATCH
     passage_min_words: int = DEFAULT_PASSAGE_MIN_WORDS
     passage_max_words: int = DEFAULT_PASSAGE_MAX_WORDS
     rerank_max: int = DEFAULT_RERANK_MAX
@@ -914,9 +922,10 @@ class Settings:
     table_passage_weight: float = DEFAULT_TABLE_PASSAGE_WEIGHT
     harness_max_candidates: int = DEFAULT_HARNESS_MAX_CANDIDATES
     # find_terms: a vector match is conclusive at this score or higher, and when the best
-    # element leads the best other element by this margin or more (Task 10 tunes both).
-    find_terms_min_score: float = 0.0
-    find_terms_min_margin: float = 0.0
+    # element leads the best other element of its own system by this margin or more
+    # (``question_mcp.vector_lead``; tune-terms sets both).
+    find_terms_min_score: float = DEFAULT_FIND_TERMS_MIN_SCORE
+    find_terms_min_margin: float = DEFAULT_FIND_TERMS_MIN_MARGIN
     harness_request_timeout_s: int = DEFAULT_HARNESS_REQUEST_TIMEOUT_S
     r2_share_margin: float = DEFAULT_R2_SHARE_MARGIN
     r2_min_better: int = DEFAULT_R2_MIN_BETTER
@@ -1272,6 +1281,9 @@ def get_settings() -> Settings:
             "EPISTEME_MEDCPT_THREADS", DEFAULT_MEDCPT_THREADS
         ),
         medcpt_batch=_get_positive_int_or_default("EPISTEME_MEDCPT_BATCH", DEFAULT_MEDCPT_BATCH),
+        onto_embed_batch=_get_positive_int_or_default(
+            "EPISTEME_ONTO_EMBED_BATCH", DEFAULT_ONTO_EMBED_BATCH
+        ),
         passage_min_words=_get_positive_int(
             "EPISTEME_PASSAGE_MIN_WORDS", DEFAULT_PASSAGE_MIN_WORDS
         ),
@@ -1325,10 +1337,10 @@ def get_settings() -> Settings:
             "EPISTEME_HARNESS_MAX_CANDIDATES", DEFAULT_HARNESS_MAX_CANDIDATES
         ),
         find_terms_min_score=_get_non_negative_float_or_default(
-            "EPISTEME_FIND_TERMS_MIN_SCORE", 0.0
+            "EPISTEME_FIND_TERMS_MIN_SCORE", DEFAULT_FIND_TERMS_MIN_SCORE
         ),
         find_terms_min_margin=_get_non_negative_float_or_default(
-            "EPISTEME_FIND_TERMS_MIN_MARGIN", 0.0
+            "EPISTEME_FIND_TERMS_MIN_MARGIN", DEFAULT_FIND_TERMS_MIN_MARGIN
         ),
         r2_share_margin=_get_positive_float_or_default(
             "EPISTEME_R2_SHARE_MARGIN", DEFAULT_R2_SHARE_MARGIN

@@ -182,6 +182,8 @@ def test_unknown_system_refused_without_db_call(systems):
 def test_settings_defaults_and_env(monkeypatch):
     s = config.get_settings()
     assert s.find_terms_min_score == 0.0 and s.find_terms_min_margin == 0.0
+    assert s.find_terms_min_score == config.DEFAULT_FIND_TERMS_MIN_SCORE
+    assert s.find_terms_min_margin == config.DEFAULT_FIND_TERMS_MIN_MARGIN
     monkeypatch.setenv("EPISTEME_FIND_TERMS_MIN_SCORE", "0.7")
     monkeypatch.setenv("EPISTEME_FIND_TERMS_MIN_MARGIN", "0.05")
     config.get_settings.cache_clear()
@@ -191,3 +193,57 @@ def test_settings_defaults_and_env(monkeypatch):
     finally:
         monkeypatch.undo()
         config.get_settings.cache_clear()
+
+
+# -- runner-up per system (final review I1, controller ruling R12) ---------------------------
+def test_cross_system_near_tie_is_conclusive():
+    # The same concept in two vocabularies is a normal mapping, not a near tie.
+    db = FakeDB(
+        vector_rows=[_row("HP:1", system="hpo", score=0.75), _row("D1", system="mesh", score=0.75)]
+    )
+    svc, _ = _service(db, min_score=0.5, min_margin=0.25)
+    assert svc.find_terms("x")["conclusive"] is True
+
+
+def test_same_system_near_tie_is_not_conclusive():
+    db = FakeDB(
+        vector_rows=[
+            _row("HP:1", system="hpo", score=0.75),
+            _row("HP:2", system="hpo", score=0.625),
+            _row("D1", system="mesh", score=0.25),
+        ]
+    )
+    svc, _ = _service(db, min_score=0.5, min_margin=0.25)
+    assert svc.find_terms("x")["conclusive"] is False
+
+
+def test_threshold_edges_are_inclusive():
+    rows = [_row("HP:1", system="hpo", score=0.75), _row("HP:2", system="hpo", score=0.5)]
+    # score == min_score and margin == min_margin: conclusive (>=)
+    assert qm.terms_conclusive(rows, 0.75, 0.25) is True
+    assert qm.terms_conclusive(rows, 0.875, 0.25) is False
+    assert qm.terms_conclusive(rows, 0.75, 0.375) is False
+
+
+def test_vector_lead_is_the_shared_rule():
+    rows = [
+        _row("HP:1", system="hpo", score=0.75),
+        _row("HP:1", system="hpo", score=0.7),
+        _row("HP:2", system="hpo", score=0.5),
+        _row("D1", system="mesh", score=0.74),
+    ]
+    assert qm.vector_lead(rows) == (0.75, 0.25)
+    only = [_row("HP:1", score=0.75), _row("D1", system="mesh", score=0.5)]
+    assert qm.vector_lead(only) == (0.75, None)
+    assert qm.vector_lead([_row("HP:1", match="exact")]) is None
+
+
+# -- empty text (final review minor) ---------------------------------------------------------
+@pytest.mark.parametrize("text", ["", "   ", "\t\n"])
+@pytest.mark.parametrize("method", ["find_terms", "find_terms_raw"])
+def test_empty_text_refused_without_db_call(text, method):
+    db = FakeDB()
+    svc, enc = _service(db)
+    with pytest.raises(ValueError, match="text"):
+        getattr(svc, method)(text)
+    assert db.calls == [] and enc.encoded == []

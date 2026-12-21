@@ -23,7 +23,8 @@ transaction as their change (``new_value.step`` = ``delete_stale`` or ``batch``)
 stops midway leaves a record of every committed change. A summary row (``step`` = ``summary``)
 closes each system that finished. All rows have the object ``ontology embed``.
 
-The batch size is the module constant ``DEFAULT_BATCH``, as in ``embed_mesh``.
+The batch size is the setting ``onto_embed_batch`` (``EPISTEME_ONTO_EMBED_BATCH``, default
+``config.DEFAULT_ONTO_EMBED_BATCH``); the CLI ``--batch`` overrides it.
 """
 
 from __future__ import annotations
@@ -35,9 +36,9 @@ from itertools import groupby
 from typing import Any
 
 from episteme import audit_trail
+from episteme.config import get_settings
 from episteme.data.ontologies.load_terms import SYSTEMS
 
-DEFAULT_BATCH = 32
 AUDIT_OBJECT = "ontology embed"
 
 _COLUMNS = "element_id, system, text_kind, text, embedding, model, model_revision, release"
@@ -187,7 +188,7 @@ def embed(
     *,
     system: str | None = None,
     limit: int | None = None,
-    batch: int = DEFAULT_BATCH,
+    batch: int | None = None,
     run_id: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Embed the ontology terms. Returns one result dict per system.
@@ -196,8 +197,10 @@ def embed(
     ``skipped_done``. ``embedded`` and ``skipped_done`` count elements. ``system`` limits the
     run to one system; ``None`` runs all four in turn (a system without rows is skipped).
     ``limit`` caps the elements embedded per system. ``batch`` is the number of elements per
-    transaction.
+    transaction; None reads the setting ``onto_embed_batch``.
     """
+    if batch is None:
+        batch = get_settings().onto_embed_batch
     if batch < 1:
         raise ValueError("batch must be at least 1")
     if system is not None and system not in SYSTEMS:
@@ -221,14 +224,18 @@ def main(argv: list[str] | None = None) -> int:
         "--system", choices=SYSTEMS, default=None, help="embed one system (default: all four)"
     )
     p.add_argument("--limit", type=int, default=None, help="embed at most N elements per system")
-    p.add_argument("--batch", type=int, default=DEFAULT_BATCH, help="elements per transaction")
+    p.add_argument(
+        "--batch",
+        type=int,
+        default=None,
+        help="elements per transaction (default: setting EPISTEME_ONTO_EMBED_BATCH)",
+    )
     args = p.parse_args(argv)
     if args.limit is not None and args.limit < 1:
         p.error("--limit must be at least 1")
-    if args.batch < 1:
+    if args.batch is not None and args.batch < 1:
         p.error("--batch must be at least 1")
 
-    from episteme.config import get_settings
     from episteme.data.db.connection import connection
     from episteme.reference.medcpt import MedCPTEncoder
 
