@@ -284,6 +284,13 @@ def test_limit_and_truncation(ref_db):
         )
     rows = _find(ref_db, "x", _Q)
     assert len(_terms(rows)) == 2 and _notes(rows) == ["truncated: 2 of more than 2"]
+    with ref_db.cursor() as cur:
+        cur.execute(
+            "SELECT count(*) FROM episteme_api.find_terms(%s, %s::public.halfvec, %s, NULL, 1) "
+            "WHERE kind = 'term'",
+            ("x", _Q, _REV),
+        )
+        assert cur.fetchone() == (1,)
 
 
 def test_limit_seed_matches_config(ref_db):

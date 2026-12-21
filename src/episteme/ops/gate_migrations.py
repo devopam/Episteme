@@ -125,7 +125,7 @@ MIGRATION_MARKERS: dict[str, list[str]] = {
     "0024_ontology_terms.sql": [
         "table:episteme.onto_term",
         "table:episteme.onto_term_vec",
-        "function:episteme_api.find_terms(text,public.halfvec,text,text[])",
+        "function:episteme_api.find_terms(text,public.halfvec,text,text[],integer)",
     ],
 }
 

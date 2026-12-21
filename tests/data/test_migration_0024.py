@@ -34,7 +34,7 @@ def test_0024_gate_marker():
     assert gate_migrations.MIGRATION_MARKERS["0024_ontology_terms.sql"] == [
         "table:episteme.onto_term",
         "table:episteme.onto_term_vec",
-        "function:episteme_api.find_terms(text,public.halfvec,text,text[])",
+        "function:episteme_api.find_terms(text,public.halfvec,text,text[],integer)",
     ]
 
 

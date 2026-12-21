@@ -160,7 +160,7 @@ BEGIN
     ELSE
         v_sys := ARRAY(SELECT a.s FROM pg_catalog.unnest(c_all) WITH ORDINALITY AS a(s, n)
                         WHERE a.s = ANY (p_systems) ORDER BY a.n);
-        SELECT pg_catalog.string_agg(DISTINCT x.s, ', ' ORDER BY x.s COLLATE "C") INTO v_bad
+        SELECT pg_catalog.string_agg(DISTINCT x.s COLLATE "C", ', ' ORDER BY x.s COLLATE "C") INTO v_bad
           FROM pg_catalog.unnest(p_systems) AS x(s)
          WHERE x.s IS NOT NULL AND NOT (x.s = ANY (c_all));
         IF v_bad IS NOT NULL THEN
@@ -198,7 +198,7 @@ BEGIN
                        ::episteme_api_internal.onto_row
                        ORDER BY m.descriptor_ui COLLATE "C"), '{}')
               INTO v_rows
-              FROM (SELECT DISTINCT ON (t.descriptor_ui)
+              FROM (SELECT DISTINCT ON (t.descriptor_ui COLLATE "C")
                            t.descriptor_ui, t.term, t.mesh_release, t.source_file
                       FROM episteme.mesh_term t
                      WHERE t.term_norm = v_norm
@@ -311,7 +311,7 @@ BEGIN
     SELECT 'term'::text, b.element_id, 'mesh'::text, nm.term, b.text, 'vector'::text,
            b.score, b.release, ms.source_file,
            episteme_api_internal.onto_licence('mesh'), NULL::text
-      FROM (SELECT DISTINCT ON (h.descriptor_ui)
+      FROM (SELECT DISTINCT ON (h.descriptor_ui COLLATE "C")
                    h.descriptor_ui AS element_id, h.text, h.mesh_release AS release, h.score
               FROM (SELECT v.descriptor_ui, v.text, v.mesh_release,
                            (-(v.embedding OPERATOR(public.<#>) p_vector))::real AS score
@@ -342,17 +342,25 @@ BEGIN
 END
 $$;
 
--- Public wrapper rule, ontology rows: the cap_terms rule (limit_for('terms')); the
+-- Public wrapper rule, ontology rows: the cap_terms rule (p_limit, default and maximum of
+-- family 'terms'); the
 -- internal call asks for one row more, so a longer result gives the note 'truncated:
 -- <kept> of more than <kept>'. Notes are never counted or dropped.
+-- The first draft had no p_limit: drop that 4-argument shape (a new argument is a new overload).
+DROP FUNCTION IF EXISTS episteme_api.find_terms(text, public.halfvec, text, text[]);
+
 CREATE OR REPLACE FUNCTION episteme_api.find_terms(
-    p_text text, p_vector public.halfvec(768), p_model_revision text, p_systems text[] DEFAULT NULL)
+    p_text text, p_vector public.halfvec(768), p_model_revision text, p_systems text[] DEFAULT NULL,
+    p_limit int DEFAULT NULL)
 RETURNS SETOF episteme_api_internal.onto_row
 LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
-    v_limit int := episteme_api_internal.limit_for('terms');
+    -- p_limit NULL: the family default; a larger p_limit is cut to the family maximum.
+    v_limit int := LEAST(
+        coalesce(p_limit, episteme_api_internal.limit_for('terms')),
+        (SELECT rl.max_limit FROM episteme_api_internal.result_limit rl WHERE rl.family = 'terms'));
     v_kept  int := 0;
     v_more  boolean := false;
     r       episteme_api_internal.onto_row;
