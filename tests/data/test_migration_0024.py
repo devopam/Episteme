@@ -34,4 +34,47 @@ def test_0024_gate_marker():
     assert gate_migrations.MIGRATION_MARKERS["0024_ontology_terms.sql"] == [
         "table:episteme.onto_term",
         "table:episteme.onto_term_vec",
+        "function:episteme_api.find_terms(text,public.halfvec,text,text[])",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Part 2: find_terms (text checks)
+# ---------------------------------------------------------------------------
+def test_0024_seeds_the_terms_limit_like_config():
+    from episteme import config
+
+    text = _MIGRATION.read_text(encoding="utf-8")
+    block = re.search(
+        r"INSERT INTO episteme_api_internal\.result_limit.*?VALUES(.*?)ON CONFLICT", text, re.S
+    )
+    assert block, "0024 must seed result_limit"
+    seeded = {
+        m.group(1): (int(m.group(2)), int(m.group(3)))
+        for m in re.finditer(r"\('(\w+)',\s*(\d+),\s*(\d+)\)", block.group(1))
+    }
+    assert seeded == {"terms": config.API_RESULT_LIMITS["terms"]} == {"terms": (10, 50)}
+
+
+def test_0024_find_terms_functions_and_licences():
+    text = _MIGRATION.read_text(encoding="utf-8")
+    assert "CREATE OR REPLACE FUNCTION episteme_api_internal.find_terms(" in text
+    assert "CREATE OR REPLACE FUNCTION episteme_api.find_terms(" in text
+    assert text.count("SECURITY DEFINER") == 2
+    assert "'several elements match exactly: '" in text
+    for system, licence in (
+        ("go", "CC BY (commercial)"),
+        ("mondo", "CC BY (commercial)"),
+        ("hpo", "unknown (open_metadata)"),
+        ("reactome", "CC0 (commercial)"),
+        ("mesh", "public_domain (commercial)"),
+    ):
+        assert re.search(rf"WHEN '{system}'\s+THEN '{re.escape(licence)}'", text), system
+
+
+def test_0024_function_bodies_read_only_the_listed_tables():
+    code = "\n".join(
+        ln.split("--", 1)[0] for ln in _MIGRATION.read_text(encoding="utf-8").splitlines()
+    )
+    read = set(re.findall(r"\b(?:FROM|JOIN)\s+episteme\.([a-z_0-9]+)", code))
+    assert read == {"onto_term", "onto_term_vec", "mesh_term", "mesh_term_vec"}

@@ -450,6 +450,8 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     "suggest": (10, 50),
     # Not a row cap: hnsw.ef_search that the vector arm of suggest sets for its own call.
     "suggest_ef_search": (200, 200),
+    # Elements returned by find_terms (default, cap): the ontology term search (migration 0024).
+    "terms": (10, 50),
     # Not a row cap: search_passages keeps this many BM25 candidates per tier (passages
     # of full-text articles; PubMed abstracts) for the re-rank.
     "bm25_candidates": (200, 1000),

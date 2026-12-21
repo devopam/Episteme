@@ -96,7 +96,7 @@ def clear(conn) -> None:
             "episteme.faers_term, "
             "episteme.article_mesh, episteme.article_cites, episteme.article_chemicals, "
             "episteme.articles, episteme.mesh_term, episteme.mesh_term_vec, "
-            "episteme.article_passage, "
+            "episteme.article_passage, episteme.onto_term, episteme.onto_term_vec, "
             "episteme.substance_xref, episteme.substance RESTART IDENTITY"
         )
         cur.execute(
