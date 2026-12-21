@@ -7,24 +7,30 @@ written. ``ask`` refuses (exit 2, one line) without ``EPISTEME_QA_HMAC_KEY`` (or
 shorter than 32 characters), for an empty question, when the model server is not ready,
 and when the database settings are incomplete.
 
-``verify [--set PATH] [--out DIR] [--repeat] [--limit N]`` runs the verification set
+``verify [--set PATH] [--out DIR] [--repeat] [--limit N] [--judge]`` runs the verification set
 (spec 6) and keeps the full trace of each question under ``qa_trace_dir/<date>/``. It
 writes ``results.json`` (rows, summary, gate) and ``sheet.md`` to ``--out`` after every
 question (each file to ``<name>.tmp``, then renamed). ``--repeat`` runs the set a second
 time and compares the tools and terms per question. Exit 0 only when the gate passes on a
-complete run (no ``--limit``); exit 2 when the model server is not ready.
+complete run (no ``--limit``); exit 2 when the model server is not ready. A set of the r2
+kinds (``both``, ``model_only``, ``db_only``, ``no_answer_model``, ``no_answer_db``) is
+scored by ``score_question`` with the r2 fields; its gate is ``gate_r2`` (no invented
+value, no error). ``--judge`` sends the answers of ``model_only`` and ``no_answer_model``
+questions to the teacher (a paid call; without the flag no call is made and those rows
+have no verdict). Exit 2 for ``--judge`` when the teacher settings are incomplete.
 
 ``build-facts [--set PATH] [--out PATH] [--max-facts N]`` fills the required facts of the
 drug-fact questions from the database (read-only) and writes the set (default: in place).
 Exit 1 when a drug-fact question gets no fact.
 
-``compare --base DIR --tuned DIR [--base-mcq F...] [--tuned-mcq F...] --out FILE`` applies
-the round keep rule (spec 7.3) to the ``results.json`` of two ``verify --repeat`` runs and
-the benchmark JSONs of ``python -m episteme.train mcq``. It writes the decision to ``--out``
-(JSON) and a Markdown table next to it (``.md``). It needs no settings, model or database.
-It refuses (no decision written) when the benchmark files of the two models differ in
-benchmark, ``n`` or ``limit``. Exit 0 when the tuned model is kept, 1 when it is not, 2
-when an input cannot be read or the benchmark files do not match.
+``compare [--rule r1|r2] --base DIR --tuned DIR [--base-mcq F...] [--tuned-mcq F...] --out
+FILE`` applies the round keep rule (``r1``, the default: spec 7.3; ``r2``: round 2) to
+the ``results.json`` of two ``verify --repeat`` runs and the benchmark JSONs of
+``python -m episteme.train mcq``. It writes the decision to ``--out`` (JSON) and a Markdown
+table next to it (``.md``). It needs no settings, model or database. It refuses (no
+decision written) when the benchmark files of the two models differ in benchmark, ``n`` or
+``limit``. Exit 0 when the tuned model is kept, 1 when it is not, 2 when an input cannot be
+read or the benchmark files do not match.
 """
 
 from __future__ import annotations
@@ -43,7 +49,14 @@ import pydantic_ai
 
 from episteme import config
 from episteme.harness.qa.build_facts import DEFAULT_SET, MAX_FACTS, build_facts, dump_set, load_set
-from episteme.harness.qa.compare import keep_decision, markdown, measures
+from episteme.harness.qa.compare import (
+    keep_decision,
+    keep_decision_r2,
+    markdown,
+    measures,
+    measures_r2,
+)
+from episteme.harness.qa.judge import judge_answer
 from episteme.harness.qa.model import ServerNotReady, build_model, check_server
 from episteme.harness.qa.run import (
     HMAC_KEY_MIN_CHARS,
@@ -51,8 +64,9 @@ from episteme.harness.qa.run import (
     reader_tools_factory,
     run_question,
 )
-from episteme.harness.qa.score import gate, score_question
+from episteme.harness.qa.score import JUDGED_KINDS, R2_KINDS, gate, gate_r2, score_question
 from episteme.harness.qa.tools import PublicReader
+from episteme.sft.teacher import BudgetExceeded, Teacher, TeacherError
 
 _EXIT_OK = 0
 _EXIT_NOT_ANSWERED = 1
@@ -160,7 +174,7 @@ def _summary_of(
     by_status: dict[str, int] = {}
     for r in rows:
         by_status[r["status"]] = by_status.get(r["status"], 0) + 1
-    return {
+    summary = {
         "total_questions": total,
         "completed": len(rows),
         "complete": not limited and len(rows) == total,
@@ -175,10 +189,21 @@ def _summary_of(
         "facts_carried_mean": round(sum(drug) / len(drug), 4) if drug else None,
         "seconds": round(sum(r["seconds"] for r in rows), 1),
     }
+    if any(r["kind"] in R2_KINDS for r in rows):
+        for key in ("element_ok", "no_answer_ok", "model_only_ok"):
+            counted = [r[key] for r in rows if not r.get("tune") and r.get(key) is not None]
+            summary[key] = {"ok": sum(1 for v in counted if v), "of": len(counted)}
+    return summary
 
 
 def _sheet_entry(entry: dict[str, Any], row: dict[str, Any], result: RunResult) -> str:
     facts = row["facts_carried"]
+    r2 = ""
+    if row["kind"] in R2_KINDS:
+        r2 = (
+            f", element_ok {row['element_ok']}, no_answer_ok {row['no_answer_ok']}, "
+            f"model_only_ok {row['model_only_ok']}, judge {row['judge']}"
+        )
     lines = [
         f"## {row['id']} ({row['kind']}){' - repeat' if row['run'] == 2 else ''}",
         "",
@@ -188,7 +213,7 @@ def _sheet_entry(entry: dict[str, Any], row: dict[str, Any], result: RunResult) 
         f"facts_carried {facts if facts is None else round(facts, 2)}, "
         f"invented {row['invented']}, unsupported_removed {row['unsupported_removed']}, "
         f"background_removed {row.get('background_removed', 0)}, "
-        f"gaps_honest {row['gaps_honest']}",
+        f"gaps_honest {row['gaps_honest']}{r2}",
         f"Tools: {', '.join(row['tools_used']) or 'none'}",
         f"Terms: {', '.join(row['terms_used']) or 'none'}",
         "",
@@ -199,6 +224,23 @@ def _sheet_entry(entry: dict[str, Any], row: dict[str, Any], result: RunResult) 
         lines.append(f"No answer (status {result.status}).")
     lines += ["", f"Trace: {row['trace']}", ""]
     return "\n".join(lines)
+
+
+def _judge(
+    entry: dict[str, Any], result: RunResult, teacher: Any, err: TextIO
+) -> dict[str, Any] | None:
+    """The judge result of a ``model_only`` or ``no_answer_model`` question, or None: no
+    ``--judge``, another kind, or a teacher failure (shown on ``err``; the row then has no
+    verdict and ``compare --rule r2`` refuses it). A run with no answer is not sent."""
+    if teacher is None or entry.get("kind") not in JUDGED_KINDS:
+        return None
+    if result.final is None:
+        return {"ok": False, "reason": "no answer"}
+    try:
+        return judge_answer(entry, result.final.text, teacher)
+    except (TeacherError, BudgetExceeded, OSError) as exc:
+        print(f"verify: judge of {entry.get('id')} failed: {type(exc).__name__}", file=err)
+        return None
 
 
 def _verify(
@@ -213,6 +255,7 @@ def _verify(
     now: Callable[[], datetime],
     out: TextIO,
     err: TextIO,
+    teacher_factory: Callable[[Any], Any] = Teacher.from_settings,
 ) -> int:
     try:
         entries = load_set(args.set)
@@ -225,11 +268,19 @@ def _verify(
     if args.limit is not None and args.limit < 1:
         print(f"verify: --limit must be 1 or more, not {args.limit}", file=err)
         return _EXIT_REFUSED
+    teacher = None
+    if args.judge:
+        try:
+            teacher = teacher_factory(settings)
+        except TeacherError as exc:
+            print(f"verify: --judge needs the teacher settings: {exc}", file=err)
+            return _EXIT_REFUSED
     try:
         server = check(settings)
     except ServerNotReady as exc:
         print(f"verify: {exc}", file=err)
         return _EXIT_REFUSED
+    r2_set = any(e.get("kind") in R2_KINDS for e in entries)
     start = now().astimezone(UTC)
     out_dir = (
         Path(args.out)
@@ -255,7 +306,7 @@ def _verify(
             "rows": rows,
             "repeat_rows": repeat_rows if args.repeat else None,
             "summary": _summary_of(rows, len(entries), limited, args.repeat, done),
-            "gate": gate(rows, repeat_rows if args.repeat else None),
+            "gate": (gate_r2 if r2_set else gate)(rows, repeat_rows if args.repeat else None),
         }
         _atomic_write(out_dir / "sheet.md", "\n".join(sheet))
         _atomic_write(
@@ -285,7 +336,11 @@ def _verify(
                 name = f"verify-{entry['id']}{suffix}-{stamp:%H%M%S}-{uuid.uuid4().hex[:8]}.json"
                 path = Path(settings.qa_trace_dir) / f"{stamp:%Y-%m-%d}" / name
                 result.trace.write(path)
-                row = {**score_question(entry, result), "run": n + 1, "trace": str(path)}
+                row = {
+                    **score_question(entry, result, _judge(entry, result, teacher, err)),
+                    "run": n + 1,
+                    "trace": str(path),
+                }
                 runs[n].append(row)
                 sheet.append(_sheet_entry(entry, row, result))
                 write(False)
@@ -382,8 +437,9 @@ def _compare(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
         print("compare: --out is the JSON file; the .md is written next to it", file=err)
         return _EXIT_REFUSED
     try:
-        base = measures(_read_json(Path(args.base) / "results.json"))
-        tuned = measures(_read_json(Path(args.tuned) / "results.json"))
+        measure = measures_r2 if args.rule == "r2" else measures
+        base = measure(_read_json(Path(args.base) / "results.json"))
+        tuned = measure(_read_json(Path(args.tuned) / "results.json"))
         base_results = _mcq_results(args.base_mcq)
         tuned_results = _mcq_results(args.tuned_mcq)
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -397,7 +453,8 @@ def _compare(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
         return _EXIT_REFUSED
     base_mcq = {b: r["points"] for b, r in base_results.items()}
     tuned_mcq = {b: r["points"] for b, r in tuned_results.items()}
-    decision = keep_decision(base, tuned, base_mcq, tuned_mcq)
+    decide = keep_decision_r2 if args.rule == "r2" else keep_decision
+    decision = decide(base, tuned, base_mcq, tuned_mcq)
     report = {
         **decision,
         "base": {"dir": str(args.base), "measures": base},
@@ -426,6 +483,7 @@ def main(
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     out: TextIO | None = None,
     err: TextIO | None = None,
+    teacher_factory: Callable[[Any], Any] = Teacher.from_settings,
 ) -> int:
     parser = argparse.ArgumentParser(prog="python -m episteme.harness.qa")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -436,11 +494,15 @@ def main(
     verify.add_argument("--out", default=None)
     verify.add_argument("--repeat", action="store_true", help="run the set twice")
     verify.add_argument("--limit", type=int, default=None)
+    verify.add_argument(
+        "--judge", action="store_true", help="judge model_only and no_answer_model (paid calls)"
+    )
     facts = sub.add_parser("build-facts", help="freeze the required facts (read-only)")
     facts.add_argument("--set", default=str(DEFAULT_SET))
     facts.add_argument("--out", default=None, help="default: write the set in place")
     facts.add_argument("--max-facts", type=int, default=MAX_FACTS)
     cmp = sub.add_parser("compare", help="round keep decision: tuned against base")
+    cmp.add_argument("--rule", choices=("r1", "r2"), default="r1", help="keep rule")
     cmp.add_argument("--base", required=True, help="verify --repeat output dir of the base")
     cmp.add_argument("--tuned", required=True, help="verify --repeat output dir of the tuned")
     cmp.add_argument("--base-mcq", nargs="*", default=[], help="mcq JSONs of the base")
@@ -468,6 +530,7 @@ def main(
             now=now,
             out=out,
             err=err,
+            teacher_factory=teacher_factory,
         )
     if not args.question.strip():
         print("ask: the question is empty", file=err)

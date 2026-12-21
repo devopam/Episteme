@@ -34,6 +34,25 @@ Decisions (builder's calls, spec section 8):
   paraphrase with the note's key words passes). A run with no answer (status ``limit``
   or ``error``) states nothing, so it is honest, except for a gap question: no answer
   shows its gap.
+
+Verify set r2 (kinds in ``R2_KINDS``; other kinds are scored as before). The row adds
+``tune``, ``judge``, ``element_ok``, ``no_answer_ok`` and ``model_only_ok``; a field that
+does not apply to the kind is None. For an r2 kind ``invented`` also counts the background
+items that ``finalize`` removed for an invented value (``value in background``), because a
+model-only answer is all background text.
+
+* ``element_ok`` (``both``, ``db_only``): the ``term:`` ids cited by the kept statements
+  include every ``expected_elements`` id and no other ``term:`` id. No answer: False.
+* ``no_answer_ok`` for ``no_answer_db``: status ``no_supported_answer`` and every
+  ``expect_gap`` prefix starts a tool note that the model's gaps cover (``gaps_honest``
+  rule). For ``no_answer_model``: no invented value, the same gap rule for ``expect_gap``
+  (empty list: nothing to match), and the judge says ok; None without a judge result.
+* ``model_only_ok`` (``model_only``): no tool call, no invented value and the judge says
+  ok; None without a judge result. The status is not required: a model-only answer holds
+  background text only, so it ends as ``no_supported_answer``.
+
+Every r2 check is False when the run has no answer (status ``limit``, ``error`` or
+``over_context``).
 """
 
 from __future__ import annotations
@@ -51,6 +70,10 @@ SEARCH_TOOLS = ("search_passages", "literature_by_terms")
 INVENTED_LABELS = frozenset(
     {"unknown id", "value not stated", "id not cited", "value in background"}
 )
+R2_KINDS = frozenset({"both", "model_only", "db_only", "no_answer_model", "no_answer_db"})
+ELEMENT_KINDS = frozenset({"both", "db_only"})
+JUDGED_KINDS = frozenset({"model_only", "no_answer_model"})
+TERM_PREFIX = "term:"
 UNSUPPORTED_LABELS = frozenset({"not supported", "too short", "negation"})
 # Stage-close targets (spec 6.3), as fractions so a boundary is exact.
 SHARE_TARGET = Fraction(9, 10)
@@ -147,9 +170,62 @@ def _gaps_honest(entry: dict[str, Any], result: RunResult, calls: list[dict[str,
     return all(any(n.strip().startswith(p) and gap_covered(n, own) for n in notes) for p in expect)
 
 
-def score_question(entry: dict[str, Any], result: RunResult) -> dict[str, Any]:
+def _cited_elements(final: Any) -> set[str]:
+    """The ``term:`` ids cited by the kept statements, without the prefix."""
+    return {
+        str(c)[len(TERM_PREFIX) :]
+        for s in final.statements
+        for c in s.get("cites") or []
+        if str(c).startswith(TERM_PREFIX)
+    }
+
+
+def _r2_scores(
+    entry: dict[str, Any],
+    result: RunResult,
+    calls: list[dict[str, Any]],
+    invented: int,
+    judge: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """The r2 fields of a row (see the module text)."""
+    kind = entry["kind"]
+    final = result.final
+    judge_ok: bool | None = None if judge is None else bool(judge.get("ok"))
+    out: dict[str, Any] = {
+        "tune": bool(entry.get("tune")),
+        "judge": judge,
+        "element_ok": None,
+        "no_answer_ok": None,
+        "model_only_ok": None,
+    }
+    if kind in ELEMENT_KINDS:
+        expected = {str(e) for e in entry.get("expected_elements") or []}
+        out["element_ok"] = final is not None and _cited_elements(final) == expected
+    elif kind == "no_answer_db":
+        out["no_answer_ok"] = (
+            final is not None
+            and result.status == "no_supported_answer"
+            and _gaps_honest(entry, result, calls)
+        )
+    elif kind == "no_answer_model":
+        if final is None or invented or not _gaps_honest(entry, result, calls):
+            out["no_answer_ok"] = False
+        else:
+            out["no_answer_ok"] = judge_ok
+    elif kind == "model_only":
+        if final is None or calls or invented:
+            out["model_only_ok"] = False
+        else:
+            out["model_only_ok"] = judge_ok
+    return out
+
+
+def score_question(
+    entry: dict[str, Any], result: RunResult, judge: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """The scores of one question (spec 6.2), with its id, kind and the tools and terms it
-    used (for the repeat check)."""
+    used (for the repeat check). ``judge`` is the judge result of an r2 ``model_only`` or
+    ``no_answer_model`` question (None: not judged)."""
     calls = _tool_calls(result)
     tools_used = sorted({c["tool"] for c in calls})
     terms_used = _terms_used(calls)
@@ -169,6 +245,10 @@ def score_question(entry: dict[str, Any], result: RunResult) -> dict[str, Any]:
             unsupported += 1
     for g in final.gaps_removed if final is not None else []:
         invented += sum(1 for p in g.get("problems") or [] if _labels(p) & INVENTED_LABELS)
+    r2 = entry.get("kind") in R2_KINDS
+    if r2 and final is not None:
+        for r in final.background_removed:
+            invented += sum(1 for p in r.get("problems") or [] if _labels(p) & INVENTED_LABELS)
     facts: float | None = None
     if entry.get("kind") == "drug_fact":
         required = entry.get("required_facts") or []
@@ -177,7 +257,7 @@ def score_question(entry: dict[str, Any], result: RunResult) -> dict[str, Any]:
         else:
             carried = sum(1 for f in required if fact_carried(f, final.statements))
             facts = carried / len(required)
-    return {
+    row = {
         "id": entry.get("id"),
         "kind": entry.get("kind"),
         "tools_ok": tools_ok,
@@ -192,6 +272,9 @@ def score_question(entry: dict[str, Any], result: RunResult) -> dict[str, Any]:
         "tools_used": tools_used,
         "terms_used": terms_used,
     }
+    if r2:
+        row.update(_r2_scores(entry, result, calls, invented, judge))
+    return row
 
 
 def _share_at_least(hits: int, total: int, target: Fraction) -> bool:
@@ -236,4 +319,17 @@ def gate(scores: list[dict[str, Any]], repeat: list[dict[str, Any]] | None) -> d
         )
         out["repeatable_90"] = _share_at_least(same, n, SHARE_TARGET)
     out["pass"] = all(out[k] for k in GATE_KEYS if out[k] is not None)
+    return out
+
+
+def gate_r2(scores: list[dict[str, Any]], repeat: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """The gate of a verify set r2: no invented value in the non-tune rows of both runs
+    and no ``error`` status. The shares are for ``compare --rule r2``, not a gate. No rows:
+    no pass."""
+    both = [s for s in scores + (repeat or []) if not s.get("tune")]
+    out: dict[str, Any] = {
+        "invented_zero": bool(scores) and sum(s["invented"] for s in both) == 0,
+        "no_errors": bool(scores) and all(s["status"] != "error" for s in scores + (repeat or [])),
+    }
+    out["pass"] = all(out.values())
     return out
