@@ -28,12 +28,14 @@ class FakeCopy:
 
     def write_row(self, row):
         self.conn.copied.append(row)
+        self.conn.table += 1
 
 
 class FakeCursor:
     def __init__(self, conn):
         self.conn = conn
         self.rowcount = 7
+        self.last = ""
 
     def __enter__(self):
         return self
@@ -42,10 +44,15 @@ class FakeCursor:
         return False
 
     def fetchone(self):
+        if "count(*)" in self.last:
+            return (self.conn.table,)
         return ("episteme", "127.0.0.1", 5432)
 
     def execute(self, sql, params=None):
+        self.last = sql
         self.conn.events.append(("sql", sql.split()[0], params))
+        if sql.startswith("DELETE"):
+            self.conn.table = 0
 
     def copy(self, sql):
         self.conn.events.append(("copy", sql, None))
@@ -57,6 +64,7 @@ class FakeConn:
         self.events: list = []
         self.copied: list = []
         self.commits = 0
+        self.table = 0  # rows in the fake onto_term table
 
     def cursor(self):
         return FakeCursor(self)
@@ -139,14 +147,33 @@ def test_load_writes_rows_audit_and_one_commit(raw, audits, tmp_path):
 
 def test_unchanged_release_is_skipped(raw, audits, tmp_path):
     proc = tmp_path / "proc"
-    first = mod.load_system(FakeConn(), raw, "mondo", processed_root=proc)
+    conn0 = FakeConn()
+    first = mod.load_system(conn0, raw, "mondo", processed_root=proc)
     again = FakeConn()
+    again.table = first["rows"]  # the table still holds the marker's rows
     res = mod.load_system(again, raw, "mondo", processed_root=proc)
     assert first["skipped"] is False
     assert res["skipped"] is True and res["rows"] == 0
     assert not again.copied and again.commits == 0
     forced = mod.load_system(FakeConn(), raw, "mondo", processed_root=proc, force=True)
     assert forced["skipped"] is False
+
+
+def test_full_sample_full_does_not_skip(raw, audits, tmp_path):
+    proc = tmp_path / "proc"
+    conn = FakeConn()  # one table: the sample replaces the full rows
+    full = mod.load_system(conn, raw, "mondo", processed_root=proc)
+    mod.load_system(conn, raw, "mondo", sample=2, processed_root=proc)
+    assert conn.table == 2
+    again = mod.load_system(conn, raw, "mondo", processed_root=proc)
+    assert again["skipped"] is False and again["rows"] == full["rows"] == conn.table
+
+
+def test_wiped_table_with_marker_is_reloaded(raw, audits, tmp_path):
+    proc = tmp_path / "proc"
+    mod.load_system(FakeConn(), raw, "mondo", processed_root=proc)
+    res = mod.load_system(FakeConn(), raw, "mondo", processed_root=proc)  # table is empty
+    assert res["skipped"] is False and res["rows"] > 0
 
 
 def test_changed_file_is_reloaded(raw, audits, tmp_path):

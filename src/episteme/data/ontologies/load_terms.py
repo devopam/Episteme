@@ -13,7 +13,8 @@ failure rolls back the whole system, so the table never holds a half-loaded syst
 
 Restart rule: a success marker is kept for each ``(system, input_key, release)``. The
 marker also holds the target database and the size and modification time of the source
-files. The load is skipped when the marker matches the same files, release and database.
+files. The load is skipped when the marker matches the same files, release and database and the
+table holds the marker's row count for that system and release.
 ``--force`` loads again. A ``--sample`` load writes no marker, so it never hides a full load.
 
 ``text_norm`` is ``episteme.reference.term_norm.term_norm`` of the text. ``source_file`` is
@@ -101,14 +102,27 @@ def _db_identity(conn: Any) -> str:
     return "|".join(str(v) for v in row) if row else "unknown"
 
 
-def _marker_matches(marker: Path, fingerprint: dict[str, Any], database: str) -> bool:
+def _marker_matches(
+    conn: Any, marker: Path, fingerprint: dict[str, Any], database: str, system: str, release: str
+) -> bool:
+    """True when the marker fits the files and database AND the table still holds the
+    marker's rows. A later sample load or a wiped table leaves the marker behind, so the
+    table is checked too."""
     if not marker.is_file():
         return False
     try:
         stats = json.loads(marker.read_text(encoding="utf-8")).get("stats", {})
     except (OSError, ValueError):
         return False
-    return stats.get("files") == fingerprint and stats.get("database") == database
+    if stats.get("files") != fingerprint or stats.get("database") != database:
+        return False
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT count(*) FROM episteme.onto_term WHERE system = %s AND release = %s",
+            (system, release),
+        )
+        row = cur.fetchone()
+    return bool(row) and row[0] == stats.get("rows")
 
 
 def _iter_rows(raw_root: Path, system: str, main: Path) -> Iterable[TermRow]:
@@ -134,9 +148,10 @@ def load_system(
     """Load the term rows of one system. Returns ``system``, ``release``, ``rows``, ``skipped``.
 
     ``skipped`` is true when a marker shows that the same files and release are loaded in
-    this database; then ``rows`` is 0. ``sample`` loads only the first N rows and writes no
-    marker. Markers are kept under ``processed_root`` (default: the configured processed
-    root). ``force`` ignores the marker.
+    this database and the table still holds the marker's rows; then ``rows`` is 0.
+    ``sample`` loads only the first N rows and writes no marker.
+    Markers are kept under ``processed_root`` (default: the configured processed root).
+    ``force`` ignores the marker.
     """
     raw_root = Path(raw_root)
     if sample is not None and sample < 1:
@@ -154,7 +169,11 @@ def load_system(
     )
     fingerprint = _fingerprint(files)
     database = _db_identity(conn)
-    if sample is None and not force and _marker_matches(marker, fingerprint, database):
+    if (
+        sample is None
+        and not force
+        and _marker_matches(conn, marker, fingerprint, database, system, release)
+    ):
         return {"system": system, "release": release, "rows": 0, "skipped": True}
 
     rows = _iter_rows(raw_root, system, main)
