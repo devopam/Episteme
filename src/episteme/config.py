@@ -109,6 +109,28 @@ def _get_non_negative_int_or_default(name: str, default: int, maximum: int | Non
     return value
 
 
+def _get_find_terms_candidates() -> int:
+    """``EPISTEME_FIND_TERMS_CANDIDATES``: 1 to 50, else ``ConfigError``."""
+    value = _get_int("EPISTEME_FIND_TERMS_CANDIDATES", DEFAULT_FIND_TERMS_CANDIDATES)
+    if not 1 <= value <= FIND_TERMS_CANDIDATES_MAX:
+        raise ConfigError(
+            f"EPISTEME_FIND_TERMS_CANDIDATES must be 1 to {FIND_TERMS_CANDIDATES_MAX}, got {value}"
+        )
+    return value
+
+
+def _get_find_terms_keep() -> int:
+    """``EPISTEME_FIND_TERMS_KEEP``: 1 to the candidate count, else ``ConfigError``."""
+    candidates = _get_find_terms_candidates()
+    value = _get_int("EPISTEME_FIND_TERMS_KEEP", DEFAULT_FIND_TERMS_KEEP)
+    if not 1 <= value <= candidates:
+        raise ConfigError(
+            f"EPISTEME_FIND_TERMS_KEEP must be 1 to EPISTEME_FIND_TERMS_CANDIDATES "
+            f"({candidates}), got {value}"
+        )
+    return value
+
+
 def _get_bool_or_default(name: str, default: bool) -> bool:
     """A boolean setting: 1/0, true/false, yes/no (any case). Any other value logs a
     warning and returns ``default``."""
@@ -245,6 +267,12 @@ DEFAULT_ONTO_EMBED_BATCH = 32
 # sets them from the tune entries of the verify set r2.
 DEFAULT_FIND_TERMS_MIN_SCORE = 0.0
 DEFAULT_FIND_TERMS_MIN_MARGIN = 0.0
+# find_terms re-score (EPISTEME_FIND_TERMS_CANDIDATES / _KEEP): vector candidates asked of the
+# database (1..50; 50 is the maximum of the limit family ``terms``) and terms kept after the
+# cosine re-score (1..candidates).
+FIND_TERMS_CANDIDATES_MAX = 50
+DEFAULT_FIND_TERMS_CANDIDATES = 50
+DEFAULT_FIND_TERMS_KEEP = 10
 DEFAULT_HARNESS_MAX_CANDIDATES = 8
 DEFAULT_HARNESS_REQUEST_TIMEOUT_S = 300
 # Round 2 keep rule (``compare --rule r2``) and its judge (``verify --judge``). The judge
@@ -926,6 +954,10 @@ class Settings:
     # (``question_mcp.vector_lead``; tune-terms sets both).
     find_terms_min_score: float = DEFAULT_FIND_TERMS_MIN_SCORE
     find_terms_min_margin: float = DEFAULT_FIND_TERMS_MIN_MARGIN
+    # The scores are cosines of the query encoder on both sides (``find_terms_raw`` re-scores
+    # ``find_terms_candidates`` vector candidates and keeps ``find_terms_keep``).
+    find_terms_candidates: int = DEFAULT_FIND_TERMS_CANDIDATES
+    find_terms_keep: int = DEFAULT_FIND_TERMS_KEEP
     harness_request_timeout_s: int = DEFAULT_HARNESS_REQUEST_TIMEOUT_S
     r2_share_margin: float = DEFAULT_R2_SHARE_MARGIN
     r2_min_better: int = DEFAULT_R2_MIN_BETTER
@@ -1342,6 +1374,8 @@ def get_settings() -> Settings:
         find_terms_min_margin=_get_non_negative_float_or_default(
             "EPISTEME_FIND_TERMS_MIN_MARGIN", DEFAULT_FIND_TERMS_MIN_MARGIN
         ),
+        find_terms_candidates=_get_find_terms_candidates(),
+        find_terms_keep=_get_find_terms_keep(),
         r2_share_margin=_get_positive_float_or_default(
             "EPISTEME_R2_SHARE_MARGIN", DEFAULT_R2_SHARE_MARGIN
         ),

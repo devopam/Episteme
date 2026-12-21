@@ -4,6 +4,7 @@ the exact path, the conclusive rule for vector rows, the gap note and the system
 from __future__ import annotations
 
 import dataclasses
+import math
 
 import pytest
 
@@ -13,7 +14,11 @@ from episteme.reference import question_mcp as qm
 REV = "rev-doc"
 
 
-def _row(element_id, system="hpo", match="vector", score=0.9, label=None, text="t"):
+def _row(element_id, system="hpo", match="vector", score=0.9, label=None, text=None):
+    # The fake encoder reads "cos=<c>" as a vector with cosine c to the query vector, so the
+    # score a test wants after the re-score is the text of the row.
+    if text is None:
+        text = "t" if score is None else f"cos={score}"
     return {
         "kind": "term",
         "element_id": element_id,
@@ -46,32 +51,52 @@ def _note(text):
 
 
 class FakeDB:
-    """``find_terms(text, vector, revision, systems)``: ``exact`` rows for a call with no
-    vector, ``vector_rows`` for a call with one."""
+    """``find_terms(text, vector, revision, systems, limit)``: ``exact`` rows for a call with
+    no vector, ``vector_rows`` for a call with one."""
 
     def __init__(self, exact=(), vector_rows=()):
         self.exact = list(exact)
         self.vector_rows = list(vector_rows)
         self.calls: list[tuple] = []
+        self.limits: list[int | None] = []
 
-    def find_terms(self, text, vector, model_revision, systems):
+    def find_terms(self, text, vector, model_revision, systems, limit=None):
         self.calls.append((text, vector, model_revision, systems))
+        self.limits.append(limit)
         return list(self.exact if vector is None else self.vector_rows)
 
 
 class FakeEncoder:
-    def __init__(self):
+    """Query vector (1, 0). "cos=<c>" gives (c, sqrt(1 - c^2)): cosine c to the query.
+    "label ..." texts are orthogonal to the query. ``vectors`` sets a text by hand."""
+
+    def __init__(self, vectors=None):
         self.encoded: list[list[str]] = []
+        self.vectors = vectors or {}
+
+    def _vec(self, text):
+        if text in self.vectors:
+            return self.vectors[text]
+        if text.startswith("cos="):
+            c = float(text[4:])
+            return [c, math.sqrt(1 - c * c)]
+        if text.startswith("label "):
+            return [0.0, 1.0]
+        return [1.0, 0.0]
 
     def encode_queries(self, texts):
         self.encoded.append(list(texts))
-        return [[0.25, 0.5]]
+        return [self._vec(t) for t in texts]
 
 
-def _service(db, *, min_score=0.0, min_margin=0.0):
-    enc = FakeEncoder()
+def _service(db, *, min_score=0.0, min_margin=0.0, vectors=None, candidates=50, keep=10):
+    enc = FakeEncoder(vectors)
     settings = dataclasses.replace(
-        config.get_settings(), find_terms_min_score=min_score, find_terms_min_margin=min_margin
+        config.get_settings(),
+        find_terms_min_score=min_score,
+        find_terms_min_margin=min_margin,
+        find_terms_candidates=candidates,
+        find_terms_keep=keep,
     )
     svc = qm.QuestionService(
         db,
@@ -108,13 +133,13 @@ def test_exact_is_conclusive():
 
 
 def test_vector_rows_conclusive_with_one_element():
-    db = FakeDB(vector_rows=[_row("HP:1", score=0.8), _row("HP:1", score=0.7, text="syn")])
+    db = FakeDB(vector_rows=[_row("HP:1", score=0.8), _row("HP:1", score=0.7)])
     svc, enc = _service(db, min_score=0.5, min_margin=0.3)
     out = svc.find_terms("pyrexia")
     assert out["conclusive"] is True and len(out["terms"]) == 2
     assert [t["n"] for t in out["terms"]] == [1, 2]
-    assert enc.encoded == [["pyrexia"]]
-    assert db.calls[1][1] == "[0.25,0.5]" and db.calls[1][2] == REV
+    assert enc.encoded[0] == ["pyrexia"]
+    assert db.calls[1][1] == "[1.0,0.0]" and db.calls[1][2] == REV
 
 
 def test_low_score_not_conclusive_gives_gap_note():
@@ -247,3 +272,163 @@ def test_empty_text_refused_without_db_call(text, method):
     with pytest.raises(ValueError, match="text"):
         getattr(svc, method)(text)
     assert db.calls == [] and enc.encoded == []
+
+
+# -- re-score of the vector candidates with the query encoder (task 13, ruling R15) ----------
+def _vec(c):
+    return [c, math.sqrt(1 - c * c)]
+
+
+def test_vector_terms_rescored_by_cosine_reorders():
+    # DB order A, B (inner product); cosine order B, A.
+    db = FakeDB(
+        vector_rows=[
+            _row("HP:A", score=70.0, label="la", text="ta"),
+            _row("HP:B", score=60.0, label="lb", text="tb"),
+        ]
+    )
+    svc, _ = _service(
+        db, vectors={"la": _vec(0.5), "ta": _vec(0.4), "lb": _vec(0.9), "tb": _vec(0.8)}
+    )
+    terms, _notes = svc.find_terms_raw("x")
+    assert [t["element_id"] for t in terms] == ["HP:B", "HP:A"]
+    assert terms[0]["score"] == pytest.approx(0.9) and terms[1]["score"] == pytest.approx(0.5)
+
+
+def test_rescore_uses_better_of_label_and_matched_text():
+    db = FakeDB(
+        vector_rows=[
+            _row("HP:A", label="la", text="ta"),
+            _row("HP:B", label="lb", text="tb"),
+        ]
+    )
+    svc, _ = _service(
+        db, vectors={"la": _vec(0.3), "ta": _vec(0.7), "lb": _vec(0.6), "tb": _vec(0.2)}
+    )
+    terms, _ = svc.find_terms_raw("x")
+    by_id = {t["element_id"]: t["score"] for t in terms}
+    assert by_id["HP:A"] == pytest.approx(0.7) and by_id["HP:B"] == pytest.approx(0.6)
+
+
+def test_rescore_skips_a_missing_text():
+    db = FakeDB(vector_rows=[_row("HP:A", label="la", text="ta")])
+    db.vector_rows[0]["matched_text"] = None
+    svc, enc = _service(db, vectors={"la": _vec(0.6)})
+    terms, _ = svc.find_terms_raw("x")
+    assert terms[0]["score"] == pytest.approx(0.6)
+    assert enc.encoded[1] == ["la"]
+
+
+def test_ties_sort_by_system_then_element_id():
+    db = FakeDB(
+        vector_rows=[
+            _row("HP:2", system="hpo", text="cos=0.5"),
+            _row("D9", system="mesh", text="cos=0.5"),
+            _row("HP:1", system="hpo", text="cos=0.5"),
+        ]
+    )
+    svc, _ = _service(db)
+    terms, _ = svc.find_terms_raw("x")
+    assert [t["element_id"] for t in terms] == ["HP:1", "HP:2", "D9"]
+
+
+def test_candidates_limit_passed_to_db():
+    db = FakeDB(vector_rows=[_row("HP:1")], exact=[_note("n")])
+    svc, _ = _service(db, candidates=37)
+    svc.find_terms_raw("x")
+    assert db.limits[1] == 37
+
+
+def test_keep_first_n_after_rescore():
+    rows = [_row(f"HP:{i}", text=f"cos=0.{i}") for i in range(1, 6)]
+    db = FakeDB(vector_rows=rows)
+    svc, _ = _service(db, keep=2)
+    terms, _ = svc.find_terms_raw("x")
+    assert [t["element_id"] for t in terms] == ["HP:5", "HP:4"]
+
+
+def test_exact_match_skips_encoder_and_rescore():
+    db = FakeDB(exact=[_row("HP:1", match="exact")], vector_rows=[_row("HP:2")])
+    svc, enc = _service(db)
+    terms, _ = svc.find_terms_raw("fever")
+    assert [t["element_id"] for t in terms] == ["HP:1"] and terms[0]["score"] is None
+    assert enc.encoded == [] and len(db.calls) == 1
+
+
+def test_texts_encoded_in_one_call_deduplicated():
+    db = FakeDB(
+        vector_rows=[
+            _row("HP:1", label="same", text="cos=0.5"),
+            _row("HP:2", label="same", text="cos=0.6"),
+            _row("HP:3", label="other", text="cos=0.5"),
+        ]
+    )
+    svc, enc = _service(db)
+    svc.find_terms_raw("x")
+    assert len(enc.encoded) == 2
+    assert enc.encoded[0] == ["x"]
+    assert sorted(enc.encoded[1]) == ["cos=0.5", "cos=0.6", "other", "same"]
+
+
+def test_no_vector_rows_no_text_encode():
+    db = FakeDB(vector_rows=[_note("vectors of hpo are from a")])
+    svc, enc = _service(db)
+    terms, notes = svc.find_terms_raw("x")
+    assert terms == [] and notes == ["vectors of hpo are from a"]
+    assert enc.encoded == [["x"]]
+
+
+def test_mesh_vector_rows_rescored():
+    db = FakeDB(
+        vector_rows=[
+            _row("D1", system="mesh", score=70.0, text="cos=0.4"),
+            _row("D2", system="mesh", score=60.0, text="cos=0.9"),
+        ]
+    )
+    svc, _ = _service(db)
+    terms, _ = svc.find_terms_raw("x")
+    assert [t["element_id"] for t in terms] == ["D2", "D1"]
+    assert terms[0]["score"] == pytest.approx(0.9)
+
+
+def test_conclusive_rule_reads_the_cosine_scores():
+    db = FakeDB(
+        vector_rows=[_row("HP:1", score=70.0, text="cos=0.95"), _row("HP:2", text="cos=0.5")]
+    )
+    svc, _ = _service(db, min_score=0.93, min_margin=0.02)
+    assert svc.find_terms("x")["conclusive"] is True
+
+
+def test_settings_candidates_and_keep(monkeypatch):
+    s = config.get_settings()
+    assert s.find_terms_candidates == config.DEFAULT_FIND_TERMS_CANDIDATES == 50
+    assert s.find_terms_keep == config.DEFAULT_FIND_TERMS_KEEP == 10
+    for k, v in (
+        ("EPISTEME_FIND_TERMS_CANDIDATES", "0"),
+        ("EPISTEME_FIND_TERMS_CANDIDATES", "51"),
+        ("EPISTEME_FIND_TERMS_KEEP", "0"),
+    ):
+        monkeypatch.setenv(k, v)
+        config.get_settings.cache_clear()
+        try:
+            with pytest.raises(config.ConfigError):
+                config.get_settings()
+        finally:
+            monkeypatch.delenv(k)
+            config.get_settings.cache_clear()
+
+
+def test_settings_keep_above_candidates_refused(monkeypatch):
+    monkeypatch.setenv("EPISTEME_FIND_TERMS_CANDIDATES", "5")
+    monkeypatch.setenv("EPISTEME_FIND_TERMS_KEEP", "6")
+    config.get_settings.cache_clear()
+    try:
+        with pytest.raises(config.ConfigError):
+            config.get_settings()
+        monkeypatch.setenv("EPISTEME_FIND_TERMS_KEEP", "5")
+        config.get_settings.cache_clear()
+        s = config.get_settings()
+        assert s.find_terms_candidates == 5 and s.find_terms_keep == 5
+    finally:
+        monkeypatch.undo()
+        config.get_settings.cache_clear()

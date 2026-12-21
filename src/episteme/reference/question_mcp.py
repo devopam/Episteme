@@ -51,6 +51,7 @@ annotation refers to a closure, and the SDK evaluates the annotations.
 import hashlib
 import json
 import logging
+import math
 import sys
 import threading
 import time
@@ -147,6 +148,15 @@ def vector_lead(terms: list[dict[str, Any]]) -> tuple[float, float | None] | Non
     return top["score"], (top["score"] - max(others) if others else None)
 
 
+def _cosine(a: list[float], b: Any) -> float:
+    """Cosine of two vectors (0.0 when one has no length)."""
+    bf = [float(x) for x in b]
+    dot = sum(x * y for x, y in zip(a, bf, strict=True))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in bf))
+    return dot / (na * nb) if na and nb else 0.0
+
+
 def terms_conclusive(terms: list[dict[str, Any]], min_score: float, min_margin: float) -> bool:
     """The one conclusive rule of ``find_terms``: an exact match exists, or the best
     vector score is at least ``min_score`` and leads the best score of another element of
@@ -183,7 +193,12 @@ class QuestionDB(Protocol):
     ) -> dict[str, Any]: ...
 
     def find_terms(
-        self, text: str, vector: str | None, model_revision: str, systems: list[str] | None
+        self,
+        text: str,
+        vector: str | None,
+        model_revision: str,
+        systems: list[str] | None,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]: ...
 
 
@@ -296,13 +311,25 @@ class ReaderDB:
         )
 
     def find_terms(
-        self, text: str, vector: str | None, model_revision: str, systems: list[str] | None
+        self,
+        text: str,
+        vector: str | None,
+        model_revision: str,
+        systems: list[str] | None,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        """``episteme_api.find_terms``; a ``None`` vector asks for exact matches only."""
+        """``episteme_api.find_terms``; a ``None`` vector asks for exact matches only.
+        ``limit`` is ``p_limit`` (None: the SQL default)."""
         return self._rows(
             f"SELECT {_ONTO_COLS} FROM episteme_api.find_terms("
-            "%s, %s::public.halfvec, %s, %s::text[])",
-            (text, vector, model_revision, None if systems is None else list(systems)),
+            "%s, %s::public.halfvec, %s, %s::text[], %s::int)",
+            (
+                text,
+                vector,
+                model_revision,
+                None if systems is None else list(systems),
+                limit,
+            ),
         )
 
     def literature_by_mesh(
@@ -506,11 +533,13 @@ class QuestionService:
 
     # -- translate -------------------------------------------------------------------
 
-    def _encode(self, question: str) -> str:
+    def _encode_queries(self, texts: list[str]) -> list[Any]:
         if self._encoder is None:
             self._encoder = self._encoder_factory()
-        vectors = self._encoder.encode_queries([question])
-        return vector_literal(vectors[0])
+        return list(self._encoder.encode_queries(texts))
+
+    def _encode(self, question: str) -> str:
+        return vector_literal(self._encode_queries([question])[0])
 
     def translate_question(self, question: str) -> dict[str, Any]:
         rows = self._db.match_terms(question)
@@ -571,7 +600,15 @@ class QuestionService:
         ``systems`` None means all of ``ONTOLOGY_SYSTEMS``; an unknown key or an empty
         list raises ``ValueError`` before any database call, and so does an empty or
         whitespace-only ``text``. The MedCPT query encoder and the vector call run only
-        when the exact call gives no term row."""
+        when the exact call gives no term row.
+
+        ``score`` of an exact term is None. ``score`` of a vector term is a cosine, in
+        -1 to 1: the database returns ``find_terms_candidates`` candidates, each is
+        re-scored as the cosine of the query vector and the better of the vectors of its
+        ``label`` and ``matched_text`` (the query encoder on both sides), and the first
+        ``find_terms_keep`` are kept, best first (ties by system, then element id). The
+        raw database score is an inner product of the query encoder and the article
+        encoder; it is not returned."""
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text must be a non-empty text")
         if systems is not None:
@@ -585,9 +622,15 @@ class QuestionService:
         revision = self._model_revision()
         rows = self._db.find_terms(text, None, revision, systems)
         all_rows = list(rows)
+        rescore: list[float] | None = None
         if not any(r.get("kind") == "term" for r in rows):
-            rows = self._db.find_terms(text, self._encode(text), revision, systems)
+            settings = self._settings()
+            query = self._encode_queries([text])[0]
+            rows = self._db.find_terms(
+                text, vector_literal(query), revision, systems, limit=settings.find_terms_candidates
+            )
             all_rows += rows
+            rescore = [float(x) for x in query]
         notes: list[str] = []
         for r in all_rows:
             if r.get("kind") == "note" and r.get("note") and r["note"] not in notes:
@@ -602,15 +645,46 @@ class QuestionService:
             for r in rows
             if r.get("kind") == "term"
         ]
+        if rescore is not None and terms:
+            terms = self._rescore_terms(rescore, terms)[: settings.find_terms_keep]
         return terms, notes
+
+    def _rescore_terms(
+        self, query: list[float], terms: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Set each term's ``score`` to the cosine of ``query`` and the better of its label
+        and matched text (the query encoder on both sides; a missing text is skipped), and
+        sort: score descending, then system, then element id. One encoder call."""
+        texts = sorted(
+            {
+                t[f]
+                for t in terms
+                for f in ("label", "matched_text")
+                if isinstance(t.get(f), str) and t[f].strip()
+            }
+        )
+        vectors = self._encode_queries(texts) if texts else []
+        cos = {txt: _cosine(query, vec) for txt, vec in zip(texts, vectors, strict=True)}
+        for t in terms:
+            found = [cos[t[f]] for f in ("label", "matched_text") if t.get(f) in cos]
+            t["score"] = max(found) if found else None
+        terms.sort(
+            key=lambda t: (
+                -(t["score"] if t["score"] is not None else float("-inf")),
+                str(t.get("system")),
+                str(t.get("element_id")),
+            )
+        )
+        return terms
 
     def find_terms(self, text: str, systems: list[str] | None = None) -> dict[str, Any]:
         """Ontology elements for ``text``: exact matches first, then the vector matches
-        (see ``find_terms_raw``). Conclusive: an exact match exists, or the best vector
-        score is at least ``find_terms_min_score`` and leads the best score of another
-        element of its own system by at least ``find_terms_min_margin`` (no other element
-        in that system passes the margin; ``terms_conclusive``). A result that is not
-        conclusive has no terms and the note ``no conclusive match: "<text>" in
+        (see ``find_terms_raw``; the ``score`` of a vector term is the cosine of the query
+        encoder on both sides, an exact term has none). Conclusive: an exact match exists,
+        or the best vector score is at least ``find_terms_min_score`` and leads the best
+        score of another element of its own system by at least ``find_terms_min_margin``
+        (no other element in that system passes the margin; ``terms_conclusive``). A result
+        that is not conclusive has no terms and the note ``no conclusive match: "<text>" in
         <systems>``. ``n`` is the 1-based rank of a term in ``terms``. The SQL notes pass
         through. No question log line: the text of this call is a term, not a question."""
         terms, notes = self.find_terms_raw(text, systems)
@@ -1166,7 +1240,8 @@ def build_server(service: QuestionService) -> MCPServer:
     @server.tool()
     async def find_terms(text: str, systems: list[str] | None = None) -> dict[str, Any]:
         """Find ontology terms for a text. systems: some of mesh, mondo, hpo, go, reactome
-        (default all). Exact matches first, then MedCPT matches. conclusive is false, with
+        (default all). Exact matches first, then MedCPT matches; the score of a MedCPT match
+        is a cosine (-1 to 1; an exact match has none). conclusive is false, with
         no terms, when no exact match exists and the best vector match is too weak or too
         close to another element: see notes."""
         try:
