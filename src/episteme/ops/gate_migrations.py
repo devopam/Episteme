@@ -122,6 +122,7 @@ MIGRATION_MARKERS: dict[str, list[str]] = {
         "function_body:episteme_api.search_passages(text[], boolean)"
         ":limit_for('passage_time_budget_ms')",
     ],
+    "0024_ontology_terms.sql": ["table:episteme.onto_term", "table:episteme.onto_term_vec"],
 }
 
 DEFERRED_MIGRATIONS: dict[str, str] = {
