@@ -48,8 +48,12 @@ def test_definition_is_carried_on_every_row_of_a_term():
 
 
 def test_obsolete_kept_with_replacement():
-    obs = next(r for r in iter_obo_terms(FIX / "mini_mondo.obo", "mondo") if r.is_obsolete)
-    assert obs.replaced_by == "MONDO:0005148"
+    obs = next(
+        r
+        for r in iter_obo_terms(FIX / "mini_mondo.obo", "mondo")
+        if r.element_id == "MONDO:0009999"
+    )
+    assert obs.is_obsolete and obs.replaced_by == "MONDO:0005148"
     live = next(r for r in iter_obo_terms(FIX / "mini_mondo.obo", "mondo") if not r.is_obsolete)
     assert live.replaced_by is None
 
@@ -101,3 +105,15 @@ def test_reactome_summation_with_embedded_tab_is_kept(tmp_path):
     )
     (row,) = iter_reactome_terms(tmp_path)
     assert row.definition == "Part one\tpart two"
+
+
+def test_foreign_prefix_terms_are_not_yielded():
+    rows = list(iter_obo_terms(FIX / "mini_mondo.obo", "mondo"))
+    assert rows and all(r.element_id.startswith("MONDO:") for r in rows)
+    assert not any(r.text in ("brain", "encephalon", "imported iri term") for r in rows)
+
+
+def test_replaced_by_outside_the_file_is_kept_without_error():
+    rows = list(iter_obo_terms(FIX / "mini_mondo.obo", "mondo"))
+    obs = next(r for r in rows if r.element_id == "MONDO:0009998")
+    assert obs.is_obsolete and obs.replaced_by == "ENVO:03000144"

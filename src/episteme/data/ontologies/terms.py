@@ -18,6 +18,9 @@ import pronto
 
 _DATA_VERSION = "data-version:"
 _SHA_PREFIX_LEN = 12
+# An OBO file also holds terms imported from other ontologies. Only the terms of the
+# ontology itself are kept. The prefix is a fixed property of each ontology.
+SYSTEM_PREFIX = {"mondo": "MONDO:", "hpo": "HP:", "go": "GO:"}
 _SCOPE_KINDS = {"EXACT": "exact", "RELATED": "related", "BROAD": "broad", "NARROW": "narrow"}
 
 
@@ -70,18 +73,24 @@ def obo_release(path: Path) -> str:
 def iter_obo_terms(path: Path, system: str) -> Iterator[TermRow]:
     """Yield one row for each label and each synonym of each term.
 
-    Terms are sorted by id. Obsolete terms are kept, with their
-    replacement id when the file names one.
+    Terms are sorted by id. Only terms with the id prefix of the system are
+    kept (imported terms of other ontologies are dropped). Obsolete terms are
+    kept, with their replacement id when the file names one.
     """
+    prefix = SYSTEM_PREFIX[system]
     path = Path(path)
     release = obo_release(path)
     onto = pronto.Ontology(str(path))
     for term in sorted(onto.terms(), key=lambda t: str(t.id)):
         element_id = str(term.id)
+        if not element_id.startswith(prefix):
+            continue
         label = term.name or element_id
         definition = str(term.definition) if term.definition else None
         is_obsolete = bool(term.obsolete)
-        replaced = sorted(str(r.id) for r in term.replaced_by) if is_obsolete else []
+        # Raw ids: pronto's replaced_by resolves each id and fails when the target is
+        # not in the file.
+        replaced = sorted(term._data().replaced_by) if is_obsolete else []
         replaced_by = replaced[0] if replaced else None
 
         base = TermRow(
