@@ -23,6 +23,11 @@ have no verdict). Exit 2 for ``--judge`` when the teacher settings are incomplet
 drug-fact questions from the database (read-only) and writes the set (default: in place).
 Exit 1 when a drug-fact question gets no fact.
 
+``tune-terms --set PATH`` searches the ``find_terms`` thresholds (``find_terms_min_score``,
+``find_terms_min_margin``) on the ``tune: true`` entries that have ``find_text`` (and
+``find_systems``); it prints the chosen pair, the top pairs and each entry's outcome, and
+changes nothing (read-only database; the MedCPT encoder runs locally).
+
 ``compare [--rule r1|r2] --base DIR --tuned DIR [--base-mcq F...] [--tuned-mcq F...] --out
 FILE`` applies the round keep rule (``r1``, the default: spec 7.3; ``r2``: round 2) to
 the ``results.json`` of two ``verify --repeat`` runs and the benchmark JSONs of
@@ -412,6 +417,32 @@ def _build_facts(
     return _EXIT_NOT_ANSWERED if empty else _EXIT_OK
 
 
+def _tune_terms(
+    args: argparse.Namespace,
+    settings: Any,
+    *,
+    db_factory: Callable[[Any], Any],
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    from episteme.harness.qa.tune_terms import run as run_tune
+    from episteme.reference.question_mcp import QuestionService
+
+    try:
+        db = db_factory(settings)
+    except config.ConfigError as exc:
+        print(f"tune-terms: {exc}", file=err)
+        return _EXIT_REFUSED
+    try:
+        service = QuestionService(db, None, settings=lambda: settings)
+        return run_tune(args.set, service, out=out, err=err)
+    except (OSError, ValueError) as exc:
+        print(f"tune-terms: {exc}", file=err)
+        return _EXIT_REFUSED
+    finally:
+        db.close()
+
+
 def _read_json(path: Path) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
@@ -530,6 +561,8 @@ def main(
     facts.add_argument("--set", default=str(DEFAULT_SET))
     facts.add_argument("--out", default=None, help="default: write the set in place")
     facts.add_argument("--max-facts", type=int, default=MAX_FACTS)
+    tune = sub.add_parser("tune-terms", help="tune the find_terms thresholds (read-only)")
+    tune.add_argument("--set", required=True)
     cmp = sub.add_parser("compare", help="round keep decision: tuned against base")
     cmp.add_argument("--rule", choices=("r1", "r2"), default="r1", help="keep rule")
     cmp.add_argument("--base", required=True, help="verify --repeat output dir of the base")
@@ -547,6 +580,8 @@ def main(
     run_date = today or date.today()
     if args.command == "build-facts":
         return _build_facts(args, resolved, db_factory=db_factory, today=run_date, out=out, err=err)
+    if args.command == "tune-terms":
+        return _tune_terms(args, resolved, db_factory=db_factory, out=out, err=err)
     if args.command == "verify":
         return _verify(
             args,

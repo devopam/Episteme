@@ -129,6 +129,21 @@ _TERM_COLS = ", ".join(TERM_FIELDS)
 _ARTICLE_COLS = ", ".join(ARTICLE_FIELDS)
 
 
+def terms_conclusive(terms: list[dict[str, Any]], min_score: float, min_margin: float) -> bool:
+    """The one conclusive rule of ``find_terms``: an exact match exists, or the best
+    vector score is at least ``min_score`` and leads the best score of another element
+    by at least ``min_margin`` (one element alone passes the margin)."""
+    if any(t["match"] == "exact" for t in terms):
+        return True
+    scored = [t for t in terms if t["score"] is not None]
+    if not scored:
+        return False
+    top = max(scored, key=lambda t: t["score"])
+    others = [t["score"] for t in scored if t["element_id"] != top["element_id"]]
+    margin_ok = not others or top["score"] - max(others) >= min_margin
+    return top["score"] >= min_score and margin_ok
+
+
 class QuestionDB(Protocol):
     """The episteme_api functions this server calls. Each returns dict rows, except
     ``search_passages``, which returns the function's jsonb object {rows, notes,
@@ -530,18 +545,15 @@ class QuestionService:
 
     # -- find terms ------------------------------------------------------------------
 
-    def find_terms(self, text: str, systems: list[str] | None = None) -> dict[str, Any]:
-        """Ontology elements for ``text``: exact matches first; the MedCPT query encoder
-        and the vector call run only when the exact call gives no term row.
+    def find_terms_raw(
+        self, text: str, systems: list[str] | None = None
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """The term rows and SQL notes of ``find_terms`` before the conclusive rule: the
+        same database calls, independent of the thresholds (used by tune-terms).
 
         ``systems`` None means all of ``ONTOLOGY_SYSTEMS``; an unknown key or an empty
-        list raises ``ValueError`` before any database call. Conclusive: an exact match
-        exists, or the best vector score is at least ``find_terms_min_score`` and leads
-        the best score of another element by at least ``find_terms_min_margin`` (one
-        element alone passes the margin). A result that is not conclusive has no terms
-        and the note ``no conclusive match: "<text>" in <systems>``. ``n`` is the 1-based
-        rank of a term in ``terms``. The SQL notes pass through. No question log line:
-        the text of this call is a term, not a question."""
+        list raises ``ValueError`` before any database call. The MedCPT query encoder and
+        the vector call run only when the exact call gives no term row."""
         if systems is not None:
             if (
                 not isinstance(systems, list | tuple)
@@ -570,10 +582,22 @@ class QuestionService:
             for r in rows
             if r.get("kind") == "term"
         ]
-        if any(t["match"] == "exact" for t in terms):
-            conclusive = True
-        else:
-            conclusive = self._vector_conclusive(terms)
+        return terms, notes
+
+    def find_terms(self, text: str, systems: list[str] | None = None) -> dict[str, Any]:
+        """Ontology elements for ``text``: exact matches first, then the vector matches
+        (see ``find_terms_raw``). Conclusive: an exact match exists, or the best vector
+        score is at least ``find_terms_min_score`` and leads the best score of another
+        element by at least ``find_terms_min_margin`` (one element alone passes the
+        margin). A result that is not conclusive has no terms and the note
+        ``no conclusive match: "<text>" in <systems>``. ``n`` is the 1-based rank of a
+        term in ``terms``. The SQL notes pass through. No question log line: the text of
+        this call is a term, not a question."""
+        terms, notes = self.find_terms_raw(text, systems)
+        settings = self._settings()
+        conclusive = terms_conclusive(
+            terms, settings.find_terms_min_score, settings.find_terms_min_margin
+        )
         if not conclusive:
             searched = [s for s in ONTOLOGY_SYSTEMS if systems is None or s in systems]
             notes.append(f'no conclusive match: "{text}" in {", ".join(searched)}')
@@ -581,17 +605,6 @@ class QuestionService:
         for i, t in enumerate(terms, start=1):
             t["n"] = i
         return {"terms": terms, "notes": notes, "conclusive": conclusive}
-
-    def _vector_conclusive(self, terms: list[dict[str, Any]]) -> bool:
-        """The best vector score is high enough and leads the best other element."""
-        scored = [t for t in terms if t["score"] is not None]
-        if not scored:
-            return False
-        settings = self._settings()
-        top = max(scored, key=lambda t: t["score"])
-        others = [t["score"] for t in scored if t["element_id"] != top["element_id"]]
-        margin_ok = not others or top["score"] - max(others) >= settings.find_terms_min_margin
-        return top["score"] >= settings.find_terms_min_score and margin_ok
 
     # -- confirm ---------------------------------------------------------------------
 

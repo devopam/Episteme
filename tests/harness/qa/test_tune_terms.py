@@ -1,0 +1,118 @@
+"""tune-terms: the threshold search (pure) and the CLI with a fake service."""
+
+from __future__ import annotations
+
+import io
+import json
+
+from episteme.harness.qa import tune_terms
+from episteme.harness.qa.tune_terms import best_thresholds, outcome, tune_rows
+
+
+def _t(eid, score, match="vector"):
+    return {"element_id": eid, "score": score, "match": match}
+
+
+def _row(kind, expected, terms, id_="x"):
+    return {"id": id_, "kind": kind, "expected": expected, "terms": terms}
+
+
+def test_best_thresholds_picks_max_right():
+    rows = [
+        _row("db_only", ["A"], [_t("A", 0.9), _t("B", 0.5)], "r1"),
+        _row("both", ["C"], [_t("C", 0.8), _t("D", 0.7)], "r2"),
+        _row("no_answer_db", [], [_t("E", 0.6), _t("F", 0.1)], "r3"),
+    ]
+    score, margin = best_thresholds(rows)
+    outs = [outcome(r, score, margin) for r in rows]
+    assert all(o["right"] for o in outs)
+    assert 0.6 < score <= 0.8
+
+
+def test_best_thresholds_tie_goes_to_higher_min_score():
+    # one db_only entry: every pair with score <= 0.9 and margin <= 0.4 is right
+    rows = [_row("db_only", ["A"], [_t("A", 0.9), _t("B", 0.5)])]
+    score, margin = best_thresholds(rows)
+    assert score == 0.9
+    assert margin == 0.4  # then the higher min_margin
+
+
+def test_exact_match_is_conclusive_at_any_threshold():
+    rows = [_row("db_only", ["A"], [_t("A", None, "exact")])]
+    assert outcome(rows[0], 0.99, 0.99)["right"]
+    wrong_first = _row("db_only", ["A"], [_t("B", None, "exact"), _t("A", None, "exact")])
+    assert not outcome(wrong_first, 0.0, 0.0)["right"]
+
+
+def test_no_terms_not_conclusive():
+    assert outcome(_row("no_answer_db", [], []), 0.0, 0.0)["right"]
+    assert not outcome(_row("db_only", ["A"], []), 0.0, 0.0)["right"]
+
+
+def test_empty_rows():
+    assert best_thresholds([]) == (0.0, 0.0)
+
+
+class _Service:
+    def find_terms_raw(self, text, systems=None):
+        return [_t("A", 0.9), _t("B", 0.2)], []
+
+
+def test_tune_rows_skips_entries_without_find_text():
+    entries = [
+        {
+            "id": "a",
+            "kind": "db_only",
+            "tune": True,
+            "expected_elements": ["A"],
+            "find_text": "t",
+            "find_systems": ["hpo"],
+        },
+        {"id": "b", "kind": "db_only", "tune": True, "expected_elements": ["A"]},
+        {"id": "c", "kind": "db_only", "tune": False, "expected_elements": ["A"], "find_text": "t"},
+        {"id": "d", "kind": "model_only", "tune": True, "find_text": "t"},
+    ]
+    err = io.StringIO()
+    rows = tune_rows(entries, _Service(), err)
+    assert [r["id"] for r in rows] == ["a"]
+    assert "b" in err.getvalue()
+
+
+def test_main_prints_chosen_pair(tmp_path):
+    path = tmp_path / "set.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "a",
+                    "kind": "db_only",
+                    "tune": True,
+                    "expected_elements": ["A"],
+                    "find_text": "t",
+                    "find_systems": ["hpo"],
+                },
+                {
+                    "id": "n",
+                    "kind": "no_answer_db",
+                    "tune": True,
+                    "expect_gap": "g",
+                    "find_text": "u",
+                    "find_systems": ["hpo"],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    class Svc:
+        def find_terms_raw(self, text, systems=None):
+            return (
+                [_t("A", 0.9), _t("B", 0.2)] if text == "t" else [_t("Z", 0.4), _t("Y", 0.38)]
+            ), []
+
+    out, err = io.StringIO(), io.StringIO()
+    code = tune_terms.run(path, Svc(), out=out, err=err)
+    text = out.getvalue()
+    assert code == 0
+    assert "chosen: find_terms_min_score=" in text
+    assert "a: right" in text and "n: right" in text
