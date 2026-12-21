@@ -29,7 +29,7 @@ from typing import Any, Protocol
 from episteme.harness.qa.evidence import Evidence, EvidenceStore
 from episteme.reference import _api
 from episteme.reference.claims import Claim, LookupResult
-from episteme.reference.question_mcp import NOT_RUN_PREFIXES
+from episteme.reference.question_mcp import NOT_RUN_PREFIXES, ONTOLOGY_SYSTEMS, SYSTEMS_REFUSAL
 
 # The first day of "all history" when a question gives no period (spec 5.2).
 PERIOD_START = date(1900, 1, 1)
@@ -420,6 +420,46 @@ class QATools:
             return {"terms": items, "notes": notes}
 
         return self._run("translate_question", {"question": question}, run)
+
+    def find_terms(self, text: str, systems: list[str] | None = None) -> dict[str, Any]:
+        """Ontology terms for a text. systems: some of mesh, mondo, hpo, go, reactome."""
+        if not isinstance(text, str) or not text.strip():
+            raise ToolRefused("text must be a non-empty text")
+        if systems is not None and (
+            not isinstance(systems, list | tuple)
+            or not systems
+            or any(s not in ONTOLOGY_SYSTEMS for s in systems)
+        ):
+            raise ToolRefused(SYSTEMS_REFUSAL)
+        chosen = None if systems is None else list(systems)
+
+        def run() -> dict[str, Any]:
+            out = self._service.find_terms(text, chosen)
+            terms = list(out.get("terms") or [])
+            for t in terms:
+                eid = f"term:{t['element_id']}"
+                prov = {k: t.get(k) for k in ("system", "release", "source_file", "licence")}
+                prov["label"] = t.get("label")
+                basis = f"{t.get('match')} match"
+                if t.get("score") is not None:
+                    basis += f", score {float(t['score']):.3f}"
+                self.store.add(
+                    Evidence(
+                        eid,
+                        "term",
+                        f"{t.get('label')} ({t['element_id']})",
+                        prov,
+                        basis,
+                        "find_terms",
+                    )
+                )
+            return {
+                "terms": [dict(t, id=f"term:{t['element_id']}") for t in terms],
+                "conclusive": bool(out.get("conclusive")),
+                "notes": list(out.get("notes") or []),
+            }
+
+        return self._run("find_terms", {"text": text, "systems": chosen}, run)
 
     def search_passages(
         self, descriptor_uis: list[str], include_narrower: bool = False

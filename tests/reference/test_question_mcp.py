@@ -1061,7 +1061,7 @@ def _structured(result) -> dict:
 def test_agent_cannot_pass_descriptor_uis(tmp_path):
     server = qm.build_server(_service(tmp_path, FakeDB(_EXACT)))
     tools = {t.name: t for t in asyncio.run(server.list_tools())}
-    assert set(tools) == {"translate_question", "search_confirmed", "search_passages"}
+    assert set(tools) == {"translate_question", "find_terms", "search_confirmed", "search_passages"}
     props = set(tools["search_confirmed"].input_schema["properties"])
     # No term list, and the injected confirmation is not an argument either.
     assert props == {"confirmation_id", "sources", "substance_key", "from_year", "to_year"}

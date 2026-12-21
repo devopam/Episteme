@@ -19,6 +19,11 @@ Tools (stdio):
   One ``rerank_budget_ms`` covers both tiers; a late batch gives the BM25 order for the
   whole result and the note ``not reranked: budget``.
 
+* ``find_terms(text, systems)`` calls ``episteme_api.find_terms`` for ontology elements (MeSH,
+  MONDO, HPO, GO, Reactome): exact first, then (only when no term matched exactly) the same
+  call with the MedCPT query vector. A vector result is exposed only when conclusive (score
+  and margin settings); it keeps no question log line.
+
 Every MedCPT suggestion carries its basis: ``model`` and ``model_revision`` (the
 document-side revision stored with the vectors), ``score`` and ``mesh_release``. Exact terms
 have ``model`` and ``model_revision`` null.
@@ -100,6 +105,26 @@ ARTICLE_FIELDS = (
     "source_file",
 )
 
+# The ontology systems of find_terms, in the order its notes list them.
+ONTOLOGY_SYSTEMS = ("mesh", "mondo", "hpo", "go", "reactome")
+SYSTEMS_REFUSAL = "systems must be some of " + ", ".join(ONTOLOGY_SYSTEMS)
+# The fields of a find_terms term for the caller (``n`` is added: the 1-based rank).
+ONTO_TERM_FIELDS = (
+    "element_id",
+    "system",
+    "label",
+    "matched_text",
+    "match",
+    "score",
+    "release",
+    "source_file",
+    "licence",
+)
+# ``match`` is a reserved word in SQL: quoted in the column list.
+_ONTO_COLS = ", ".join(
+    '"match"' if c == "match" else c for c in ("kind", *ONTO_TERM_FIELDS, "note")
+)
+
 _TERM_COLS = ", ".join(TERM_FIELDS)
 _ARTICLE_COLS = ", ".join(ARTICLE_FIELDS)
 
@@ -124,6 +149,10 @@ class QuestionDB(Protocol):
     def search_passages(
         self, descriptor_uis: list[str], include_narrower: bool
     ) -> dict[str, Any]: ...
+
+    def find_terms(
+        self, text: str, vector: str | None, model_revision: str, systems: list[str] | None
+    ) -> list[dict[str, Any]]: ...
 
 
 class ReaderDB:
@@ -232,6 +261,16 @@ class ReaderDB:
         return self._rows(
             f"SELECT {_ARTICLE_COLS} FROM episteme_api.search_terms(%s::text[], %s::text[])",
             (list(descriptor_uis), None if sources is None else list(sources)),
+        )
+
+    def find_terms(
+        self, text: str, vector: str | None, model_revision: str, systems: list[str] | None
+    ) -> list[dict[str, Any]]:
+        """``episteme_api.find_terms``; a ``None`` vector asks for exact matches only."""
+        return self._rows(
+            f"SELECT {_ONTO_COLS} FROM episteme_api.find_terms("
+            "%s, %s::public.halfvec, %s, %s::text[])",
+            (text, vector, model_revision, None if systems is None else list(systems)),
         )
 
     def literature_by_mesh(
@@ -488,6 +527,71 @@ class QuestionService:
             "terms": [dict(t) for t in terms],
             "notes": list(notes),
         }
+
+    # -- find terms ------------------------------------------------------------------
+
+    def find_terms(self, text: str, systems: list[str] | None = None) -> dict[str, Any]:
+        """Ontology elements for ``text``: exact matches first; the MedCPT query encoder
+        and the vector call run only when the exact call gives no term row.
+
+        ``systems`` None means all of ``ONTOLOGY_SYSTEMS``; an unknown key or an empty
+        list raises ``ValueError`` before any database call. Conclusive: an exact match
+        exists, or the best vector score is at least ``find_terms_min_score`` and leads
+        the best score of another element by at least ``find_terms_min_margin`` (one
+        element alone passes the margin). A result that is not conclusive has no terms
+        and the note ``no conclusive match: "<text>" in <systems>``. ``n`` is the 1-based
+        rank of a term in ``terms``. The SQL notes pass through. No question log line:
+        the text of this call is a term, not a question."""
+        if systems is not None:
+            if (
+                not isinstance(systems, list | tuple)
+                or not systems
+                or any(s not in ONTOLOGY_SYSTEMS for s in systems)
+            ):
+                raise ValueError(SYSTEMS_REFUSAL)
+            systems = list(systems)
+        revision = self._model_revision()
+        rows = self._db.find_terms(text, None, revision, systems)
+        all_rows = list(rows)
+        if not any(r.get("kind") == "term" for r in rows):
+            rows = self._db.find_terms(text, self._encode(text), revision, systems)
+            all_rows += rows
+        notes: list[str] = []
+        for r in all_rows:
+            if r.get("kind") == "note" and r.get("note") and r["note"] not in notes:
+                notes.append(r["note"])
+        terms = [
+            {
+                name: (
+                    float(r[name]) if name == "score" and r.get(name) is not None else r.get(name)
+                )
+                for name in ONTO_TERM_FIELDS
+            }
+            for r in rows
+            if r.get("kind") == "term"
+        ]
+        if any(t["match"] == "exact" for t in terms):
+            conclusive = True
+        else:
+            conclusive = self._vector_conclusive(terms)
+        if not conclusive:
+            searched = [s for s in ONTOLOGY_SYSTEMS if systems is None or s in systems]
+            notes.append(f'no conclusive match: "{text}" in {", ".join(searched)}')
+            terms = []
+        for i, t in enumerate(terms, start=1):
+            t["n"] = i
+        return {"terms": terms, "notes": notes, "conclusive": conclusive}
+
+    def _vector_conclusive(self, terms: list[dict[str, Any]]) -> bool:
+        """The best vector score is high enough and leads the best other element."""
+        scored = [t for t in terms if t["score"] is not None]
+        if not scored:
+            return False
+        settings = self._settings()
+        top = max(scored, key=lambda t: t["score"])
+        others = [t["score"] for t in scored if t["element_id"] != top["element_id"]]
+        margin_ok = not others or top["score"] - max(others) >= settings.find_terms_min_margin
+        return top["score"] >= settings.find_terms_min_score and margin_ok
 
     # -- confirm ---------------------------------------------------------------------
 
@@ -1025,6 +1129,17 @@ def build_server(service: QuestionService) -> MCPServer:
         """Propose MeSH descriptors for a question: exact matches first, then MedCPT
         suggestions (only when words stay unmatched). Returns a confirmation_id."""
         return await anyio.to_thread.run_sync(service.translate_question, question)
+
+    @server.tool()
+    async def find_terms(text: str, systems: list[str] | None = None) -> dict[str, Any]:
+        """Find ontology terms for a text. systems: some of mesh, mondo, hpo, go, reactome
+        (default all). Exact matches first, then MedCPT matches. conclusive is false, with
+        no terms, when no exact match exists and the best vector match is too weak or too
+        close to another element: see notes."""
+        try:
+            return await anyio.to_thread.run_sync(service.find_terms, text, systems)
+        except ValueError as exc:
+            return {"terms": [], "notes": [str(exc)], "conclusive": False}
 
     @server.tool()
     async def search_confirmed(

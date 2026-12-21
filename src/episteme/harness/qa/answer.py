@@ -80,6 +80,7 @@ ID_PREFIXES: tuple[str, ...] = (
     "doi",
     "mesh",
     "translate_question",
+    "find_terms",
     "search_passages",
     "literature_by_terms",
     "literature_by_substance",

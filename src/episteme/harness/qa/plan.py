@@ -19,6 +19,7 @@ SubQuestionKind = Literal["literature", "drug_fact", "label_change", "trial", "s
 # not a tool until it is named here (the tests check both sides).
 ALLOWED_TOOLS: tuple[str, ...] = (
     "translate_question",
+    "find_terms",
     "search_passages",
     "literature_by_terms",
     "literature_by_substance",

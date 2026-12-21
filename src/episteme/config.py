@@ -893,6 +893,10 @@ class Settings:
     rerank_budget_ms: int = DEFAULT_RERANK_BUDGET_MS
     table_passage_weight: float = DEFAULT_TABLE_PASSAGE_WEIGHT
     harness_max_candidates: int = DEFAULT_HARNESS_MAX_CANDIDATES
+    # find_terms: a vector match is conclusive at this score or higher, and when the best
+    # element leads the best other element by this margin or more (Task 10 tunes both).
+    find_terms_min_score: float = 0.0
+    find_terms_min_margin: float = 0.0
     harness_request_timeout_s: int = DEFAULT_HARNESS_REQUEST_TIMEOUT_S
     harness_disable_thinking: bool = DEFAULT_HARNESS_DISABLE_THINKING
     bench_tenant: str = DEFAULT_BENCH_TENANT
@@ -1295,6 +1299,12 @@ def get_settings() -> Settings:
         qa_hmac_key=_get("EPISTEME_QA_HMAC_KEY") or None,
         harness_max_candidates=_get_positive_int_or_default(
             "EPISTEME_HARNESS_MAX_CANDIDATES", DEFAULT_HARNESS_MAX_CANDIDATES
+        ),
+        find_terms_min_score=_get_non_negative_float_or_default(
+            "EPISTEME_FIND_TERMS_MIN_SCORE", 0.0
+        ),
+        find_terms_min_margin=_get_non_negative_float_or_default(
+            "EPISTEME_FIND_TERMS_MIN_MARGIN", 0.0
         ),
         harness_request_timeout_s=_get_positive_int_or_default(
             "EPISTEME_HARNESS_REQUEST_TIMEOUT_S", DEFAULT_HARNESS_REQUEST_TIMEOUT_S
