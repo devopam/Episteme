@@ -117,3 +117,8 @@ def test_replaced_by_outside_the_file_is_kept_without_error():
     rows = list(iter_obo_terms(FIX / "mini_mondo.obo", "mondo"))
     obs = next(r for r in rows if r.element_id == "MONDO:0009998")
     assert obs.is_obsolete and obs.replaced_by == "ENVO:03000144"
+
+
+def test_utf8_text_is_decoded_exactly():
+    rows = list(iter_obo_terms(FIX / "mini_utf8.obo", "hpo"))
+    assert {r.text for r in rows} == {"Kienb\u00f6ck's disease", "Folie \u00e0 deux"}

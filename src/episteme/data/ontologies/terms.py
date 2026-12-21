@@ -80,7 +80,7 @@ def iter_obo_terms(path: Path, system: str) -> Iterator[TermRow]:
     prefix = SYSTEM_PREFIX[system]
     path = Path(path)
     release = obo_release(path)
-    onto = pronto.Ontology(str(path))
+    onto = pronto.Ontology(str(path), encoding="utf-8")
     for term in sorted(onto.terms(), key=lambda t: str(t.id)):
         element_id = str(term.id)
         if not element_id.startswith(prefix):
