@@ -15,7 +15,7 @@ _ONTO_TERM = {
     "text_norm": "text",
     "text_kind": "text",
     "definition": "text",
-    "is_obsolete": "boolean",
+    "is_obsolete": "bool",
     "replaced_by": "text",
     "release": "text",
     "source_file": "text",
