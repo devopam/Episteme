@@ -248,6 +248,26 @@ def test_happy_path_translate_search_answer():
     json.dumps(result.trace.to_json(), default=str)  # serializable
 
 
+def test_model_only_plan_goes_straight_to_the_answer():
+    plan = final(subquestions=[{"text": "what is it", "kind": "model_only", "tools": []}])
+    script = Script(
+        plan,
+        final(
+            statements=[],
+            gaps=[],
+            status="no_supported_answer",
+            background=["Hypertension is high blood pressure."],
+        ),
+    )
+    result = _run(script)
+    assert result.status == "no_supported_answer" and result.final is not None
+    assert result.final.background == ["Hypertension is high blood pressure."]
+    assert [c["passed"] for c in result.trace.events("plan_check")] == [True]
+    assert result.trace.events("tool_call") == []
+    assert len(script.seen) == 2  # plan, then answer: no retry, no tool turn
+    assert "model_only" in script.seen[1][1].instructions
+
+
 def test_bad_tool_args_retry_then_limit():
     def keep_failing(messages, info):
         return call(

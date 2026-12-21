@@ -110,15 +110,20 @@ _FINDING_NO = re.compile(r"^(statement|gap|background) (\d+) ")
 PLAN_INSTRUCTIONS = """\
 You plan how to answer a medical question with read-only tools. Do not answer it yet.
 Return a plan of 1 to {max_sub} sub-questions. For each sub-question give its text, its
-kind (literature, drug_fact, label_change, trial or safety) and the names of the tools it
-needs. Name at most {max_hops} tools in the whole plan.
+kind and the names of the tools it needs. The kinds are literature, drug_fact,
+label_change, trial, safety, ontology and model_only. Name at most {max_hops} tools in the
+whole plan.
+Name as few tools as the question needs. One or two is usual.
+Some questions need no lookup, because the model knows the answer from its medical
+training. Give those one sub-question of kind model_only with no tools.
 
 Tools:
 {tools}
 
 A literature question: translate_question, then search_passages or literature_by_terms
 with descriptor UIs that translate_question returns. A drug question: resolve_entity
-first; the other drug tools take a substance_key that resolve_entity returns."""
+first; the other drug tools take a substance_key that resolve_entity returns. An ontology
+question: find_terms with the described text."""
 
 ANSWER_INSTRUCTIONS = """\
 Answer the medical question with the tools. Follow this plan:
