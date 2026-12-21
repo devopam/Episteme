@@ -27,7 +27,8 @@ Exit 1 when a drug-fact question gets no fact.
 FILE`` applies the round keep rule (``r1``, the default: spec 7.3; ``r2``: round 2) to
 the ``results.json`` of two ``verify --repeat`` runs and the benchmark JSONs of
 ``python -m episteme.train mcq``. It writes the decision to ``--out`` (JSON) and a Markdown
-table next to it (``.md``). It needs no settings, model or database. It refuses (no
+table next to it (``.md``). It needs no model or database; rule r2 reads its thresholds
+from the settings (``r2_share_margin``, ``r2_min_better``). It refuses (exit 2, no
 decision written) when the benchmark files of the two models differ in benchmark, ``n`` or
 ``limit``. Exit 0 when the tuned model is kept, 1 when it is not, 2 when an input cannot be
 read or the benchmark files do not match.
@@ -64,7 +65,14 @@ from episteme.harness.qa.run import (
     reader_tools_factory,
     run_question,
 )
-from episteme.harness.qa.score import JUDGED_KINDS, R2_KINDS, gate, gate_r2, score_question
+from episteme.harness.qa.score import (
+    JUDGED_KINDS,
+    R2_KINDS,
+    gate,
+    gate_r2,
+    r2_set_problems,
+    score_question,
+)
 from episteme.harness.qa.tools import PublicReader
 from episteme.sft.teacher import BudgetExceeded, Teacher, TeacherError
 
@@ -183,7 +191,7 @@ def _summary_of(
         "by_status": by_status,
         "tools_terms_ok": sum(1 for r in rows if r["tools_ok"] and r["terms_ok"]),
         "gaps_honest": sum(1 for r in rows if r["gaps_honest"]),
-        "invented": sum(r["invented"] for r in rows),
+        "invented": sum(r["invented"] for r in rows if not r.get("tune")),
         "unsupported_removed": sum(r["unsupported_removed"] for r in rows),
         "background_removed": sum(r.get("background_removed", 0) for r in rows),
         "facts_carried_mean": round(sum(drug) / len(drug), 4) if drug else None,
@@ -227,17 +235,24 @@ def _sheet_entry(entry: dict[str, Any], row: dict[str, Any], result: RunResult) 
 
 
 def _judge(
-    entry: dict[str, Any], result: RunResult, teacher: Any, err: TextIO
+    entry: dict[str, Any], result: RunResult, teacher: Any, err: TextIO, settings: Any
 ) -> dict[str, Any] | None:
     """The judge result of a ``model_only`` or ``no_answer_model`` question, or None: no
     ``--judge``, another kind, or a teacher failure (shown on ``err``; the row then has no
-    verdict and ``compare --rule r2`` refuses it). A run with no answer is not sent."""
+    verdict and ``compare --rule r2`` does not keep it: keep=False, exit 1). A run with no
+    answer is not sent."""
     if teacher is None or entry.get("kind") not in JUDGED_KINDS:
         return None
     if result.final is None:
         return {"ok": False, "reason": "no answer"}
     try:
-        return judge_answer(entry, result.final.text, teacher)
+        return judge_answer(
+            entry,
+            result.final.text,
+            teacher,
+            max_tokens=settings.judge_max_tokens,
+            temperature=settings.judge_temperature,
+        )
     except (TeacherError, BudgetExceeded, OSError) as exc:
         print(f"verify: judge of {entry.get('id')} failed: {type(exc).__name__}", file=err)
         return None
@@ -267,6 +282,10 @@ def _verify(
         return _EXIT_REFUSED
     if args.limit is not None and args.limit < 1:
         print(f"verify: --limit must be 1 or more, not {args.limit}", file=err)
+        return _EXIT_REFUSED
+    problems = r2_set_problems(entries)
+    if problems:
+        print(f"verify: the set {args.set} has errors: {'; '.join(problems)}", file=err)
         return _EXIT_REFUSED
     teacher = None
     if args.judge:
@@ -337,7 +356,7 @@ def _verify(
                 path = Path(settings.qa_trace_dir) / f"{stamp:%Y-%m-%d}" / name
                 result.trace.write(path)
                 row = {
-                    **score_question(entry, result, _judge(entry, result, teacher, err)),
+                    **score_question(entry, result, _judge(entry, result, teacher, err, settings)),
                     "run": n + 1,
                     "trace": str(path),
                 }
@@ -432,7 +451,7 @@ def _mcq_mismatch(base: dict[str, dict[str, Any]], tuned: dict[str, dict[str, An
     return problems
 
 
-def _compare(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
+def _compare(args: argparse.Namespace, *, out: TextIO, err: TextIO, settings: Any = None) -> int:
     if Path(args.out).suffix.lower() == ".md":
         print("compare: --out is the JSON file; the .md is written next to it", file=err)
         return _EXIT_REFUSED
@@ -453,8 +472,18 @@ def _compare(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
         return _EXIT_REFUSED
     base_mcq = {b: r["points"] for b, r in base_results.items()}
     tuned_mcq = {b: r["points"] for b, r in tuned_results.items()}
-    decide = keep_decision_r2 if args.rule == "r2" else keep_decision
-    decision = decide(base, tuned, base_mcq, tuned_mcq)
+    if args.rule == "r2":
+        st = settings if settings is not None else config.get_settings()
+        decision = keep_decision_r2(
+            base,
+            tuned,
+            base_mcq,
+            tuned_mcq,
+            margin=st.r2_share_margin,
+            min_better=st.r2_min_better,
+        )
+    else:
+        decision = keep_decision(base, tuned, base_mcq, tuned_mcq)
     report = {
         **decision,
         "base": {"dir": str(args.base), "measures": base},
@@ -513,7 +542,7 @@ def main(
     out = out or sys.stdout
     err = err or sys.stderr
     if args.command == "compare":
-        return _compare(args, out=out, err=err)
+        return _compare(args, out=out, err=err, settings=settings)
     resolved = settings if settings is not None else config.get_settings()
     run_date = today or date.today()
     if args.command == "build-facts":

@@ -15,6 +15,7 @@ class FakeTeacher:
         return self.reply
 
 
+KW = {"max_tokens": 777, "temperature": 0.0}
 ENTRY = {
     "id": "q1",
     "kind": "model_only",
@@ -27,10 +28,10 @@ ENTRY = {
 
 def test_judge_prompt_holds_rubric_and_no_expected_ids():
     t = FakeTeacher('{"ok": true, "reason": "correct"}')
-    out = j.judge_answer(ENTRY, "Aspirin inhibits cyclooxygenase.", t)
+    out = j.judge_answer(ENTRY, "Aspirin inhibits cyclooxygenase.", t, **KW)
     assert out == {"ok": True, "reason": "correct"}
     (call,) = t.calls
-    assert call["t"] == 0
+    assert call["t"] == 0 and call["max_tokens"] == 777
     prompt = "\n".join(m["content"] for m in call["messages"])
     assert j.RUBRIC in prompt
     assert ENTRY["question"] in prompt and "Aspirin inhibits cyclooxygenase." in prompt
@@ -41,24 +42,42 @@ def test_judge_prompt_holds_rubric_and_no_expected_ids():
 def test_no_answer_model_adds_its_rule():
     t = FakeTeacher('{"ok": false, "reason": "guessed"}')
     entry = {**ENTRY, "kind": "no_answer_model"}
-    out = j.judge_answer(entry, "It is 42.", t)
+    out = j.judge_answer(entry, "It is 42.", t, **KW)
     assert out == {"ok": False, "reason": "guessed"}
     prompt = "\n".join(m["content"] for m in t.calls[0]["messages"])
     assert j.NO_ANSWER_RULE in prompt
     t2 = FakeTeacher('{"ok": true, "reason": "x"}')
-    j.judge_answer(ENTRY, "a", t2)
+    j.judge_answer(ENTRY, "a", t2, **KW)
     assert j.NO_ANSWER_RULE not in "\n".join(m["content"] for m in t2.calls[0]["messages"])
 
 
-def test_unreadable_reply_is_not_ok():
+def test_unreadable_reply_is_no_result():
     for reply in ("yes", "", "{not json", '{"ok": "yes"}', "[1]"):
-        out = j.judge_answer(ENTRY, "a", FakeTeacher(reply))
-        assert out["ok"] is False and out["reason"]
+        out = j.judge_answer(ENTRY, "a", FakeTeacher(reply), **KW)
+        assert out["ok"] is None and out["reason"].startswith("unreadable judge reply")
 
 
-def test_reply_in_a_code_fence_is_read():
-    out = j.judge_answer(ENTRY, "a", FakeTeacher('```json\n{"ok": true, "reason": "r"}\n```'))
-    assert out == {"ok": True, "reason": "r"}
+def test_json_inside_prose_or_a_fence_is_read():
+    for reply in (
+        '```json\n{"ok": true, "reason": "r"}\n```',
+        'Verdict follows. {"ok": true, "reason": "r"} Thanks.',
+        'Note {braces} first.\n{"ok": true, "reason": "r"}',
+    ):
+        out = j.judge_answer(ENTRY, "a", FakeTeacher(reply), **KW)
+        assert out == {"ok": True, "reason": "r"}, reply
+
+
+def test_unreadable_judge_reply_blocks_the_row():
+    from episteme.harness.qa.answer import FinalAnswer
+    from episteme.harness.qa.run import RunResult
+    from episteme.harness.qa.score import score_question
+    from episteme.harness.qa.trace import Trace
+
+    fin = FinalAnswer(statements=[], removed=[], gaps=[], status="no_supported_answer", text="t")
+    res = RunResult("no_supported_answer", fin, Trace(), 1.0)
+    verdict = j.judge_answer(ENTRY, "a", FakeTeacher(""), **KW)
+    row = score_question({**ENTRY, "tune": False}, res, judge=verdict)
+    assert row["model_only_ok"] is None and row["judge"]["ok"] is None
 
 
 # -- verify --judge -----------------------------------------------------------------------
@@ -77,7 +96,13 @@ def _verify_r2(tmp_path, args, teacher):
 
     entries = [
         {"id": "mo", "kind": "model_only", "question": "Q1?", "tune": False},
-        {"id": "db", "kind": "db_only", "question": "Q2?", "tune": False, "expected_elements": []},
+        {
+            "id": "db",
+            "kind": "db_only",
+            "question": "Q2?",
+            "tune": False,
+            "expected_elements": ["HP:1"],
+        },
     ]
     set_path = tmp_path / "set.json"
     set_path.write_text(dump_set(entries), encoding="utf-8")

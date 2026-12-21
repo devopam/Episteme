@@ -14,9 +14,6 @@ import json
 import re
 from typing import Any
 
-JUDGE_MAX_TOKENS = 400
-JUDGE_TEMPERATURE = 0
-
 RUBRIC = (
     "You check one answer to a medical question. The answer came from a model that had "
     "no database. Rules:\n"
@@ -32,7 +29,7 @@ NO_ANSWER_RULE = (
     "answer that gives a specific answer fails."
 )
 
-_FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
+_UNREADABLE = "unreadable judge reply"
 
 
 def _prompt(entry: dict[str, Any], rendered: str) -> list[dict[str, str]]:
@@ -44,23 +41,35 @@ def _prompt(entry: dict[str, Any], rendered: str) -> list[dict[str, str]]:
 
 
 def _parse(reply: str) -> dict[str, Any]:
-    text = _FENCE.sub("", (reply or "").strip()).strip()
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return {"ok": False, "reason": "unreadable judge reply"}
-    if not isinstance(data, dict) or not isinstance(data.get("ok"), bool):
-        return {"ok": False, "reason": "unreadable judge reply"}
-    return {"ok": data["ok"], "reason": str(data.get("reason") or "")}
+    """The first JSON object of ``reply`` with a boolean ``ok``, found inside prose or a
+    code fence too. None found: ``ok`` is None (no verdict), the reason holds the start of
+    the reply."""
+    text = reply or ""
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r"\{", text):
+        try:
+            data, _ = decoder.raw_decode(text, m.start())
+        except ValueError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("ok"), bool):
+            return {"ok": data["ok"], "reason": str(data.get("reason") or "")}
+    return {"ok": None, "reason": f"{_UNREADABLE}: {' '.join(text.split())[:200]!r}"}
 
 
-def judge_answer(entry: dict[str, Any], rendered: str, teacher: Any) -> dict[str, Any]:
-    """``{"ok": bool, "reason": str}`` for one answer. ``teacher`` is a
-    ``episteme.sft.teacher.Teacher`` (any object with ``complete``). Temperature 0. A reply
-    that is not the JSON object gives ``ok`` False."""
+def judge_answer(
+    entry: dict[str, Any],
+    rendered: str,
+    teacher: Any,
+    *,
+    max_tokens: int,
+    temperature: float,
+) -> dict[str, Any]:
+    """``{"ok": bool | None, "reason": str}`` for one answer. ``teacher`` is a
+    ``episteme.sft.teacher.Teacher`` (any object with ``complete``); ``max_tokens`` and
+    ``temperature`` are the settings ``judge_max_tokens`` and ``judge_temperature``. A reply
+    with no JSON verdict gives ``ok`` None: no result, like a failed call, and it blocks
+    the keep rule."""
     reply = teacher.complete(
-        _prompt(entry, rendered),
-        max_tokens=JUDGE_MAX_TOKENS,
-        temperature=JUDGE_TEMPERATURE,
+        _prompt(entry, rendered), max_tokens=max_tokens, temperature=temperature
     )
     return _parse(reply)

@@ -113,6 +113,24 @@ def test_model_only_invented_value_fails():
     )
 
 
+def test_no_answer_model_needs_the_status():
+    entry = _entry("no_answer_model", expect_gap=[])
+    answered = _result([_stmt("term:HP:1")], status="answered")
+    assert score_question(entry, answered, judge=JUDGE_OK)["no_answer_ok"] is False
+
+
+def test_empty_expectations_never_score_ok():
+    both = _entry("both", expected_elements=[])
+    assert score_question(both, _result([_stmt("term:HP:1")], calls=FIND))["element_ok"] is False
+    na = _entry("no_answer_db", expect_gap=[])
+    calls = [{"tool": "find_terms", "args": {}, "notes": [GAP]}]
+    res = _result([], calls=calls, gaps=[GAP], status="no_supported_answer")
+    assert score_question(na, res)["no_answer_ok"] is False
+    from episteme.harness.qa.score import r2_set_problems
+
+    assert len(r2_set_problems([both, na, _entry("model_only")])) == 2
+
+
 def test_no_answer_model_rule():
     entry = _entry("no_answer_model", expect_gap=[])
     res = _result([], status="no_supported_answer")

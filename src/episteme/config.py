@@ -240,6 +240,12 @@ DEFAULT_MEDCPT_THREADS = 4
 DEFAULT_MEDCPT_BATCH = 32
 DEFAULT_HARNESS_MAX_CANDIDATES = 8
 DEFAULT_HARNESS_REQUEST_TIMEOUT_S = 300
+# Round 2 keep rule (``compare --rule r2``) and its judge (``verify --judge``). The judge
+# limit leaves room for a reasoning model to think and still write the JSON verdict.
+DEFAULT_R2_SHARE_MARGIN = 0.05
+DEFAULT_R2_MIN_BETTER = 2
+DEFAULT_JUDGE_MAX_TOKENS = 2000
+DEFAULT_JUDGE_TEMPERATURE = 0.0
 DEFAULT_HARNESS_DISABLE_THINKING = True
 DEFAULT_BENCH_TENANT = "bench"
 DEFAULT_BENCH_CALLER = "bench-runner"
@@ -898,6 +904,10 @@ class Settings:
     find_terms_min_score: float = 0.0
     find_terms_min_margin: float = 0.0
     harness_request_timeout_s: int = DEFAULT_HARNESS_REQUEST_TIMEOUT_S
+    r2_share_margin: float = DEFAULT_R2_SHARE_MARGIN
+    r2_min_better: int = DEFAULT_R2_MIN_BETTER
+    judge_max_tokens: int = DEFAULT_JUDGE_MAX_TOKENS
+    judge_temperature: float = DEFAULT_JUDGE_TEMPERATURE
     harness_disable_thinking: bool = DEFAULT_HARNESS_DISABLE_THINKING
     bench_tenant: str = DEFAULT_BENCH_TENANT
     bench_caller: str = DEFAULT_BENCH_CALLER
@@ -1305,6 +1315,16 @@ def get_settings() -> Settings:
         ),
         find_terms_min_margin=_get_non_negative_float_or_default(
             "EPISTEME_FIND_TERMS_MIN_MARGIN", 0.0
+        ),
+        r2_share_margin=_get_positive_float_or_default(
+            "EPISTEME_R2_SHARE_MARGIN", DEFAULT_R2_SHARE_MARGIN
+        ),
+        r2_min_better=_get_positive_int_or_default("EPISTEME_R2_MIN_BETTER", DEFAULT_R2_MIN_BETTER),
+        judge_max_tokens=_get_positive_int_or_default(
+            "EPISTEME_JUDGE_MAX_TOKENS", DEFAULT_JUDGE_MAX_TOKENS
+        ),
+        judge_temperature=_get_non_negative_float_or_default(
+            "EPISTEME_JUDGE_TEMPERATURE", DEFAULT_JUDGE_TEMPERATURE
         ),
         harness_request_timeout_s=_get_positive_int_or_default(
             "EPISTEME_HARNESS_REQUEST_TIMEOUT_S", DEFAULT_HARNESS_REQUEST_TIMEOUT_S

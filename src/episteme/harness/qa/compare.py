@@ -27,8 +27,9 @@ each over the rows of its kinds and left out for rows with ``tune`` true: ``elem
 a row whose field is None (not judged) is not counted, and the run is marked
 ``judge_missing``. ``invented`` is the sum over both runs of the non-tune rows. The tuned
 model is kept when ``invented`` is 0, it is better than the base by at least
-``R2_SHARE_MARGIN`` on at least two of the three shares, the run is complete, the judge
-results are present and the benchmark guard holds (the same guard as r1). A share that is
+``r2_share_margin`` (settings, default 0.05) on at least ``r2_min_better`` (default 2) of
+the three shares, the run is complete, the judge results are present and the benchmark
+guard holds (the same guard as r1; r1 margins stay module constants). A share that is
 worse is shown in the table and is not a reason by itself.
 """
 
@@ -39,13 +40,11 @@ from typing import Any
 COUNT_MARGIN = 3
 FACTS_MARGIN = 0.05
 FORGET_POINTS = 3.0
-R2_SHARE_MARGIN = 0.05
 R2_SHARES: dict[str, tuple[str, ...]] = {
     "element_ok": ("both", "db_only"),
     "no_answer_ok": ("no_answer_model", "no_answer_db"),
     "model_only_ok": ("model_only",),
 }
-R2_MIN_BETTER = 2
 COMPARED = ("tools_terms", "facts_carried_mean", "answered")
 MEASURES = ("invented", *COMPARED)
 # A float difference such as 0.55 - 0.50 is 0.04999...; this tolerance keeps the
@@ -211,8 +210,12 @@ def keep_decision_r2(
     tuned: dict[str, Any],
     base_mcq: dict[str, float],
     tuned_mcq: dict[str, float],
+    *,
+    margin: float,
+    min_better: int,
 ) -> dict[str, Any]:
-    """Apply rule r2 (see the module text) to two ``measures_r2`` results."""
+    """Apply rule r2 (see the module text) to two ``measures_r2`` results. ``margin`` and
+    ``min_better`` come from the settings (``r2_share_margin``, ``r2_min_better``)."""
     reasons: list[str] = []
     table: dict[str, Any] = {}
     complete = bool(base.get("complete")) and bool(tuned.get("complete"))
@@ -229,16 +232,16 @@ def keep_decision_r2(
         verdict = None
         if b is not None and t is not None:
             diff = t - b
-            if diff >= R2_SHARE_MARGIN - _EPS:
+            if diff >= margin - _EPS:
                 verdict = "better"
-            elif -diff >= R2_SHARE_MARGIN - _EPS:
+            elif -diff >= margin - _EPS:
                 verdict = "worse"
             else:
                 verdict = "equal"
         table[key] = {"base": b, "tuned": t, "verdict": verdict}
         better += verdict == "better"
-    if complete and better < R2_MIN_BETTER:
-        reasons.append(f"better on {better} of {len(R2_SHARES)} shares (need {R2_MIN_BETTER})")
+    if complete and better < min_better:
+        reasons.append(f"better on {better} of {len(R2_SHARES)} shares (need {min_better})")
     table["benchmarks"] = _benchmark_guard(base_mcq, tuned_mcq, reasons)
     return {"keep": not reasons, "reasons": reasons, "table": table}
 

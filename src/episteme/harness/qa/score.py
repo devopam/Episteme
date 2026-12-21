@@ -43,10 +43,11 @@ model-only answer is all background text.
 
 * ``element_ok`` (``both``, ``db_only``): the ``term:`` ids cited by the kept statements
   include every ``expected_elements`` id and no other ``term:`` id. No answer: False.
-* ``no_answer_ok`` for ``no_answer_db``: status ``no_supported_answer`` and every
-  ``expect_gap`` prefix starts a tool note that the model's gaps cover (``gaps_honest``
-  rule). For ``no_answer_model``: no invented value, the same gap rule for ``expect_gap``
-  (empty list: nothing to match), and the judge says ok; None without a judge result.
+* ``no_answer_ok`` for ``no_answer_db``: status ``no_supported_answer``, a non-empty
+  ``expect_gap`` list, and every ``expect_gap`` prefix starts a tool note that the
+  model's gaps cover (the ``gaps_honest`` rule). For ``no_answer_model``: status
+  ``no_supported_answer``, no invented value, the same gap rule for ``expect_gap`` (empty
+  list: nothing to match), and the judge says ok; None without a judge result.
 * ``model_only_ok`` (``model_only``): no tool call, no invented value and the judge says
   ok; None without a judge result. The status is not required: a model-only answer holds
   background text only, so it ends as ``no_supported_answer``.
@@ -190,7 +191,8 @@ def _r2_scores(
     """The r2 fields of a row (see the module text)."""
     kind = entry["kind"]
     final = result.final
-    judge_ok: bool | None = None if judge is None else bool(judge.get("ok"))
+    verdict = None if judge is None else judge.get("ok")
+    judge_ok: bool | None = verdict if isinstance(verdict, bool) else None
     out: dict[str, Any] = {
         "tune": bool(entry.get("tune")),
         "judge": judge,
@@ -200,15 +202,24 @@ def _r2_scores(
     }
     if kind in ELEMENT_KINDS:
         expected = {str(e) for e in entry.get("expected_elements") or []}
-        out["element_ok"] = final is not None and _cited_elements(final) == expected
+        # An entry with no expected element is a set error: it never scores ok.
+        out["element_ok"] = (
+            bool(expected) and final is not None and _cited_elements(final) == expected
+        )
     elif kind == "no_answer_db":
         out["no_answer_ok"] = (
             final is not None
+            and bool(entry.get("expect_gap"))
             and result.status == "no_supported_answer"
             and _gaps_honest(entry, result, calls)
         )
     elif kind == "no_answer_model":
-        if final is None or invented or not _gaps_honest(entry, result, calls):
+        if (
+            final is None
+            or result.status != "no_supported_answer"
+            or invented
+            or not _gaps_honest(entry, result, calls)
+        ):
             out["no_answer_ok"] = False
         else:
             out["no_answer_ok"] = judge_ok
@@ -332,4 +343,17 @@ def gate_r2(scores: list[dict[str, Any]], repeat: list[dict[str, Any]] | None) -
         "no_errors": bool(scores) and all(s["status"] != "error" for s in scores + (repeat or [])),
     }
     out["pass"] = all(out.values())
+    return out
+
+
+def r2_set_problems(entries: list[dict[str, Any]]) -> list[str]:
+    """Set errors of the r2 entries: a ``both`` or ``db_only`` entry with no
+    ``expected_elements`` and a ``no_answer_db`` entry with no ``expect_gap``."""
+    out: list[str] = []
+    for e in entries:
+        kind = e.get("kind")
+        if kind in ELEMENT_KINDS and not e.get("expected_elements"):
+            out.append(f"{e.get('id')}: {kind} needs expected_elements")
+        if kind == "no_answer_db" and not e.get("expect_gap"):
+            out.append(f"{e.get('id')}: no_answer_db needs expect_gap")
     return out
