@@ -59,6 +59,8 @@ _SPLIT = re.compile(
 _BARE_PMC = re.compile(r"^PMC\d+$", re.IGNORECASE)
 # A passage ordinal or a claim counter at the end of an id (``#3``): not a stated value.
 _ORD = re.compile(r"#\d+$")
+# The evidence id prefix of a ``find_terms`` element (``term:<element_id>``).
+TERM_EVIDENCE_PREFIX = "term:"
 # The provenance fields that state values (identity, release, year). Scores, ranks and
 # passage ordinals are not stated values: ``ord: 42`` must not let "42 adults" pass.
 STATING_FIELDS: tuple[str, ...] = (
@@ -514,6 +516,13 @@ def _problems(
     known = [*statement.cites, *(e.id for e in evidence)]
     # A passage suffix (``#<ord>``) does not matter here, in either direction.
     cited = {_ORD.sub("", c).lower() for c in known}
+    # A cited ``term:<element_id>`` also states its bare element id (``MONDO:0009061``):
+    # the text may write it. Only resolved evidence counts, so an unknown cite adds none.
+    known += [
+        _ORD.sub("", e.id)[len(TERM_EVIDENCE_PREFIX) :]
+        for e in evidence
+        if _ORD.sub("", e.id).lower().startswith(TERM_EVIDENCE_PREFIX)
+    ]
     written, text = _written_ids(statement.text, _id_prefixes(store), known)
     for wid in dict.fromkeys(written):
         if _ORD.sub("", wid).lower() not in cited:
