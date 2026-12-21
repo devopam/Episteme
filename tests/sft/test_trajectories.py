@@ -648,6 +648,18 @@ def test_capture_status_limit(tmp_path):
     assert out["rejected"]["status_limit"] == 1 and out["kept"] == 0
 
 
+def test_capture_over_context_has_its_own_reason(tmp_path):
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    def too_long(messages, info):
+        raise ModelHTTPError(400, "teacher-x", {"error": {"type": "exceed_context_size_error"}})
+
+    turns = Turns([_final(**PLAN), too_long])
+    out = _capture(tmp_path, _questions("Liver fat?"), turns)
+    assert out["rejected"]["over_context"] == 1 and out["rejected"]["status_error"] == 0
+    assert out["kept"] == 0
+
+
 def test_capture_budget_stop(tmp_path):
     qs = _questions("Liver fat one?", "Liver fat two?", "Liver fat three?")
     first = _capture(tmp_path / "probe", qs[:1], Turns(_clean_turns()))

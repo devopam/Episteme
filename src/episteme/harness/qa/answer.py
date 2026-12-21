@@ -117,27 +117,17 @@ DOSE_UNITS: tuple[str, ...] = (
     "ug",
     "ng",
     "pg",
-    "g",
     "kg",
     "ml",
-    "mL",
     "dl",
-    "dL",
-    "l",
-    "L",
     "iu",
-    "IU",
     "units?",
-    "u",
-    "U",
     "meq",
-    "mEq",
     "mmol",
     "µmol",
     "μmol",
     "mol",
     "mmhg",
-    "mmHg",
     "percent",
     "per cent",
     "%",
@@ -146,15 +136,37 @@ DOSE_UNITS: tuple[str, ...] = (
     "capsules?",
     "doses?",
     "puffs?",
+    "(?:milli|micro|nano|kilo)?grams?",
+    "(?:milli|micro)?litres?",
+    "(?:milli|micro)?liters?",
+    "international units?",
+    "(?:milli|micro)?moles?",
 )
-_UNIT_PART = "|".join(u if "?" in u else re.escape(u) for u in DOSE_UNITS)
-_VALUE_UNIT = re.compile(rf"(?<![\w.,])\d+(?:[.,]\d+)*\s?(?:{_UNIT_PART})(?![A-Za-z])")
+# A single-letter unit (g, l, u) is too short to trust: "Type 2 U-shaped", "stage 2 L-dopa"
+# are not doses. It counts joined to the number ("5g", "2L") when no hyphen or letter
+# follows; or after one space when "/", a closing mark, the end or a dose word follows
+# ("10 g/day", "2 L of fluid", "5 g."), but not "chromosome 21 g bands".
+_SINGLE_UNIT = (
+    r"(?:(?<=\d)[glLuU](?![-\w])"
+    r"|\s[glLuU](?:(?=/)|(?=\s*(?:[.,;:)]|$))"
+    r"|(?=\s(?:of|per|daily|twice|once|every|orally|by|iv|a day)\b)))"
+)
+# Durations ("2 weeks", "1 to 2 hours") are not flagged: they are descriptive course of
+# illness (controller ruling R8, round 2). Recheck when a later round sets another rule.
+_UNIT_PART = "|".join(u if any(c in u for c in "?(") else re.escape(u) for u in DOSE_UNITS)
+_NUMBER = r"(?<![\w.,])\d+(?:[.,]\d+)*"
+_VALUE_UNIT = re.compile(
+    rf"{_NUMBER}\s?(?:{_UNIT_PART})(?![A-Za-z])|{_NUMBER}{_SINGLE_UNIT}", re.IGNORECASE
+)
+# A count of 3 digits or more (ruling R7) is a value; "1 in 3", "type 2", "trisomy 21" pass.
+_VALUE_COUNT = re.compile(r"(?<![\w.])(?:\d{1,3}(?:,\d{3})+|\d{3,})(?![\w]|\.\d)")
 _VALUE_FREQUENCY = re.compile(
     r"(?<![\w.,])\d+\s?(?:x|times)?\s?(?:per day|a day|/day|daily|per week|a week|weekly"
     r"|per hour|hourly)\b",
     re.IGNORECASE,
 )
-_VALUE_YEAR = re.compile(r"(?<![\w.,/-])(?:18|19|20)\d{2}(?![\w/-])")
+# A year, a range ("1990-2000") and a decade ("1990s") are values.
+_VALUE_YEAR = re.compile(r"(?<![\w.,/])(?:18|19|20)\d{2}s?(?![\w/])")
 _MONTHS = (
     "Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?"
     "|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
@@ -166,7 +178,8 @@ _VALUE_DATE = re.compile(
 )
 # Codes that are not ``word:key`` ids: trial, ICD-like, dbSNP and DOI codes.
 _VALUE_CODE = re.compile(
-    r"\bNCT\d{8}\b|(?<![\w.])[A-TV-Z]\d{2}\.\d{1,4}\b|\brs\d{4,}\b|\b10\.\d{4,}/\S+"
+    r"\bNCT\d{8}\b|(?<![\w.])[A-Z]\d{2}\.\d{1,4}\b|\brs\d{4,}\b|\b10\.\d{4,}/\S+"
+    r"|\bR-[A-Z]{3}-\d+\b"
 )
 _QUOTED = re.compile(r"\"([^\"]*)\"|“([^”]*)”")
 _QUOTE_MIN_WORDS = 4
@@ -371,6 +384,17 @@ _TRAILING = " \t\r\n.,;:!?"
 def _normalize_statement(text: str) -> str:
     """``text`` case-folded, spaces collapsed, closing punctuation removed."""
     return " ".join(text.casefold().split()).rstrip(_TRAILING)
+
+
+def _merge_cites(entry: dict[str, Any], evidence: list[Evidence]) -> None:
+    """Add the items of ``evidence`` that the kept statement ``entry`` does not cite."""
+    for e in evidence:
+        if e.id in entry["cites"]:
+            continue
+        entry["cites"].append(e.id)
+        entry["provenance"].append({**e.provenance, "id": e.id})
+        entry["confidence_basis"].append(e.confidence_basis)
+        entry["evidence"].append({"id": e.id, "tool": e.source_tool, "text": e.text})
 
 
 def _cited(statement: Statement, store: EvidenceStore) -> tuple[list[Evidence], list[str]]:
@@ -618,6 +642,7 @@ def _background_problems(text: str, store: EvidenceStore, numbers: set[str]) -> 
         "citation in background" in problems
         or _VALUE_CODE.search(text)
         or _VALUE_UNIT.search(text)
+        or _VALUE_COUNT.search(text)
         or _VALUE_FREQUENCY.search(text)
         or _VALUE_YEAR.search(text)
         or _VALUE_DATE.search(text)
@@ -693,15 +718,16 @@ def finalize(
     kept: list[dict[str, Any]] = []
     removed: list[dict[str, Any]] = []
     repeated: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    kept_at: dict[str, int] = {}  # normalized text of a kept statement -> its place in kept
     for i, statement in enumerate(answer.statements, start=1):
         norm = _normalize_statement(statement.text)
-        if norm in seen:
+        evidence, _ = _cited(statement, store)
+        if norm in kept_at:
+            # A later copy of a kept statement: dropped; its valid new cites join the kept one.
             repeated.append({"index": i, "text": statement.text, "problems": [REPEATED]})
+            if i not in failing:
+                _merge_cites(kept[kept_at[norm]], evidence)
             continue
-        seen.add(norm)
-        if len(set(statement.cites)) < len(statement.cites):
-            repeated.append({"index": i, "text": statement.text, "problems": [REPEATED]})
         if i in failing:
             removed.append(
                 {
@@ -712,7 +738,9 @@ def finalize(
                 }
             )
             continue
-        evidence, _ = _cited(statement, store)
+        if len(set(statement.cites)) < len(statement.cites):
+            repeated.append({"index": i, "text": statement.text, "problems": [REPEATED]})
+        kept_at[norm] = len(kept)
         kept.append(
             {
                 "text": statement.text,

@@ -109,10 +109,16 @@ PROBLEM_LABELS: tuple[tuple[str, str], ...] = (
 
 
 def problem_labels(text: str) -> list[str]:
-    """The ``PROBLEM_LABELS`` labels of ``text``; a label whose part lies inside the part of
-    another match is dropped ("value in background" inside "tool value in background")."""
+    """The ``PROBLEM_LABELS`` labels of ``text``. A label whose part is found only inside
+    the part of a longer match is dropped ("value in background" is not a hit of
+    "tool value in background" alone, but it is when the text also holds it apart)."""
     hits = [(part, label) for part, label in PROBLEM_LABELS if part in text]
-    return [label for part, label in hits if not any(part != o and part in o for o, _ in hits)]
+
+    def inside(part: str) -> bool:
+        covered = sum(text.count(o) * o.count(part) for o, _ in hits if o != part and part in o)
+        return text.count(part) <= covered
+
+    return [label for part, label in hits if not inside(part)]
 
 
 # Tool names a retry event may keep in ``ask`` mode: ours and the framework's output tool.

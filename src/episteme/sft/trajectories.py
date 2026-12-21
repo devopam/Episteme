@@ -13,7 +13,8 @@ Rejection reasons, in the order they are checked:
 
 - ``too_close``: the question names a verification-set substance, or a descriptor UI of
   a verification entry of its kind (``too_close``). No request is sent.
-- ``status_limit``, ``status_error``: the run ended at a limit or with an error.
+- ``status_limit``, ``over_context``, ``status_error``: the run ended at a limit, with a
+  model request over the context size, or with an error.
 - ``statements_removed``: ``finalize`` removed statements and none is left.
 - ``gaps_missing``: ``finalize`` added a tool gap note the model left out (``gaps_added``
   without ``REMOVED_GAP``). The captured answer holds the model's answer without it, so it
@@ -102,6 +103,7 @@ STEPS: tuple[str, ...] = ("plan", "answer")
 REJECT_REASONS: tuple[str, ...] = (
     "too_close",
     "status_limit",
+    "over_context",
     "status_error",
     "statements_removed",
     "gaps_missing",
@@ -288,6 +290,8 @@ def _reject_reason(
 ) -> tuple[str, str] | None:
     if result.status == "limit":
         return "status_limit", "the run ended at a limit"
+    if result.status == "over_context":
+        return "over_context", "a model request was over the context size"
     final = result.final
     if result.status == "error" or final is None:
         return "status_error", "the run ended with an error"
