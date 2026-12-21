@@ -252,7 +252,7 @@ def onto_question_seeds(
     db: Any,
     per_system: dict[str, int],
     verification: list[dict],
-    seed: int,
+    seed: int | str,
     kinds: tuple[str, ...] = ONTO_TOOL_KINDS,
 ) -> list[dict]:
     """Seed rows ``{id, kind, topic, system, element_id}`` for the ontology
@@ -263,7 +263,9 @@ def onto_question_seeds(
     current release) the first ``per_system[system]`` current, non-obsolete terms by
     ``md5(element_id || seed)`` that pass the closeness filter: the element id is not an
     ``expected_elements`` id of ``verification`` and the label holds no ``find_text`` of
-    it as a whole word. The filter runs in Python on the ordered rows. ``kinds`` are
+    it as a whole word. The filter runs in Python on the ordered rows; the count of seeds
+    it dropped, per system and reason, is logged (warning level, so it reaches stderr).
+    ``kinds`` are
     cycled over the rows of a system in order, so each kind gets a near equal share.
     ``db`` is a psycopg connection."""
     elements = verification_elements(verification)
@@ -284,15 +286,27 @@ def onto_question_seeds(
             else (_ONTO_SEED_SQL, (system, str(seed)))
         )
         picked: list[tuple[str, str]] = []
+        by_element = by_text = 0
         with db.cursor() as cur:
             cur.execute(sql, params)
             while len(picked) < want and (batch := cur.fetchmany(_SEED_FETCH)):
                 for element_id, label in batch:
-                    if str(element_id).upper() in elements or names_substance(label, texts):
+                    if str(element_id).upper() in elements:
+                        by_element += 1
+                        continue
+                    if names_substance(label, texts):
+                        by_text += 1
                         continue
                     picked.append((element_id, label))
                     if len(picked) == want:
                         break
+        log.warning(
+            "onto seeds %s: %d by find_text and %d by expected element filtered (%d kept)",
+            system,
+            by_text,
+            by_element,
+            len(picked),
+        )
         for i, (element_id, label) in enumerate(picked):
             kind = kinds[i % len(kinds)]
             rows.append(
@@ -304,6 +318,46 @@ def onto_question_seeds(
                     "element_id": element_id,
                 }
             )
+    return rows
+
+
+def split_counts(total: int, weights: dict[str, int]) -> dict[str, int]:
+    """``total`` split over the keys of ``weights`` in proportion to them (largest
+    remainder; the parts sum to ``total``). A zero weight gets 0."""
+    if (
+        total < 0
+        or not weights
+        or any(w < 0 for w in weights.values())
+        or not any(weights.values())
+    ):
+        raise ValueError("split_counts needs a total of 0 or more and positive weights")
+    whole = sum(weights.values())
+    exact = {k: total * w / whole for k, w in weights.items()}
+    out = {k: int(v) for k, v in exact.items()}
+    for k in sorted(exact, key=lambda k: (exact[k] - out[k], k), reverse=True)[
+        : total - sum(out.values())
+    ]:
+        out[k] += 1
+    return out
+
+
+def onto_seed_rows_for_counts(
+    db: Any,
+    kind_counts: dict[str, int],
+    system_weights: dict[str, int],
+    verification: list[dict],
+    seed: int,
+) -> list[dict]:
+    """Ontology seed rows with ``kind_counts[kind]`` rows of each kind (``both``,
+    ``db_only``, ``no_answer_db``, ``model_only``), each count split over the systems by
+    ``system_weights`` and drawn with its own seed salt (``<seed>:<kind>``)."""
+    rows: list[dict] = []
+    for kind in sorted(kind_counts):
+        count = int(kind_counts[kind])
+        if count <= 0:
+            continue
+        per_system = split_counts(count, system_weights)
+        rows += onto_question_seeds(db, per_system, verification, f"{seed}:{kind}", kinds=(kind,))
     return rows
 
 

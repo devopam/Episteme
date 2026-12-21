@@ -206,6 +206,15 @@ def test_no_answer_db_run_keeps_a_gap_answer(tmp_path):
     turns = _term_turns(answer=answer)
     out = _capture(tmp_path, _q("no_answer_db"), turns, [_term("hpo", "unknown (open_metadata)")])
     assert out["kept"] == 1
+    # Contrast: the same answer with a term licence that is refused for its system is dropped
+    # (the term licence was not checked before round 2).
+    bad = _capture(
+        tmp_path / "bad",
+        _q("no_answer_db"),
+        _term_turns(answer=answer),
+        [_term("mondo", "unknown (open_metadata)")],
+    )
+    assert bad["kept"] == 0 and bad["rejected"]["licence"] == 1
 
 
 # -- closeness ---------------------------------------------------------------------------
@@ -308,7 +317,12 @@ def test_round2_plan_loads_and_targets_meet_the_share_rules():
     plan = load_round2()
     t = plan["assemble"]["targets"]
     assert "tool_use" not in plan["assemble"]["from_round_1"]
-    assert set(plan["assemble"]["from_round_1"]) == {"grounded_qa", "background", "medquad"}
+    assert set(plan["assemble"]["from_round_1"]) == {
+        "grounded_qa",
+        "background",
+        "medquad",
+        "abstain",
+    }
     records = {k: v for k, v in t.items()}
     records["tool_use"] = 2 * t["tool_use"]  # plan and answer record per question
     total = sum(records.values())
@@ -368,3 +382,21 @@ def test_assemble_enforces_the_round2_shares(tmp_path):
             seed=1,
             **shares,
         )
+
+
+def test_onto_seeds_log_the_filtered_counts_per_system(caplog):
+    db = FakeDb(
+        {
+            "hpo": [
+                ("HP:0000252", "Microcephaly"),
+                ("HP:0000253", "Severe Microcephaly"),
+                ("HP:0001250", "Seizure"),
+            ],
+            "go": [("GO:0000001", "mitochondrion inheritance")],
+        }
+    )
+    with caplog.at_level("INFO", logger="episteme.sft.trajectories"):
+        onto_question_seeds(db, {"hpo": 2, "go": 1}, R2_VERIFICATION, seed=7)
+    text = caplog.text
+    assert "hpo" in text and "1 by find_text" in text and "1 by expected element" in text
+    assert "go" in text and "0 by find_text" in text

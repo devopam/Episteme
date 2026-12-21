@@ -101,10 +101,13 @@ PROMPTS: dict[str, str] = {
         ' words. For "both", ask what the topic means and for its term in the system. For'
         ' "no_answer_db", ask for the term of an invented concept built from the topic that'
         ' no ontology holds. For "model_only", ask a general-knowledge question about the'
-        ' topic that needs no lookup. For "no_answer_model", ask for a specific fact about'
-        " the topic that no model can know, such as an invented study result. "
-        + _JSON_ONLY
-        + ' Keys: "question"'
+        " topic that needs no lookup and no exact value (no code, dose, count or date). For"
+        ' "no_answer_model" the topic is a code or term of a source that was left out of'
+        ' training on purpose and that no tool reaches ("source": loinc, edqm), or an event'
+        ' after the training cut-off ("source": after_cutoff): ask a question in the medical'
+        " domain that only that source or event can answer, for example what a LOINC code"
+        " stands for, the EDQM standard term of a dose form, or what a guideline of the"
+        " event says. Do not copy the examples. " + _JSON_ONLY + ' Keys: "question"'
         " (string)."
     ),
 }
@@ -341,6 +344,8 @@ def build_messages(kind: str, row: dict) -> list[dict]:
         user = {"kind": row["kind"], "topic": row["topic"]}
         if row.get("system"):
             user["system"] = row["system"]
+        if row.get("source"):
+            user["source"] = row["source"]
     elif kind == "tool_draft":
         user = {
             "task": row["task"],

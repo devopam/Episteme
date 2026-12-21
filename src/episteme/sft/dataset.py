@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import random
 import re
 from collections.abc import Callable
@@ -325,6 +326,36 @@ def _cpt_count(train: list[dict], share: float, cpt_tokens: int | None) -> int:
     return max(0, min(count, len(train)))
 
 
+def estimate_train_tokens(
+    records: list[dict], *, epochs: int, max_seq_len: int, tokens_per_word: float
+) -> dict[str, Any]:
+    """The training tokens of ``records`` (a train split): whitespace words of each record
+    (``_tokens``) times ``tokens_per_word``, each record capped at ``max_seq_len`` (a longer
+    record is cut or dropped by the trainer; ``records_over_max_seq_len`` counts them).
+    ``tokens_per_epoch`` times ``epochs`` is ``tokens_total``, for a comparison with the
+    ``max_hours`` of the run config and the measured tokens per hour. An estimate: the
+    word count is not the tokenizer's, so ``tokens_per_word`` is a setting of the plan."""
+    words = per_epoch = over = 0
+    for rec in records:
+        n = _tokens(rec)
+        words += n
+        tokens = math.ceil(n * tokens_per_word)
+        if tokens > max_seq_len:
+            over += 1
+            tokens = max_seq_len
+        per_epoch += tokens
+    return {
+        "records": len(records),
+        "words": words,
+        "tokens_per_word": tokens_per_word,
+        "epochs": epochs,
+        "max_seq_len": max_seq_len,
+        "records_over_max_seq_len": over,
+        "tokens_per_epoch": per_epoch,
+        "tokens_total": per_epoch * epochs,
+    }
+
+
 def _check_shares(
     counts: dict[str, int], min_share: dict[str, float], max_share: dict[str, float]
 ) -> None:
@@ -352,6 +383,7 @@ def assemble(
     cpt_tokens: int | None = None,
     min_share: dict[str, float] | None = None,
     max_share: dict[str, float] | None = None,
+    train_estimate: dict[str, Any] | None = None,
 ) -> dict:
     """Assemble one training round from training records (``{kind: path}``).
 
@@ -366,7 +398,9 @@ def assemble(
     the records of the ``train`` split (a ``tool_use`` row has two records).
     Raises ``ValueError`` before writing anything for a kind without a target, a record
     of another kind or without a row, a record from ``EVAL_ONLY_SOURCES``, or a share
-    outside its bound."""
+    outside its bound. ``train_estimate`` (``epochs``, ``max_seq_len``, ``tokens_per_word``)
+    adds ``estimate_train_tokens`` of the train split to the manifest (``train_tokens``) and
+    to the result."""
     no_target = sorted(set(inputs) - set(targets))
     if no_target:
         raise ValueError(f"no target for kinds {no_target}")
@@ -433,12 +467,18 @@ def assemble(
         "token_count": "whitespace words of message texts and tool-call arguments",
         "eval_only_sources": list(EVAL_ONLY_SOURCES),
     }
+    extra: dict[str, Any] = {"shortfall": shortfall}
+    result: dict[str, Any] = {"counts": counts, "shortfall": shortfall}
+    if train_estimate is not None:
+        extra["train_tokens"] = result["train_tokens"] = estimate_train_tokens(
+            train, **train_estimate
+        )
     digest = write_manifest(
         out_dir / "manifest.json",
         "round",
         inputs=manifest_inputs,
         counts=counts,
         config=config,
-        extra={"shortfall": shortfall},
+        extra=extra,
     )
-    return {"counts": counts, "shortfall": shortfall, "config_hash": digest}
+    return {**result, "config_hash": digest}

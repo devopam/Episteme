@@ -1,18 +1,24 @@
 {
   "round": 2,
   "verification_file": "tests/reference/data/qa_verification_r2.json",
-  "onto_questions": {
-    "per_system": {
-      "mondo": 800,
-      "hpo": 800,
-      "go": 500,
-      "reactome": 300,
-      "mesh": 800
-    },
-    "kinds": ["both", "db_only", "no_answer_db"]
+  "teacher_budget_usd": 55,
+  "teacher_usd_per_m_tokens": 0.54,
+  "budget_tokens": 100000000,
+  "pilot": {"per_kind": 50},
+  "questions": {
+    "both": 1100,
+    "db_only": 900,
+    "no_answer_db": 600,
+    "model_only": 600,
+    "no_answer_model": 450,
+    "drug_fact": 900,
+    "literature": 750
   },
+  "onto_systems": {"mondo": 3, "hpo": 3, "go": 2, "reactome": 1, "mesh": 3},
+  "no_answer_model_sources": {"loinc": 3, "edqm": 2, "after_cutoff": 2},
+  "train_estimate": {"tokens_per_word": 1.4},
   "assemble": {
-    "from_round_1": ["grounded_qa", "background", "medquad"],
+    "from_round_1": ["grounded_qa", "background", "medquad", "abstain"],
     "targets": {
       "medquad": 2000,
       "grounded_qa": 3000,
