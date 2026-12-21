@@ -65,6 +65,11 @@ CREATE INDEX IF NOT EXISTS onto_term_vec_revision_idx
 -- Part 2: functions (Task 5 appends here, before COMMIT).
 -- ---------------------------------------------------------------------------
 
+-- The release guard of find_terms reads min and max of release per system.
+CREATE INDEX IF NOT EXISTS onto_term_system_release_idx ON episteme.onto_term (system, release);
+CREATE INDEX IF NOT EXISTS onto_term_vec_system_release_idx
+    ON episteme.onto_term_vec (system, release);
+
 -- Seed value equals config.API_RESULT_LIMITS["terms"] (a test compares them).
 INSERT INTO episteme_api_internal.result_limit (family, default_limit, max_limit)
 VALUES ('terms', 10, 50)
@@ -153,6 +158,14 @@ DECLARE
     v_rev_min text;
     v_rev_max text;
     v_old_ef  text;
+    v_old_it  text;
+    v_osys    text[];
+    v_mesh    boolean := false;
+    v_s       text;
+    v_vmin    text;
+    v_vmax    text;
+    v_tmin    text;
+    v_tmax    text;
     r         episteme_api_internal.onto_row;
 BEGIN
     IF p_systems IS NULL THEN
@@ -215,7 +228,10 @@ BEGIN
           INTO v_rows
           FROM pg_catalog.unnest(v_rows) AS x;
         v_n_exact := pg_catalog.cardinality(v_rows);
-        v_multi := v_n_exact > 1;
+        -- Ambiguity is inside one vocabulary: the same text on two elements of one system.
+        -- The same label in two systems (MeSH and MONDO) is a normal cross-mapping.
+        v_multi := EXISTS (SELECT 1 FROM pg_catalog.unnest(v_rows) AS x
+                            GROUP BY x.system HAVING pg_catalog.count(*) > 1);
     END IF;
 
     -- Exact rows, at most the limit, then the note about several elements.
@@ -278,10 +294,66 @@ BEGIN
         END IF;
     END IF;
 
+    -- Release guard, per system: vectors from another release than the terms are stale
+    -- (an element may be gone from the terms). That system is not searched by vector; the
+    -- other systems are. One note per skipped system.
+    v_osys := '{}';
+    FOREACH v_s IN ARRAY v_sys LOOP
+        CONTINUE WHEN v_s = 'mesh';
+        SELECT pg_catalog.min(v.release), pg_catalog.max(v.release) INTO v_vmin, v_vmax
+          FROM episteme.onto_term_vec v WHERE v.system = v_s;
+        CONTINUE WHEN v_vmin IS NULL;
+        SELECT pg_catalog.min(t.release), pg_catalog.max(t.release) INTO v_tmin, v_tmax
+          FROM episteme.onto_term t WHERE t.system = v_s;
+        IF v_vmin <> v_vmax OR v_tmin IS DISTINCT FROM v_tmax
+           OR v_tmin IS DISTINCT FROM v_vmin THEN
+            r := NULL;
+            r.kind := 'note';
+            r.note := pg_catalog.format(
+                'vectors of %s are from %s, terms are from %s; run the ontology embed', v_s,
+                CASE WHEN v_vmin = v_vmax THEN v_vmin ELSE v_vmin || ', ' || v_vmax END,
+                CASE WHEN v_tmin IS NULL THEN 'none'
+                     WHEN v_tmin = v_tmax THEN v_tmin
+                     ELSE v_tmin || ', ' || v_tmax END);
+            RETURN NEXT r;
+        ELSE
+            v_osys := v_osys || v_s;
+        END IF;
+    END LOOP;
+    IF 'mesh' = ANY (v_sys) THEN
+        SELECT pg_catalog.min(v.mesh_release), pg_catalog.max(v.mesh_release)
+          INTO v_vmin, v_vmax FROM episteme.mesh_term_vec v;
+        IF v_vmin IS NOT NULL THEN
+            SELECT pg_catalog.min(t.mesh_release), pg_catalog.max(t.mesh_release)
+              INTO v_tmin, v_tmax FROM episteme.mesh_term t;
+            IF v_vmin <> v_vmax OR v_tmin IS DISTINCT FROM v_tmax
+               OR v_tmin IS DISTINCT FROM v_vmin THEN
+                r := NULL;
+                r.kind := 'note';
+                r.note := pg_catalog.format(
+                    'vocabulary vectors are from MeSH %s, terms are from MeSH %s; run mesh embed',
+                    CASE WHEN v_vmin = v_vmax THEN v_vmin ELSE v_vmin || ', ' || v_vmax END,
+                    CASE WHEN v_tmin IS NULL THEN 'none'
+                         WHEN v_tmin = v_tmax THEN v_tmin
+                         ELSE v_tmin || ', ' || v_tmax END);
+                RETURN NEXT r;
+            ELSE
+                v_mesh := true;
+            END IF;
+        END IF;
+    END IF;
+    IF pg_catalog.cardinality(v_osys) = 0 AND NOT v_mesh THEN
+        RETURN;
+    END IF;
+
+    -- ef_search is at most 1000 (pgvector). Iterative scan: the system filter is applied
+    -- after the index scan, so a narrow system must not return nothing (set back below).
     v_old_ef := pg_catalog.current_setting('hnsw.ef_search', true);
+    v_old_it := pg_catalog.current_setting('hnsw.iterative_scan', true);
     PERFORM pg_catalog.set_config('hnsw.ef_search',
-        GREATEST(episteme_api_internal.limit_for('suggest_ef_search'), 4 * v_limit)::text,
-        true);
+        LEAST(1000, GREATEST(episteme_api_internal.limit_for('suggest_ef_search'),
+                             4 * v_limit))::text, true);
+    PERFORM pg_catalog.set_config('hnsw.iterative_scan', 'relaxed_order', true);
     RETURN QUERY
     SELECT u.* FROM (
     SELECT 'term'::text AS kind, b.element_id, b.system, b.label, b.text, 'vector'::text AS m,
@@ -292,12 +364,13 @@ BEGIN
               FROM (SELECT v.system, v.element_id, v.text, v.release,
                            (-(v.embedding OPERATOR(public.<#>) p_vector))::real AS score
                       FROM episteme.onto_term_vec v
-                     WHERE v.system = ANY (v_sys)
+                     WHERE v.system = ANY (v_osys)
                      ORDER BY v.embedding OPERATOR(public.<#>) p_vector
                      LIMIT 4 * v_limit) h
-              LEFT JOIN LATERAL (
+              JOIN LATERAL (
                    SELECT t.label, t.source_file FROM episteme.onto_term t
                     WHERE t.system = h.system AND t.element_id = h.element_id
+                      AND NOT t.is_obsolete
                     ORDER BY t.text COLLATE "C"
                     LIMIT 1) l ON true
              WHERE NOT EXISTS (SELECT 1 FROM episteme.onto_term o
@@ -316,18 +389,18 @@ BEGIN
               FROM (SELECT v.descriptor_ui, v.text, v.mesh_release,
                            (-(v.embedding OPERATOR(public.<#>) p_vector))::real AS score
                       FROM episteme.mesh_term_vec v
-                     WHERE 'mesh' = ANY (v_sys)
+                     WHERE v_mesh
                      ORDER BY v.embedding OPERATOR(public.<#>) p_vector
                      LIMIT 4 * v_limit) h
              WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(v_rows) AS x
                                 WHERE x.system = 'mesh' AND x.element_id = h.descriptor_ui)
              ORDER BY h.descriptor_ui COLLATE "C", h.score DESC, h.text COLLATE "C") b
-      LEFT JOIN LATERAL (
+      JOIN LATERAL (
            SELECT t.term FROM episteme.mesh_term t
             WHERE t.descriptor_ui = b.element_id AND t.term_kind = 'name'
             ORDER BY t.term COLLATE "C"
             LIMIT 1) nm ON true
-      LEFT JOIN LATERAL (
+      JOIN LATERAL (
            SELECT t.source_file FROM episteme.mesh_term t
             WHERE t.descriptor_ui = b.element_id
             ORDER BY t.source_file COLLATE "C"
@@ -339,14 +412,15 @@ BEGIN
     IF v_old_ef IS NOT NULL THEN
         PERFORM pg_catalog.set_config('hnsw.ef_search', v_old_ef, true);
     END IF;
+    PERFORM pg_catalog.set_config('hnsw.iterative_scan', coalesce(v_old_it, 'off'), true);
 END
 $$;
 
 -- Public wrapper rule, ontology rows: the cap_terms rule (p_limit, default and maximum of
--- family 'terms'); the
--- internal call asks for one row more, so a longer result gives the note 'truncated:
--- <kept> of more than <kept>'. Notes are never counted or dropped.
--- The first draft had no p_limit: drop that 4-argument shape (a new argument is a new overload).
+-- family 'terms'); the internal call asks for one row more, so a longer result gives the
+-- note 'truncated: <kept> of more than <kept>'. Notes are never counted or dropped.
+-- A p_limit of 0 or less returns no rows.
+-- This removes a pre-release overload without p_limit (a new argument is a new overload).
 DROP FUNCTION IF EXISTS episteme_api.find_terms(text, public.halfvec, text, text[]);
 
 CREATE OR REPLACE FUNCTION episteme_api.find_terms(
@@ -365,6 +439,9 @@ DECLARE
     v_more  boolean := false;
     r       episteme_api_internal.onto_row;
 BEGIN
+    IF v_limit <= 0 THEN
+        RETURN;
+    END IF;
     FOR r IN SELECT * FROM episteme_api_internal.find_terms(
                  p_text, p_vector, p_model_revision, p_systems, v_limit + 1)
     LOOP

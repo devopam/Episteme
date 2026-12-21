@@ -302,3 +302,61 @@ def test_limit_seed_matches_config(ref_db):
             "WHERE family = 'terms'"
         )
         assert cur.fetchone() == config.API_RESULT_LIMITS["terms"] == (10, 50)
+
+
+def test_cross_system_same_label_gives_no_note(ref_db):
+    # Hepatomegaly is a MeSH name and an HPO label: a normal cross-mapping, no note.
+    _seed(ref_db)
+    rows = _find(ref_db, "Hepatomegaly", None)
+    assert [(r[1], r[2]) for r in _terms(rows)] == [("D006529", "mesh"), ("HP:1", "hpo")]
+    assert _notes(rows) == []
+
+
+def test_stale_vectors_are_skipped_per_system_with_a_note(ref_db):
+    _seed(ref_db)
+    with ref_db.cursor() as cur:
+        cur.execute("UPDATE episteme.onto_term_vec SET release = 'rel-0' WHERE system = 'go'")
+        cur.execute("UPDATE episteme.mesh_term_vec SET mesh_release = '2025'")
+    rows = _find(ref_db, "x", _Q)
+    assert sorted(_notes(rows)) == [
+        "vectors of go are from rel-0, terms are from rel-1; run the ontology embed",
+        "vocabulary vectors are from MeSH 2025, terms are from MeSH 2026; run mesh embed",
+    ]
+    # The systems with current vectors are still searched.
+    assert [r[1] for r in _terms(rows)] == ["MONDO:1", "HP:1"]
+
+
+def test_vector_of_a_removed_element_never_returns(ref_db):
+    _seed(ref_db)
+    with ref_db.cursor() as cur:
+        # MONDO:1 is gone from the terms of the same release; its vector stays.
+        cur.execute("DELETE FROM episteme.onto_term WHERE element_id = 'MONDO:1'")
+    rows = _find(ref_db, "x", _Q, ["mondo", "go"])
+    assert [r[1] for r in _terms(rows)] == ["GO:1"]
+
+
+def test_narrow_system_filter_still_finds_vectors(ref_db):
+    # 60 mondo vectors are closer to the query than the one reactome vector; ef_search is
+    # small. Without the iterative scan the reactome filter could return nothing. (On a
+    # table this small the planner may not use the index: the test pins the result only.)
+    extra = [(f"MONDO:X{i}", "mondo", f"x{i}", _vec(0.9)) for i in range(60)]
+    _seed(
+        ref_db, onto_vecs=[*_ONTO_VECS, *extra, ("R-HSA-1", "reactome", "Liver pathway", _vec(0.1))]
+    )
+    with ref_db.cursor() as cur:
+        cur.execute(
+            "UPDATE episteme_api_internal.result_limit SET default_limit = 10, max_limit = 10 "
+            "WHERE family = 'suggest_ef_search'"
+        )
+    rows = _find(ref_db, "x", _Q, ["reactome"])
+    assert [(r[1], r[2], r[5]) for r in _terms(rows)] == [("R-HSA-1", "reactome", "vector")]
+
+
+def test_public_limit_zero_returns_nothing(ref_db):
+    _seed(ref_db)
+    with ref_db.cursor() as cur:
+        cur.execute(
+            "SELECT count(*) FROM episteme_api.find_terms(%s, %s::public.halfvec, %s, NULL, 0)",
+            ("x", _Q, _REV),
+        )
+        assert cur.fetchone() == (0,)
