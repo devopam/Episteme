@@ -2229,10 +2229,11 @@ Where each step runs:
 
 | Steps | Where | Database |
 |---|---|---|
-| 1 to 5 | laptop | `episteme_test`, then `episteme` |
-| 6 to 10 | laptop | `episteme`, read-only |
+| 1 to 4 | laptop | `episteme_test`, then `episteme` |
+| 5 to 10 | laptop | `episteme`, read-only (step 5 only checks the set) |
 | 11 | RunPod pod (A100 80 GB) | none |
-| 12 to 16 | evaluation pod and laptop | `episteme`, read-only (steps 13 and 15) |
+| 12 to 14, 16 | evaluation pod and laptop | `episteme`, read-only (step 13) |
+| 15 | laptop | none (reads result files) |
 | 17 to 19 | laptop | none |
 
 One heavy job at a time on the laptop (section 4.8). The accounts, the credentials and the Hub rules of sections 6.5.1 and 6.5.2 apply. The Hub repositories of round 2 are private: `episteme-sft-r2-data` (dataset), `episteme-qwen3-4b-r2` and `episteme-qwen3-1.7b-r2` (models). Set `EPISTEME_RAW_ROOT=D:/episteme/01_raw`. Use the round folder `D:/episteme/sft_r2` and keep run logs in `D:/episteme/_runlogs/sft-r2/`.
@@ -2247,6 +2248,7 @@ One heavy job at a time on the laptop (section 4.8). The accounts, the credentia
 | Evaluation pods | 10 to 15 |
 | Contingency | about 15 |
 
+- The item ranges are not additive: the cap is USD 120 all in.
 - The USD 120 include the RunPod balance that carries over from round 1 (USD 34.17 on 2026-12-21).
 - Spend no money at the Hub: no recurring plan. Prune old uploads (section 6.5.2).
 - Before the first teacher run, do OWNER GATE 2 (step 7). Before any spend above the cap, stop and ask the owner.
@@ -2303,7 +2305,7 @@ uv run python -m episteme.harness.qa tune-terms --set tests/reference/data/qa_ve
 
 The command prints the chosen pair, the best pairs and the outcome of each entry. It changes nothing. When several pairs tie, take the midpoint of the winning plateau, not its edge (ruling R9). Write the pair into the settings defaults (`config.py`) or into the `.env` keys. Then run `sync` again (step 1). The score rows of the verify set are the entries without `tune`: they are not used for the thresholds.
 
-**5. Build the verify set and run the baseline.** The set `tests/reference/data/qa_verification_r2.json` has five kinds: `both`, `model_only`, `db_only`, `no_answer_model`, `no_answer_db` (spec 7.1). The owner approves the fixed set (OWNER GATE 1). Do not change the set after the approval. Check each `no_answer_db` question against the database: no element may be above the thresholds. Then run the base models on it (steps 12 to 14 of round 1 apply: pod, tunnel, harness keys) and keep the result as the baseline that round 2 must beat.
+**5. Build the verify set and run the baseline.** The set `tests/reference/data/qa_verification_r2.json` has five kinds: `both`, `model_only`, `db_only`, `no_answer_model`, `no_answer_db` (spec 7.1). The owner approves the fixed set (OWNER GATE 1). Do not change the set after the approval. Check each `no_answer_db` question against the database: no element may be above the thresholds. Do not run the base models here: this needs a paid pod and a paid judge call before OWNER GATE 2. The baseline is the base-model run of step 13, which runs all four models with `--judge`.
 
 **6. OWNER GATE 1: done.** The owner approved the verify set before the teacher capture. Do not start step 7 without this approval.
 
@@ -2352,9 +2354,9 @@ capture_trajectories(
 )
 ```
 
-   The capture keeps a run only when its plan names at most 3 tools. It drops a run that fails a harness check, a run with a repeated statement, and a run that fails the licence check (each system by its licence; section 6.6.2 step 2). Use a new folder for each run. A re-run skips each question that has a `paid` line in the folder.
+   The capture keeps a run only when its plan names at most 3 tools. It drops a run that fails a harness check, a run with a repeated statement, and a run that fails the licence check (section 6.5 step 5; `_licence_allowed` and `_term_allowed` in `src/episteme/sft/trajectories.py`). Use a new folder for each run. A re-run skips each question that has a `paid` line in the folder.
 
-**9. Cost check, then the full capture.** After the pilot, read `requests.jsonl` and `examples.jsonl` of the pilot folder. For each question kind, count the paid runs (`event` `paid`, field `question_kind`), the kept runs (`outcome` `kept`) and the mean `tokens` of a paid run. Write the result as JSON (`{"both": {"runs": 50, "kept": <n>, "mean_tokens": <n>}, ...}` for all seven kinds) and size the capture:
+**9. Cost check, then the full capture.** After the pilot, read `requests.jsonl` and `examples.jsonl` of the pilot folder. For each question kind, count the paid runs (`event` `paid`, field `question_kind`) and the mean `tokens` of a paid run. The `outcome` lines have no `question_kind`: join each `outcome` line to its `paid` line on `id`, then count the kept runs (`outcome` `kept`) per kind. Write the result as JSON (`{"both": {"runs": 50, "kept": <n>, "mean_tokens": <n>}, ...}` for all seven kinds) and size the capture:
 
 ```bash
 uv run python -m episteme.sft.round2 size --pilot-results D:/episteme/sft_r2/pilot/results.json
