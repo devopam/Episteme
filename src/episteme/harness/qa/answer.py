@@ -107,6 +107,67 @@ _UNIT_DIGIT = re.compile(
 _N_DIGIT = re.compile(r"\bn\s*=\s*(\d)(?![\d.])", re.IGNORECASE)
 _HAY_DIGIT = re.compile(r"(?<![\d.])\d(?!\d|\.\d)")
 _INTEGER = re.compile(r"(?<![\w.])(?:\d{1,3}(?:,\d{3})+|\d{2,})(?!\w|\.\d)")
+# Dose and unit words. A number that one of these follows is an exact value, also in
+# ``background`` (a bare number such as "type 2" or "chromosome 21" is not).
+DOSE_UNITS: tuple[str, ...] = (
+    "mg",
+    "mcg",
+    "µg",
+    "μg",
+    "ug",
+    "ng",
+    "pg",
+    "g",
+    "kg",
+    "ml",
+    "mL",
+    "dl",
+    "dL",
+    "l",
+    "L",
+    "iu",
+    "IU",
+    "units?",
+    "u",
+    "U",
+    "meq",
+    "mEq",
+    "mmol",
+    "µmol",
+    "μmol",
+    "mol",
+    "mmhg",
+    "mmHg",
+    "percent",
+    "per cent",
+    "%",
+    "mg/kg",
+    "tablets?",
+    "capsules?",
+    "doses?",
+    "puffs?",
+)
+_UNIT_PART = "|".join(u if "?" in u else re.escape(u) for u in DOSE_UNITS)
+_VALUE_UNIT = re.compile(rf"(?<![\w.,])\d+(?:[.,]\d+)*\s?(?:{_UNIT_PART})(?![A-Za-z])")
+_VALUE_FREQUENCY = re.compile(
+    r"(?<![\w.,])\d+\s?(?:x|times)?\s?(?:per day|a day|/day|daily|per week|a week|weekly"
+    r"|per hour|hourly)\b",
+    re.IGNORECASE,
+)
+_VALUE_YEAR = re.compile(r"(?<![\w.,/-])(?:18|19|20)\d{2}(?![\w/-])")
+_MONTHS = (
+    "Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?"
+    "|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
+)
+_VALUE_DATE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
+    rf"|\b(?:{_MONTHS})\.?\s+\d{{1,2}}(?:st|nd|rd|th)?\b"
+    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:{_MONTHS})\b"
+)
+# Codes that are not ``word:key`` ids: trial, ICD-like, dbSNP and DOI codes.
+_VALUE_CODE = re.compile(
+    r"\bNCT\d{8}\b|(?<![\w.])[A-TV-Z]\d{2}\.\d{1,4}\b|\brs\d{4,}\b|\b10\.\d{4,}/\S+"
+)
 _QUOTED = re.compile(r"\"([^\"]*)\"|“([^”]*)”")
 _QUOTE_MIN_WORDS = 4
 _NEGATION = re.compile(r"\b(?:no|not|nor|without|never|none|cannot)\b|n't\b")
@@ -132,8 +193,9 @@ _EXCERPT_CHARS = 40
 _KEEP = frozenset({"bias", "lens", "atlas", "alias", "pancreas", "canvas"})
 
 
-def parse_cites(raw: list[str]) -> list[str]:
-    """The evidence ids of ``raw``, one by one, each once, in order.
+def parse_cites(raw: list[str], *, keep_repeats: bool = False) -> list[str]:
+    """The evidence ids of ``raw``, one by one, each once, in order (with ``keep_repeats``,
+    each as often as written, so ``finalize`` can report a repeat).
 
     One entry may hold several ids (``"[pmcid:A, pmcid:B]"``, ``"pmcid:A pmcid:B"``). It
     is split at each comma or semicolon that an id prefix (``word:``) or a bare ``PMC<n>``
@@ -152,7 +214,7 @@ def parse_cites(raw: list[str]) -> list[str]:
                 token = f"{m.group(1).lower()}:{m.group(2).strip()}"
             elif _BARE_PMC.match(token):
                 token = f"pmcid:{token.upper()}"
-            if token not in out:
+            if keep_repeats or token not in out:
                 out.append(token)
     return out
 
@@ -167,7 +229,7 @@ class Statement(BaseModel):
         if isinstance(value, str):
             value = [value]
         if isinstance(value, list) and all(isinstance(v, str) for v in value):
-            return parse_cites(value)
+            return parse_cites(value, keep_repeats=True)
         return value
 
 
@@ -202,6 +264,10 @@ class FinalAnswer:
     gaps_removed: list[dict[str, Any]] = field(default_factory=list)
     background: list[str] = field(default_factory=list)
     background_removed: list[dict[str, Any]] = field(default_factory=list)
+    # Findings ``repeated``: a statement whose normalized text equals an earlier one
+    # (dropped) and a citation id written twice in one statement (reduced to one). Each
+    # holds ``index`` (1-based statement), ``text`` and ``problems``.
+    repeated: list[dict[str, Any]] = field(default_factory=list)
 
     def model_gaps(self) -> list[str]:
         """The gaps the model wrote and that ``finalize`` kept."""
@@ -296,6 +362,15 @@ def _resolve(eid: str, store: EvidenceStore) -> Evidence | None:
     folded = eid.lower()
     matches = [i for i in store.ids() if i.lower() == folded]
     return store.get(matches[0]) if len(matches) == 1 else None
+
+
+REPEATED = "repeated"
+_TRAILING = " \t\r\n.,;:!?"
+
+
+def _normalize_statement(text: str) -> str:
+    """``text`` case-folded, spaces collapsed, closing punctuation removed."""
+    return " ".join(text.casefold().split()).rstrip(_TRAILING)
 
 
 def _cited(statement: Statement, store: EvidenceStore) -> tuple[list[Evidence], list[str]]:
@@ -539,6 +614,16 @@ def _background_problems(text: str, store: EvidenceStore, numbers: set[str]) -> 
     written = {n.replace(",", "") for n in _INTEGER.findall(text)} | set(_DECIMAL.findall(text))
     if written & numbers:
         problems.append("tool value in background")
+    if (
+        "citation in background" in problems
+        or _VALUE_CODE.search(text)
+        or _VALUE_UNIT.search(text)
+        or _VALUE_FREQUENCY.search(text)
+        or _VALUE_YEAR.search(text)
+        or _VALUE_DATE.search(text)
+        or _DECIMAL.search(text)
+    ):
+        problems.append("value in background")
     return problems
 
 
@@ -607,7 +692,16 @@ def finalize(
     }
     kept: list[dict[str, Any]] = []
     removed: list[dict[str, Any]] = []
+    repeated: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for i, statement in enumerate(answer.statements, start=1):
+        norm = _normalize_statement(statement.text)
+        if norm in seen:
+            repeated.append({"index": i, "text": statement.text, "problems": [REPEATED]})
+            continue
+        seen.add(norm)
+        if len(set(statement.cites)) < len(statement.cites):
+            repeated.append({"index": i, "text": statement.text, "problems": [REPEATED]})
         if i in failing:
             removed.append(
                 {
@@ -653,6 +747,7 @@ def finalize(
         gaps_removed=gaps_removed,
         background=background,
         background_removed=background_removed,
+        repeated=repeated,
     )
     final.text = render(final)
     return final

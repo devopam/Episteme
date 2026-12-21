@@ -44,11 +44,13 @@ from typing import Any
 
 from episteme.harness.qa.answer import STATING_FIELDS, _flat_values, gap_covered
 from episteme.harness.qa.evidence import is_gap
-from episteme.harness.qa.run import PROBLEM_LABELS, RunResult
+from episteme.harness.qa.run import RunResult, problem_labels
 
 SEARCH_TOOLS = ("search_passages", "literature_by_terms")
 # Labels of PROBLEM_LABELS (the answer check's problem texts) per score.
-INVENTED_LABELS = frozenset({"unknown id", "value not stated", "id not cited"})
+INVENTED_LABELS = frozenset(
+    {"unknown id", "value not stated", "id not cited", "value in background"}
+)
 UNSUPPORTED_LABELS = frozenset({"not supported", "too short", "negation"})
 # Stage-close targets (spec 6.3), as fractions so a boundary is exact.
 SHARE_TARGET = Fraction(9, 10)
@@ -68,7 +70,7 @@ def _norm(text: Any) -> str:
 
 
 def _labels(problem: str) -> set[str]:
-    return {label for part, label in PROBLEM_LABELS if part in problem}
+    return set(problem_labels(problem))
 
 
 def _tool_calls(result: RunResult) -> list[dict[str, Any]]:

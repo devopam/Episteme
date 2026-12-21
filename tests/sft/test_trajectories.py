@@ -29,7 +29,7 @@ from episteme.sft.trajectories import (
 TODAY = date(2026, 12, 8)
 PASSAGE = "Metformin reduced liver fat in adults with steatosis."
 GOOD = {"text": "Metformin reduced liver fat in adults.", "cites": ["pmcid:PMC1#2"]}
-UNKNOWN = {"text": "Metformin reduced liver fat in adults.", "cites": ["pmcid:PMC9#1"]}
+UNKNOWN = {"text": "Metformin lowered liver fat in adults.", "cites": ["pmcid:PMC9#1"]}
 VERIFICATION = [
     {"id": "lit-01", "kind": "literature", "question": "SJS", "expected_terms": ["D013262"]},
     {

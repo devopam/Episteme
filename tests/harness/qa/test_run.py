@@ -492,6 +492,21 @@ def test_model_request_timeout_is_limit(kind):
     assert isinstance(_limit_of(ModelRequestTimeout("m", 1.0)), ModelRequestTimeout)
 
 
+def test_exceed_context_gives_over_context_status():
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    def too_long(messages, info):
+        raise ModelHTTPError(
+            400,
+            "scripted",
+            {"error": {"type": "exceed_context_size_error", "n_ctx": 16384}},
+        )
+
+    result = _run(Script(too_long))
+    assert result.status == "over_context" and result.final is None
+    assert "over_context" in kinds(result) and "error" not in kinds(result)
+
+
 def test_ask_digest_is_an_hmac_of_the_result_digest():
     def script():
         return Script(

@@ -75,7 +75,7 @@ def _summary(result: RunResult, path: Path) -> list[str]:
     lines += [f"  {c['tool']} ({c['tool_ms']:.0f} ms, {len(c['notes'])} notes)" for c in calls]
     if result.final is not None and result.final.removed:
         lines.append(f"removed statements: {len(result.final.removed)}")
-    for kind in ("limit", "error"):
+    for kind in ("limit", "over_context", "error"):
         for e in result.trace.events(kind):
             lines.append(f"{kind}: {e.get('reason') or e.get('type')}")
     lines.append(f"trace: {path}")

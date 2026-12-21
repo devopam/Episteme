@@ -585,7 +585,7 @@ def test_background_rejected(store_with_faers, text, label):
 
 
 def test_background_short_quote_and_unstated_number_pass(store_with_faers):
-    a = _bg('Often called "lactic acidosis" in 30 percent of notes.')
+    a = _bg('Often called "lactic acidosis" in many notes.')
     assert background_findings(a, store_with_faers) == []
 
 
@@ -616,3 +616,77 @@ def test_render_puts_background_before_gaps(store_with_faers):
 def test_answer_without_background_field_still_parses():
     parsed = Answer.model_validate({"statements": [], "gaps": [], "status": "no_supported_answer"})
     assert parsed.background == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The usual dose is 5 mg.",
+        "Give 2.5 mg/kg twice.",
+        "Take it 2 times daily.",
+        "About 30 percent of patients respond.",
+        "Blood pressure above 140 mmHg.",
+        "It was approved in 2019.",
+        "Seen on 2020-03-04.",
+        "Reported on March 12 by a clinic.",
+        "Trial NCT01234567 tested it.",
+        "Uses term:D007003 as the topic.",
+        "Coded as E11.9 in billing.",
+    ],
+)
+def test_value_in_background_is_invented(text):
+    findings = background_findings(_bg(text), _store())
+    assert findings and "value in background" in findings[0].problems
+
+
+def test_dose_in_background_is_invented():
+    a = _bg("The usual dose is 5 mg.")
+    final = finalize(a, _store(), "q", 0.5)
+    assert final.background == []
+    assert "value in background" in final.background_removed[0]["problems"]
+
+
+def test_year_in_background_is_invented():
+    final = finalize(_bg("Metformin came into use in 1957."), _store(), "q", 0.5)
+    assert final.background == []
+    assert "value in background" in final.background_removed[0]["problems"]
+
+
+def test_plain_background_passes():
+    plain = [
+        "Type 2 diabetes is a chronic metabolic disease.",
+        "COVID-19 is caused by SARS-CoV-2.",
+        "Down syndrome is caused by trisomy 21.",
+        "The gene sits on chromosome 21.",
+        "Metformin lowers hepatic glucose output.",
+        "Vitamin B12 deficiency can follow long use. Interleukin 6 is a cytokine.",
+        "Patients may have 2 or 3 symptoms.",
+    ]
+    final = finalize(_bg(*plain), _store(), "q", 0.5)
+    assert final.background == plain and final.background_removed == []
+    assert final.status == "no_supported_answer"
+
+
+def test_repeated_statement_dropped_once():
+    text = "Metformin reduced weight in adults"
+    s = [(text, ["pmcid:PMC3724583"])] * 20
+    final = finalize(_answer(*s), _pmc_store(), Q, 0.5)
+    assert len(final.statements) == 1 and final.status == "answered"
+    assert [r["problems"] for r in final.repeated] == [["repeated"]] * 19
+    assert final.removed == [] and REMOVED_GAP not in final.gaps
+
+
+def test_repeat_ignores_case_spacing_and_end_punctuation():
+    a = _answer(
+        ("Metformin reduced weight in adults.", ["pmcid:PMC3724583"]),
+        ("  metformin  REDUCED weight in adults ", ["pmcid:PMC3724583"]),
+    )
+    final = finalize(a, _pmc_store(), Q, 0.5)
+    assert len(final.statements) == 1 and len(final.repeated) == 1
+
+
+def test_repeated_citation_in_one_statement_reduced():
+    a = _answer(("Metformin reduced weight in adults", ["pmcid:PMC3724583", "pmcid:PMC3724583"]))
+    final = finalize(a, _pmc_store(), Q, 0.5)
+    assert final.statements[0]["cites"] == ["pmcid:PMC3724583"]
+    assert [r["problems"] for r in final.repeated] == [["repeated"]]
