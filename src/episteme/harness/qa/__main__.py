@@ -25,7 +25,8 @@ Exit 1 when a drug-fact question gets no fact.
 
 ``tune-terms --set PATH`` searches the ``find_terms`` thresholds (``find_terms_min_score``,
 ``find_terms_min_margin``) on the ``tune: true`` entries that have ``find_text`` (and
-``find_systems``); it prints the chosen pair, the top pairs and each entry's outcome, and
+``find_systems``); it picks the pair by ruling R15 (fewest wrong conclusive answers, then
+most right), prints it with the top pairs and each entry's outcome, and
 changes nothing (read-only database; the MedCPT encoder runs locally).
 
 ``compare [--rule r1|r2] --base DIR --tuned DIR [--base-mcq F...] [--tuned-mcq F...] --out

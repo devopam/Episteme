@@ -29,6 +29,30 @@ def test_best_thresholds_picks_max_right():
     assert 0.6 < score <= 0.8
 
 
+def test_best_thresholds_prefers_fewer_wrong_over_more_right():
+    # Low thresholds: 3 right, 1 wrong (the no-answer entry at 0.85 is conclusive). A
+    # min_score above 0.85 rejects it, but the 0.8 and 0.5 entries are missed: 2 right
+    # (the 0.9 entry and the rejection), 0 wrong. R15 picks that pair.
+    rows = [
+        _row("db_only", ["A"], [_t("A", 0.9)], "r1"),
+        _row("db_only", ["B"], [_t("B", 0.8)], "r2"),
+        _row("db_only", ["C"], [_t("C", 0.5)], "r3"),
+        _row("no_answer_db", [], [_t("E", 0.85)], "r4"),
+    ]
+    ranked = tune_terms.ranked_pairs(rows)
+    assert (3, 1, 0.0, 0.0) in [(r, w, s, m) for r, w, s, m in ranked]
+    right, wrong, score, margin = ranked[0]
+    assert (right, wrong) == (2, 0) and score > 0.85
+    assert best_thresholds(rows) == (score, margin)
+
+
+def test_wrong_top_element_counts_as_wrong():
+    row = _row("db_only", ["A"], [_t("B", 0.9), _t("A", 0.1)])
+    o = outcome(row, 0.0, 0.0)
+    assert o["wrong"] and not o["right"]
+    assert not outcome(row, 0.95, 0.0)["wrong"]  # not conclusive: a miss, not wrong
+
+
 def test_best_thresholds_tie_goes_to_higher_min_score():
     # one db_only entry: every pair with score <= 0.9 and margin <= 0.4 is right
     rows = [_row("db_only", ["A"], [_t("A", 0.9), _t("B", 0.5)])]
@@ -115,6 +139,7 @@ def test_main_prints_chosen_pair(tmp_path):
     text = out.getvalue()
     assert code == 0
     assert "chosen: find_terms_min_score=" in text
+    assert "R15" in text and "right=2 wrong=0" in text
     assert "a: right" in text and "n: right" in text
 
 

@@ -3,20 +3,24 @@
 ``python -m episteme.harness.qa tune-terms --set <file>`` reads the set, runs the raw
 ``find_terms`` (``QuestionService.find_terms_raw``: the rows before the conclusive rule)
 for each ``tune: true`` entry of kind ``db_only``, ``both`` or ``no_answer_db``, and
-searches the pair (``find_terms_min_score``, ``find_terms_min_margin``) that gets the most
-entries right. The query text is the entry's ``find_text`` and its systems are
+searches the pair (``find_terms_min_score``, ``find_terms_min_margin``) by ruling R15:
+fewest wrong conclusive answers first, then most right answers. The query text is the
+entry's ``find_text`` and its systems are
 ``find_systems``; an entry with no ``find_text`` is skipped with a warning. The CLI needs
 the database and the MedCPT encoder; the search itself (``best_thresholds``) is pure.
 
 Right: a ``db_only`` or ``both`` entry is right when the result is conclusive and its first
 element is an expected element; a ``no_answer_db`` entry is right when the result is not
-conclusive. The grid is 0.0 plus the observed scores (min_score) and the observed
-margins of the top element over the best other element of its own system (min_margin,
+conclusive. Wrong: the result is conclusive and not right (a ``db_only`` or ``both`` entry
+whose top element is not expected, or a ``no_answer_db`` entry). An entry that is not
+conclusive and has an expected element is neither right nor wrong (a missed answer).
+The grid is 0.0 plus the observed scores (min_score) and the observed margins
+of the top element over the best other element of its own system (min_margin,
 ``question_mcp.vector_lead``). The conclusive rule is ``question_mcp.terms_conclusive``,
-the same function the service uses; both read the margin from ``vector_lead``. Ties: the higher
-min_score wins, then the higher min_margin. The grid has no value above the highest
-observed score, so a no_answer entry whose top score is the highest of all can be
-rejected only by the margin.
+the same function the service uses; both read the margin from ``vector_lead``. Ranking (R15):
+fewest wrong, then most right, then the higher min_score, then the higher min_margin.
+The grid has no value above the highest observed score, so a no_answer entry whose top
+score is the highest of all can be rejected only by the margin.
 """
 
 from __future__ import annotations
@@ -55,6 +59,7 @@ def outcome(row: dict[str, Any], min_score: float, min_margin: float) -> dict[st
         "conclusive": conclusive,
         "top": top,
         "right": right,
+        "wrong": conclusive and not right,
     }
 
 
@@ -69,19 +74,25 @@ def _grid(rows: list[dict[str, Any]]) -> tuple[list[float], list[float]]:
     return sorted(scores), sorted(margins)
 
 
-def ranked_pairs(rows: list[dict[str, Any]]) -> list[tuple[int, float, float]]:
-    """(right count, min_score, min_margin) for each grid pair, best first."""
+def ranked_pairs(rows: list[dict[str, Any]]) -> list[tuple[int, int, float, float]]:
+    """(right count, wrong count, min_score, min_margin) for each grid pair, best first
+    (R15): fewest wrong, then most right, then higher min_score, then higher min_margin."""
     scores, margins = _grid(rows)
-    pairs = [(sum(outcome(r, s, m)["right"] for r in rows), s, m) for s in scores for m in margins]
-    return sorted(pairs, key=lambda p: (p[0], p[1], p[2]), reverse=True)
+    pairs = []
+    for s in scores:
+        for m in margins:
+            outs = [outcome(r, s, m) for r in rows]
+            pairs.append((sum(o["right"] for o in outs), sum(o["wrong"] for o in outs), s, m))
+    return sorted(pairs, key=lambda p: (-p[1], p[0], p[2], p[3]), reverse=True)
 
 
 def best_thresholds(rows: list[dict[str, Any]]) -> tuple[float, float]:
-    """The (min_score, min_margin) pair with the most right entries; ties go to the
-    higher min_score, then the higher min_margin. No rows: (0.0, 0.0)."""
+    """The (min_score, min_margin) pair with the fewest wrong conclusive entries; then
+    the most right; then the higher min_score, then the higher min_margin (R15).
+    No rows: (0.0, 0.0)."""
     if not rows:
         return (0.0, 0.0)
-    _, score, margin = ranked_pairs(rows)[0]
+    _, _, score, margin = ranked_pairs(rows)[0]
     return (score, margin)
 
 
@@ -117,16 +128,18 @@ def run(path: Any, service: Any, *, out: TextIO, err: TextIO) -> int:
         print("tune-terms: no tune entry with find_text", file=err)
         return 1
     ranked = ranked_pairs(rows)
-    _, score, margin = ranked[0]
+    right, wrong, score, margin = ranked[0]
     print(f"entries: {len(rows)}", file=out)
     print(
         f"chosen: find_terms_min_score={score!r} find_terms_min_margin={margin!r} "
-        f"(ties: higher min_score, then higher min_margin)",
+        f"right={right} wrong={wrong} of {len(rows)} "
+        f"(rule R15: fewest wrong, then most right, then higher min_score, "
+        f"then higher min_margin)",
         file=out,
     )
-    print(f"top {TOP_PAIRS} pairs (right of {len(rows)}):", file=out)
-    for right, s, m in ranked[:TOP_PAIRS]:
-        print(f"  min_score={s!r} min_margin={m!r}: {right}", file=out)
+    print(f"top {TOP_PAIRS} pairs (of {len(rows)} entries):", file=out)
+    for r_, w_, s, m in ranked[:TOP_PAIRS]:
+        print(f"  min_score={s!r} min_margin={m!r}: right={r_} wrong={w_}", file=out)
     print("per entry under the chosen pair:", file=out)
     for r in rows:
         o = outcome(r, score, margin)
