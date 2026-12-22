@@ -9,7 +9,7 @@
 # conflict with unsloth's.
 unsloth==2026.12.5
 unsloth_zoo==2026.12.4
-transformers==5.17.0
+transformers==5.25.0
 trl==1.15.0
 peft==0.22.0
 accelerate==1.16.0
