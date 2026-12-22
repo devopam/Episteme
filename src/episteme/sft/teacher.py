@@ -94,8 +94,11 @@ class Teacher:
         """Tokens a request may cost: prompt characters / 4 (rounded up) + ``max_tokens``."""
         return -(-_prompt_chars(messages) // 4) + max_tokens
 
-    def complete(self, messages: list[dict], *, max_tokens: int) -> str:
-        """Send one chat request and return the completion text."""
+    def complete(
+        self, messages: list[dict], *, max_tokens: int, temperature: float | None = None
+    ) -> str:
+        """Send one chat request and return the completion text. ``temperature`` is sent
+        only when given."""
         estimate = self.estimate(messages, max_tokens=max_tokens)
         if self.used_tokens + estimate > self.budget_tokens:
             log.info(
@@ -105,7 +108,13 @@ class Teacher:
                 self.budget_tokens,
             )
             raise BudgetExceeded(self.used_tokens, estimate, self.budget_tokens)
-        payload = {"model": self.model, "messages": messages, "max_tokens": max_tokens}
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+        }
+        if temperature is not None:
+            payload["temperature"] = temperature
         log.info(
             "teacher: request model=%s messages=%d max_tokens=%d estimate=%d",
             self.model,

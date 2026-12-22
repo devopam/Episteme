@@ -1,0 +1,12 @@
+format-version: 1.2
+ontology: hp
+
+[Term]
+id: HP:0000001
+name: All
+
+[Term]
+id: HP:0000002
+name: Abnormality of body height
+def: "Deviation from the norm of height." [HPO:probinson]
+synonym: "Abnormal body height" EXACT []

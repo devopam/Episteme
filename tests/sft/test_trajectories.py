@@ -29,7 +29,7 @@ from episteme.sft.trajectories import (
 TODAY = date(2026, 12, 8)
 PASSAGE = "Metformin reduced liver fat in adults with steatosis."
 GOOD = {"text": "Metformin reduced liver fat in adults.", "cites": ["pmcid:PMC1#2"]}
-UNKNOWN = {"text": "Metformin reduced liver fat in adults.", "cites": ["pmcid:PMC9#1"]}
+UNKNOWN = {"text": "Metformin lowered liver fat in adults.", "cites": ["pmcid:PMC9#1"]}
 VERIFICATION = [
     {"id": "lit-01", "kind": "literature", "question": "SJS", "expected_terms": ["D013262"]},
     {
@@ -648,6 +648,18 @@ def test_capture_status_limit(tmp_path):
     assert out["rejected"]["status_limit"] == 1 and out["kept"] == 0
 
 
+def test_capture_over_context_has_its_own_reason(tmp_path):
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    def too_long(messages, info):
+        raise ModelHTTPError(400, "teacher-x", {"error": {"type": "exceed_context_size_error"}})
+
+    turns = Turns([_final(**PLAN), too_long])
+    out = _capture(tmp_path, _questions("Liver fat?"), turns)
+    assert out["rejected"]["over_context"] == 1 and out["rejected"]["status_error"] == 0
+    assert out["kept"] == 0
+
+
 def test_capture_budget_stop(tmp_path):
     qs = _questions("Liver fat one?", "Liver fat two?", "Liver fat three?")
     first = _capture(tmp_path / "probe", qs[:1], Turns(_clean_turns()))
@@ -739,3 +751,10 @@ def test_names_substance_whole_word():
     assert not names_substance("Metforminol", excluded)
     assert not names_substance("Valproic", excluded)
     assert not names_substance("Lisinopril", excluded)
+
+
+def test_verification_elements_include_fallback():
+    from episteme.sft.trajectories import verification_elements
+
+    ver = [{"expected_elements": ["HP:0001319"], "fallback_elements": ["hp:0001252"]}]
+    assert verification_elements(ver) == {"HP:0001319", "HP:0001252"}

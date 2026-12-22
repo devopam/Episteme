@@ -59,6 +59,8 @@ _SPLIT = re.compile(
 _BARE_PMC = re.compile(r"^PMC\d+$", re.IGNORECASE)
 # A passage ordinal or a claim counter at the end of an id (``#3``): not a stated value.
 _ORD = re.compile(r"#\d+$")
+# The evidence id prefix of a ``find_terms`` element (``term:<element_id>``).
+TERM_EVIDENCE_PREFIX = "term:"
 # The provenance fields that state values (identity, release, year). Scores, ranks and
 # passage ordinals are not stated values: ``ord: 42`` must not let "42 adults" pass.
 STATING_FIELDS: tuple[str, ...] = (
@@ -80,6 +82,7 @@ ID_PREFIXES: tuple[str, ...] = (
     "doi",
     "mesh",
     "translate_question",
+    "find_terms",
     "search_passages",
     "literature_by_terms",
     "literature_by_substance",
@@ -94,6 +97,9 @@ ID_PREFIXES: tuple[str, ...] = (
 )
 _TEXT_ID = re.compile(r"(?<![\w:/.#-])([A-Za-z_][A-Za-z0-9_]*):([^\s\[\](),;]+)")
 _TEXT_PMC = re.compile(r"(?<![\w:/.#-])PMC\d+(?![\w#])")
+# A Reactome stable id written bare (``R-HSA-109582``; the pattern of the background value
+# check). It must be a cited or known id (controller ruling R14).
+_TEXT_REACTOME = re.compile(r"(?<![\w:/.#-])R-[A-Z]{3}-\d+(?![\w#-])")
 _DESCRIPTOR_UI = re.compile(r"(?<![\w:/.#-])[DC]\d{6,9}(?![\w#])")
 # Controller ruling R9: a decimal is always an exact value; a single digit is one when a
 # unit or percent follows it or ``n =`` comes before it. A plain count ("3 studies") is
@@ -106,6 +112,80 @@ _UNIT_DIGIT = re.compile(
 _N_DIGIT = re.compile(r"\bn\s*=\s*(\d)(?![\d.])", re.IGNORECASE)
 _HAY_DIGIT = re.compile(r"(?<![\d.])\d(?!\d|\.\d)")
 _INTEGER = re.compile(r"(?<![\w.])(?:\d{1,3}(?:,\d{3})+|\d{2,})(?!\w|\.\d)")
+# Dose and unit words. A number that one of these follows is an exact value, also in
+# ``background`` (a bare number such as "type 2" or "chromosome 21" is not).
+DOSE_UNITS: tuple[str, ...] = (
+    "mg",
+    "mcg",
+    "µg",
+    "μg",
+    "ug",
+    "ng",
+    "pg",
+    "kg",
+    "ml",
+    "dl",
+    "iu",
+    "units?",
+    "meq",
+    "mmol",
+    "µmol",
+    "μmol",
+    "mol",
+    "mmhg",
+    "percent",
+    "per cent",
+    "%",
+    "mg/kg",
+    "tablets?",
+    "capsules?",
+    "doses?",
+    "puffs?",
+    "(?:milli|micro|nano|kilo)?grams?",
+    "(?:milli|micro)?litres?",
+    "(?:milli|micro)?liters?",
+    "international units?",
+    "(?:milli|micro)?moles?",
+)
+# A single-letter unit (g, l, u) is too short to trust: "Type 2 U-shaped", "stage 2 L-dopa"
+# are not doses. It counts joined to the number ("5g", "2L") when no hyphen or letter
+# follows; or after one space when "/", a closing mark, the end or a dose word follows
+# ("10 g/day", "2 L of fluid", "5 g."), but not "chromosome 21 g bands".
+_SINGLE_UNIT = (
+    r"(?:(?<=\d)[glLuU](?![-\w])"
+    r"|\s[glLuU](?:(?=/)|(?=\s*(?:[.,;:)]|$))"
+    r"|(?=\s(?:of|per|daily|twice|once|every|orally|by|iv|a day)\b)))"
+)
+# Durations ("2 weeks", "1 to 2 hours") are not flagged: they are descriptive course of
+# illness (controller ruling R8, round 2). Recheck when a later round sets another rule.
+_UNIT_PART = "|".join(u if any(c in u for c in "?(") else re.escape(u) for u in DOSE_UNITS)
+_NUMBER = r"(?<![\w.,])\d+(?:[.,]\d+)*"
+_VALUE_UNIT = re.compile(
+    rf"{_NUMBER}\s?(?:{_UNIT_PART})(?![A-Za-z])|{_NUMBER}{_SINGLE_UNIT}", re.IGNORECASE
+)
+# A count of 3 digits or more (ruling R7) is a value; "1 in 3", "type 2", "trisomy 21" pass.
+_VALUE_COUNT = re.compile(r"(?<![\w.])(?:\d{1,3}(?:,\d{3})+|\d{3,})(?![\w]|\.\d)")
+_VALUE_FREQUENCY = re.compile(
+    r"(?<![\w.,])\d+\s?(?:x|times)?\s?(?:per day|a day|/day|daily|per week|a week|weekly"
+    r"|per hour|hourly)\b",
+    re.IGNORECASE,
+)
+# A year, a range ("1990-2000") and a decade ("1990s") are values.
+_VALUE_YEAR = re.compile(r"(?<![\w.,/])(?:18|19|20)\d{2}s?(?![\w/])")
+_MONTHS = (
+    "Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?"
+    "|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
+)
+_VALUE_DATE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
+    rf"|\b(?:{_MONTHS})\.?\s+\d{{1,2}}(?:st|nd|rd|th)?\b"
+    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:{_MONTHS})\b"
+)
+# Codes that are not ``word:key`` ids: trial, ICD-like, dbSNP and DOI codes.
+_VALUE_CODE = re.compile(
+    r"\bNCT\d{8}\b|(?<![\w.])[A-Z]\d{2}\.\d{1,4}\b|\brs\d{4,}\b|\b10\.\d{4,}/\S+"
+    r"|\bR-[A-Z]{3}-\d+\b"
+)
 _QUOTED = re.compile(r"\"([^\"]*)\"|“([^”]*)”")
 _QUOTE_MIN_WORDS = 4
 _NEGATION = re.compile(r"\b(?:no|not|nor|without|never|none|cannot)\b|n't\b")
@@ -131,8 +211,9 @@ _EXCERPT_CHARS = 40
 _KEEP = frozenset({"bias", "lens", "atlas", "alias", "pancreas", "canvas"})
 
 
-def parse_cites(raw: list[str]) -> list[str]:
-    """The evidence ids of ``raw``, one by one, each once, in order.
+def parse_cites(raw: list[str], *, keep_repeats: bool = False) -> list[str]:
+    """The evidence ids of ``raw``, one by one, each once, in order (with ``keep_repeats``,
+    each as often as written, so ``finalize`` can report a repeat).
 
     One entry may hold several ids (``"[pmcid:A, pmcid:B]"``, ``"pmcid:A pmcid:B"``). It
     is split at each comma or semicolon that an id prefix (``word:``) or a bare ``PMC<n>``
@@ -151,7 +232,7 @@ def parse_cites(raw: list[str]) -> list[str]:
                 token = f"{m.group(1).lower()}:{m.group(2).strip()}"
             elif _BARE_PMC.match(token):
                 token = f"pmcid:{token.upper()}"
-            if token not in out:
+            if keep_repeats or token not in out:
                 out.append(token)
     return out
 
@@ -166,7 +247,7 @@ class Statement(BaseModel):
         if isinstance(value, str):
             value = [value]
         if isinstance(value, list) and all(isinstance(v, str) for v in value):
-            return parse_cites(value)
+            return parse_cites(value, keep_repeats=True)
         return value
 
 
@@ -201,6 +282,10 @@ class FinalAnswer:
     gaps_removed: list[dict[str, Any]] = field(default_factory=list)
     background: list[str] = field(default_factory=list)
     background_removed: list[dict[str, Any]] = field(default_factory=list)
+    # Findings ``repeated``: a statement whose normalized text equals an earlier one
+    # (dropped) and a citation id written twice in one statement (reduced to one). Each
+    # holds ``index`` (1-based statement), ``text`` and ``problems``.
+    repeated: list[dict[str, Any]] = field(default_factory=list)
 
     def model_gaps(self) -> list[str]:
         """The gaps the model wrote and that ``finalize`` kept."""
@@ -297,6 +382,26 @@ def _resolve(eid: str, store: EvidenceStore) -> Evidence | None:
     return store.get(matches[0]) if len(matches) == 1 else None
 
 
+REPEATED = "repeated"
+_TRAILING = " \t\r\n.,;:!?"
+
+
+def _normalize_statement(text: str) -> str:
+    """``text`` case-folded, spaces collapsed, closing punctuation removed."""
+    return " ".join(text.casefold().split()).rstrip(_TRAILING)
+
+
+def _merge_cites(entry: dict[str, Any], evidence: list[Evidence]) -> None:
+    """Add the items of ``evidence`` that the kept statement ``entry`` does not cite."""
+    for e in evidence:
+        if e.id in entry["cites"]:
+            continue
+        entry["cites"].append(e.id)
+        entry["provenance"].append({**e.provenance, "id": e.id})
+        entry["confidence_basis"].append(e.confidence_basis)
+        entry["evidence"].append({"id": e.id, "tool": e.source_tool, "text": e.text})
+
+
 def _cited(statement: Statement, store: EvidenceStore) -> tuple[list[Evidence], list[str]]:
     """The cited evidence found in the store and the ids not found."""
     found: list[Evidence] = []
@@ -330,9 +435,10 @@ def _blank_known(text: str, known: list[str]) -> tuple[str, list[tuple[int, int]
 def _written_ids(
     text: str, prefixes: set[str], known: tuple[str, ...] | list[str] = ()
 ) -> tuple[list[str], str]:
-    """The ids written in ``text`` (``prefix:value`` with a known prefix, or a bare
-    ``PMC<n>``) that are not in ``known``, and the text with all of them (and the ``known``
-    ids) blanked out, so the value scan and the overlap do not read them."""
+    """The ids written in ``text`` (``prefix:value`` with a known prefix, a bare
+    ``PMC<n>``, or a bare Reactome stable id as ``term:R-XXX-<n>``) that are not in
+    ``known``, and the text with all of them (and the ``known`` ids) blanked out, so the
+    value scan and the overlap do not read them."""
     ids: list[str] = []
     text, spans = _blank_known(text, list(known))
     for m in _TEXT_ID.finditer(text):
@@ -347,6 +453,11 @@ def _written_ids(
         if any(a <= m.start() < b for a, b in spans):
             continue
         ids.append(f"pmcid:{m.group(0)}")
+        spans.append((m.start(), m.end()))
+    for m in _TEXT_REACTOME.finditer(text):
+        if any(a <= m.start() < b for a, b in spans):
+            continue
+        ids.append(f"{TERM_EVIDENCE_PREFIX}{m.group(0)}")
         spans.append((m.start(), m.end()))
     chars = list(text)
     for a, b in spans:
@@ -414,6 +525,13 @@ def _problems(
     known = [*statement.cites, *(e.id for e in evidence)]
     # A passage suffix (``#<ord>``) does not matter here, in either direction.
     cited = {_ORD.sub("", c).lower() for c in known}
+    # A cited ``term:<element_id>`` also states its bare element id (``MONDO:0009061``):
+    # the text may write it. Only resolved evidence counts, so an unknown cite adds none.
+    known += [
+        _ORD.sub("", e.id)[len(TERM_EVIDENCE_PREFIX) :]
+        for e in evidence
+        if _ORD.sub("", e.id).lower().startswith(TERM_EVIDENCE_PREFIX)
+    ]
     written, text = _written_ids(statement.text, _id_prefixes(store), known)
     for wid in dict.fromkeys(written):
         if _ORD.sub("", wid).lower() not in cited:
@@ -538,6 +656,17 @@ def _background_problems(text: str, store: EvidenceStore, numbers: set[str]) -> 
     written = {n.replace(",", "") for n in _INTEGER.findall(text)} | set(_DECIMAL.findall(text))
     if written & numbers:
         problems.append("tool value in background")
+    if (
+        "citation in background" in problems
+        or _VALUE_CODE.search(text)
+        or _VALUE_UNIT.search(text)
+        or _VALUE_COUNT.search(text)
+        or _VALUE_FREQUENCY.search(text)
+        or _VALUE_YEAR.search(text)
+        or _VALUE_DATE.search(text)
+        or _DECIMAL.search(text)
+    ):
+        problems.append("value in background")
     return problems
 
 
@@ -606,7 +735,17 @@ def finalize(
     }
     kept: list[dict[str, Any]] = []
     removed: list[dict[str, Any]] = []
+    repeated: list[dict[str, Any]] = []
+    kept_at: dict[str, int] = {}  # normalized text of a kept statement -> its place in kept
     for i, statement in enumerate(answer.statements, start=1):
+        norm = _normalize_statement(statement.text)
+        evidence, _ = _cited(statement, store)
+        if norm in kept_at:
+            # A later copy of a kept statement: dropped; its valid new cites join the kept one.
+            repeated.append({"index": i, "text": statement.text, "problems": [REPEATED]})
+            if i not in failing:
+                _merge_cites(kept[kept_at[norm]], evidence)
+            continue
         if i in failing:
             removed.append(
                 {
@@ -617,7 +756,9 @@ def finalize(
                 }
             )
             continue
-        evidence, _ = _cited(statement, store)
+        if len(set(statement.cites)) < len(statement.cites):
+            repeated.append({"index": i, "text": statement.text, "problems": [REPEATED]})
+        kept_at[norm] = len(kept)
         kept.append(
             {
                 "text": statement.text,
@@ -652,6 +793,7 @@ def finalize(
         gaps_removed=gaps_removed,
         background=background,
         background_removed=background_removed,
+        repeated=repeated,
     )
     final.text = render(final)
     return final

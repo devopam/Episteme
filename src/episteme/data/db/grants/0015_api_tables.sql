@@ -49,7 +49,7 @@ $$;
 -- ---------------------------------------------------------------------------
 -- The owner's SELECT on episteme: exactly the relations below
 -- ---------------------------------------------------------------------------
--- c_read: every relation that a function body of the API migrations (0015 to 0021) reads
+-- c_read: every relation that a function body of the API migrations (0015 to 0024) reads
 -- (FROM/JOIN episteme.<name>, including the dynamic SQL); a test derives the same list
 -- from the migration. Partitioned tables need the grant on the parent only: a query
 -- through the parent does not check the partitions' privileges, and no function names a
@@ -72,8 +72,8 @@ DECLARE
         'code_current', 'faers_event_quarter', 'faers_moiety_quarter',
         'faers_moiety_quarter_outcome', 'faers_quarter_totals', 'faers_term',
         'label_release', 'label_section', 'label_section_release', 'label_substance',
-        'mesh_qualifier', 'mesh_term', 'mesh_term_vec', 'mesh_tree', 'reg_record',
-        'reg_release', 'substance', 'substance_xref'];
+        'mesh_qualifier', 'mesh_term', 'mesh_term_vec', 'mesh_tree', 'onto_term',
+        'onto_term_vec', 'reg_record', 'reg_release', 'substance', 'substance_xref'];
     c_faers_acl constant text[] := ARRAY[
         'faers_report', 'faers_pair_quarter', 'faers_event_quarter', 'faers_quarter_totals',
         'faers_batch_coverage', 'faers_batch_quarter', 'faers_moiety_quarter',

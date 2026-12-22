@@ -109,6 +109,28 @@ def _get_non_negative_int_or_default(name: str, default: int, maximum: int | Non
     return value
 
 
+def _get_find_terms_candidates() -> int:
+    """``EPISTEME_FIND_TERMS_CANDIDATES``: 1 to 50, else ``ConfigError``."""
+    value = _get_int("EPISTEME_FIND_TERMS_CANDIDATES", DEFAULT_FIND_TERMS_CANDIDATES)
+    if not 1 <= value <= FIND_TERMS_CANDIDATES_MAX:
+        raise ConfigError(
+            f"EPISTEME_FIND_TERMS_CANDIDATES must be 1 to {FIND_TERMS_CANDIDATES_MAX}, got {value}"
+        )
+    return value
+
+
+def _get_find_terms_keep() -> int:
+    """``EPISTEME_FIND_TERMS_KEEP``: 1 to the candidate count, else ``ConfigError``."""
+    candidates = _get_find_terms_candidates()
+    value = _get_int("EPISTEME_FIND_TERMS_KEEP", DEFAULT_FIND_TERMS_KEEP)
+    if not 1 <= value <= candidates:
+        raise ConfigError(
+            f"EPISTEME_FIND_TERMS_KEEP must be 1 to EPISTEME_FIND_TERMS_CANDIDATES "
+            f"({candidates}), got {value}"
+        )
+    return value
+
+
 def _get_bool_or_default(name: str, default: bool) -> bool:
     """A boolean setting: 1/0, true/false, yes/no (any case). Any other value logs a
     warning and returns ``default``."""
@@ -238,8 +260,28 @@ BGE_BASE_REVISION = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
 # Torch threads (EPISTEME_MEDCPT_THREADS) and texts per batch (EPISTEME_MEDCPT_BATCH).
 DEFAULT_MEDCPT_THREADS = 4
 DEFAULT_MEDCPT_BATCH = 32
+# Ontology term vectors: elements per transaction of ``embed_terms``
+# (EPISTEME_ONTO_EMBED_BATCH; the CLI ``--batch`` overrides it).
+DEFAULT_ONTO_EMBED_BATCH = 32
+# find_terms conclusive rule (EPISTEME_FIND_TERMS_MIN_SCORE / _MIN_MARGIN), on the cosine
+# re-score. Tuned 2026-12-22 on episteme with the verify set r2 (rulings R15, R16): 0 wrong
+# cited answers on the 19 tune entries (17 on the vector path; 14 right) and on the 24
+# held-out vector rows; no no_answer_db entry above 0.877.
+DEFAULT_FIND_TERMS_MIN_SCORE = 0.95
+DEFAULT_FIND_TERMS_MIN_MARGIN = 0.03
+# find_terms re-score (EPISTEME_FIND_TERMS_CANDIDATES / _KEEP): vector candidates asked of the
+# database (1..50; the maximum of the limit family ``terms``, ``FIND_TERMS_CANDIDATES_MAX``
+# below) and terms kept after the cosine re-score (1..candidates).
+DEFAULT_FIND_TERMS_CANDIDATES = 50
+DEFAULT_FIND_TERMS_KEEP = 10
 DEFAULT_HARNESS_MAX_CANDIDATES = 8
 DEFAULT_HARNESS_REQUEST_TIMEOUT_S = 300
+# Round 2 keep rule (``compare --rule r2``) and its judge (``verify --judge``). The judge
+# limit leaves room for a reasoning model to think and still write the JSON verdict.
+DEFAULT_R2_SHARE_MARGIN = 0.05
+DEFAULT_R2_MIN_BETTER = 2
+DEFAULT_JUDGE_MAX_TOKENS = 2000
+DEFAULT_JUDGE_TEMPERATURE = 0.0
 DEFAULT_HARNESS_DISABLE_THINKING = True
 DEFAULT_BENCH_TENANT = "bench"
 DEFAULT_BENCH_CALLER = "bench-runner"
@@ -404,6 +446,20 @@ LOOKUP_SOURCE_SUBSETS: dict[str, str] = {
     "pubmed": "open_metadata",
     "openfda_faers": "pending",
 }
+# Ontology term lookups (``find_terms``): the licence subsets a trajectory capture accepts
+# per system. The licence of a term is ``<licence> (<subset>)`` (migration 0024). HPO is
+# ``open_metadata`` (owner 2026-12-21: capture accepts commercial and unknown licences);
+# every other system must be ``commercial``.
+TERM_LICENCE_SUBSETS: dict[str, tuple[str, ...]] = {
+    "mesh": ("commercial",),
+    "mondo": ("commercial",),
+    "hpo": ("commercial", "open_metadata"),
+    "go": ("commercial",),
+    "reactome": ("commercial",),
+}
+# A trajectory is kept only when its plan names at most this many tools (SFT round 2:
+# round 1 plans named 5 and the tuned models named too many).
+DEFAULT_CAPTURE_MAX_PLAN_TOOLS = 3
 _SLICE_CAP_PREFIX = "EPISTEME_SLICE_MAX_BYTES_"
 # SQL lookup API (schema episteme_api): rows a public function returns, per family, as
 # (default, max). Env override per family: EPISTEME_API_LIMIT_<FAMILY>=<default>,<max>.
@@ -450,6 +506,8 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     "suggest": (10, 50),
     # Not a row cap: hnsw.ef_search that the vector arm of suggest sets for its own call.
     "suggest_ef_search": (200, 200),
+    # Elements returned by find_terms (default, cap): the ontology term search (migration 0024).
+    "terms": (10, 50),
     # Not a row cap: search_passages keeps this many BM25 candidates per tier (passages
     # of full-text articles; PubMed abstracts) for the re-rank.
     "bm25_candidates": (200, 1000),
@@ -479,6 +537,9 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     # time_budget_ms.
     "passage_time_budget_ms": (110000, 110000),
 }
+# The most vector candidates ``find_terms`` asks of the database: the cap of the limit
+# family ``terms`` (read at call time by ``_get_find_terms_candidates``).
+FIND_TERMS_CANDIDATES_MAX = API_RESULT_LIMITS["terms"][1]
 _API_LIMIT_PREFIX = "EPISTEME_API_LIMIT_"
 
 
@@ -883,6 +944,7 @@ class Settings:
     qa_hmac_key: str | None = field(default=None, repr=False)
     medcpt_threads: int = DEFAULT_MEDCPT_THREADS
     medcpt_batch: int = DEFAULT_MEDCPT_BATCH
+    onto_embed_batch: int = DEFAULT_ONTO_EMBED_BATCH
     passage_min_words: int = DEFAULT_PASSAGE_MIN_WORDS
     passage_max_words: int = DEFAULT_PASSAGE_MAX_WORDS
     rerank_max: int = DEFAULT_RERANK_MAX
@@ -891,7 +953,20 @@ class Settings:
     rerank_budget_ms: int = DEFAULT_RERANK_BUDGET_MS
     table_passage_weight: float = DEFAULT_TABLE_PASSAGE_WEIGHT
     harness_max_candidates: int = DEFAULT_HARNESS_MAX_CANDIDATES
+    # find_terms: a vector match is conclusive at this score or higher, and when the best
+    # element leads the best other element of its own system by this margin or more
+    # (``question_mcp.vector_lead``; tune-terms sets both).
+    find_terms_min_score: float = DEFAULT_FIND_TERMS_MIN_SCORE
+    find_terms_min_margin: float = DEFAULT_FIND_TERMS_MIN_MARGIN
+    # The scores are cosines of the query encoder on both sides (``find_terms_raw`` re-scores
+    # ``find_terms_candidates`` vector candidates and keeps ``find_terms_keep``).
+    find_terms_candidates: int = DEFAULT_FIND_TERMS_CANDIDATES
+    find_terms_keep: int = DEFAULT_FIND_TERMS_KEEP
     harness_request_timeout_s: int = DEFAULT_HARNESS_REQUEST_TIMEOUT_S
+    r2_share_margin: float = DEFAULT_R2_SHARE_MARGIN
+    r2_min_better: int = DEFAULT_R2_MIN_BETTER
+    judge_max_tokens: int = DEFAULT_JUDGE_MAX_TOKENS
+    judge_temperature: float = DEFAULT_JUDGE_TEMPERATURE
     harness_disable_thinking: bool = DEFAULT_HARNESS_DISABLE_THINKING
     bench_tenant: str = DEFAULT_BENCH_TENANT
     bench_caller: str = DEFAULT_BENCH_CALLER
@@ -1242,6 +1317,9 @@ def get_settings() -> Settings:
             "EPISTEME_MEDCPT_THREADS", DEFAULT_MEDCPT_THREADS
         ),
         medcpt_batch=_get_positive_int_or_default("EPISTEME_MEDCPT_BATCH", DEFAULT_MEDCPT_BATCH),
+        onto_embed_batch=_get_positive_int_or_default(
+            "EPISTEME_ONTO_EMBED_BATCH", DEFAULT_ONTO_EMBED_BATCH
+        ),
         passage_min_words=_get_positive_int(
             "EPISTEME_PASSAGE_MIN_WORDS", DEFAULT_PASSAGE_MIN_WORDS
         ),
@@ -1293,6 +1371,24 @@ def get_settings() -> Settings:
         qa_hmac_key=_get("EPISTEME_QA_HMAC_KEY") or None,
         harness_max_candidates=_get_positive_int_or_default(
             "EPISTEME_HARNESS_MAX_CANDIDATES", DEFAULT_HARNESS_MAX_CANDIDATES
+        ),
+        find_terms_min_score=_get_non_negative_float_or_default(
+            "EPISTEME_FIND_TERMS_MIN_SCORE", DEFAULT_FIND_TERMS_MIN_SCORE
+        ),
+        find_terms_min_margin=_get_non_negative_float_or_default(
+            "EPISTEME_FIND_TERMS_MIN_MARGIN", DEFAULT_FIND_TERMS_MIN_MARGIN
+        ),
+        find_terms_candidates=_get_find_terms_candidates(),
+        find_terms_keep=_get_find_terms_keep(),
+        r2_share_margin=_get_positive_float_or_default(
+            "EPISTEME_R2_SHARE_MARGIN", DEFAULT_R2_SHARE_MARGIN
+        ),
+        r2_min_better=_get_positive_int_or_default("EPISTEME_R2_MIN_BETTER", DEFAULT_R2_MIN_BETTER),
+        judge_max_tokens=_get_positive_int_or_default(
+            "EPISTEME_JUDGE_MAX_TOKENS", DEFAULT_JUDGE_MAX_TOKENS
+        ),
+        judge_temperature=_get_non_negative_float_or_default(
+            "EPISTEME_JUDGE_TEMPERATURE", DEFAULT_JUDGE_TEMPERATURE
         ),
         harness_request_timeout_s=_get_positive_int_or_default(
             "EPISTEME_HARNESS_REQUEST_TIMEOUT_S", DEFAULT_HARNESS_REQUEST_TIMEOUT_S

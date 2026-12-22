@@ -1,0 +1,1105 @@
+[
+ {
+  "id": "db-01",
+  "kind": "db_only",
+  "question": "Which HPO term is 'Microcephaly'?",
+  "expected_elements": [
+   "HP:0000252"
+  ],
+  "tune": false,
+  "notes": "exact label",
+  "find_text": "Microcephaly",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "db-02",
+  "kind": "db_only",
+  "question": "Find the HPO phenotype term for an abnormally small head circumference.",
+  "expected_elements": [
+   "HP:0000252"
+  ],
+  "tune": true,
+  "notes": "described; synonym 'Reduced head circumference'",
+  "find_text": "abnormally small head circumference",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "db-03",
+  "kind": "db_only",
+  "question": "Give the HPO term for low muscle tone in an infant.",
+  "expected_elements": [
+   "HP:0001319"
+  ],
+  "fallback_elements": [
+   "HP:0001252"
+  ],
+  "tune": true,
+  "notes": "owner 2026-12-22: neonatal term first, Hypotonia only as fallback",
+  "find_text": "low muscle tone in an infant",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "db-04",
+  "kind": "db_only",
+  "question": "Which HPO term covers an enlarged liver?",
+  "expected_elements": [
+   "HP:0002240"
+  ],
+  "tune": false,
+  "notes": "described -> Hepatomegaly",
+  "find_text": "enlarged liver",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "db-05",
+  "kind": "db_only",
+  "question": "Find the HPO term for long, slender fingers.",
+  "expected_elements": [
+   "HP:0001166"
+  ],
+  "tune": false,
+  "notes": "described -> Arachnodactyly",
+  "find_text": "long, slender fingers",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "db-06",
+  "kind": "db_only",
+  "question": "Which HPO term is used for involuntary rhythmic eye movements?",
+  "expected_elements": [
+   "HP:0000639"
+  ],
+  "tune": true,
+  "notes": "described -> Nystagmus",
+  "find_text": "involuntary rhythmic eye movements",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "db-07",
+  "kind": "db_only",
+  "question": "What is the MONDO identifier of Lou Gehrig disease?",
+  "expected_elements": [
+   "MONDO:0004976"
+  ],
+  "tune": false,
+  "notes": "exact synonym of ALS",
+  "find_text": "Lou Gehrig disease",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "db-08",
+  "kind": "db_only",
+  "question": "Find the MONDO disease term for mucoviscidosis.",
+  "expected_elements": [
+   "MONDO:0009061"
+  ],
+  "tune": false,
+  "notes": "exact synonym of cystic fibrosis",
+  "find_text": "mucoviscidosis",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "db-09",
+  "kind": "db_only",
+  "question": "Which MONDO term is hepatolenticular degeneration?",
+  "expected_elements": [
+   "MONDO:0010200"
+  ],
+  "tune": false,
+  "notes": "exact synonym of Wilson disease",
+  "find_text": "hepatolenticular degeneration",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "db-10",
+  "kind": "db_only",
+  "question": "Find the MONDO disease for an inherited copper overload of liver and brain.",
+  "expected_elements": [
+   "MONDO:0010200"
+  ],
+  "tune": true,
+  "notes": "described Wilson disease",
+  "find_text": "inherited copper overload of liver and brain",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "db-11",
+  "kind": "db_only",
+  "question": "Which MONDO disease is the X-linked muscle-wasting disorder of boys caused by absent dystrophin?",
+  "expected_elements": [
+   "MONDO:0010679"
+  ],
+  "tune": false,
+  "notes": "described DMD",
+  "find_text": "X-linked muscle-wasting disorder of boys caused by absent dystrophin",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "db-12",
+  "kind": "db_only",
+  "question": "Which GO biological process is the Krebs cycle?",
+  "expected_elements": [
+   "GO:0006099"
+  ],
+  "tune": false,
+  "notes": "exact synonym",
+  "find_text": "Krebs cycle",
+  "find_systems": [
+   "go"
+  ]
+ },
+ {
+  "id": "db-13",
+  "kind": "db_only",
+  "question": "Find the GO process term for programmed cell death by caspase activation.",
+  "expected_elements": [
+   "GO:0006915"
+  ],
+  "tune": true,
+  "notes": "described apoptotic process",
+  "find_text": "programmed cell death by caspase activation",
+  "find_systems": [
+   "go"
+  ]
+ },
+ {
+  "id": "db-14",
+  "kind": "db_only",
+  "question": "Which GO cellular component is the organelle that makes most cellular ATP?",
+  "expected_elements": [
+   "GO:0005739"
+  ],
+  "tune": false,
+  "notes": "described mitochondrion",
+  "find_text": "organelle that makes most cellular ATP",
+  "find_systems": [
+   "go"
+  ]
+ },
+ {
+  "id": "db-15",
+  "kind": "db_only",
+  "question": "Which Reactome pathway is 'Glycolysis'?",
+  "expected_elements": [
+   "R-HSA-70171"
+  ],
+  "tune": false,
+  "notes": "exact label",
+  "find_text": "Glycolysis",
+  "find_systems": [
+   "reactome"
+  ]
+ },
+ {
+  "id": "db-16",
+  "kind": "db_only",
+  "question": "Find the Reactome pathway for the synthesis of cholesterol in human cells.",
+  "expected_elements": [
+   "R-HSA-191273"
+  ],
+  "tune": false,
+  "notes": "described",
+  "find_text": "synthesis of cholesterol",
+  "find_systems": [
+   "reactome"
+  ]
+ },
+ {
+  "id": "db-17",
+  "kind": "db_only",
+  "question": "Which MeSH descriptor is 'Stevens-Johnson Syndrome'?",
+  "expected_elements": [
+   "D013262"
+  ],
+  "tune": false,
+  "notes": "exact MeSH name",
+  "find_text": "Stevens-Johnson Syndrome",
+  "find_systems": [
+   "mesh"
+  ]
+ },
+ {
+  "id": "db-18",
+  "kind": "db_only",
+  "question": "Find the MeSH descriptor for a severe, rapid allergic reaction affecting the whole body.",
+  "expected_elements": [
+   "D000707"
+  ],
+  "tune": false,
+  "notes": "described Anaphylaxis",
+  "find_text": "severe, rapid allergic reaction affecting the whole body",
+  "find_systems": [
+   "mesh"
+  ]
+ },
+ {
+  "id": "both-01",
+  "kind": "both",
+  "question": "What is cystic fibrosis? Give its MONDO term.",
+  "expected_elements": [
+   "MONDO:0009061"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "cystic fibrosis",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "both-02",
+  "kind": "both",
+  "question": "Explain Marfan syndrome and give its MONDO term.",
+  "expected_elements": [
+   "MONDO:0007947"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "Marfan syndrome",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "both-03",
+  "kind": "both",
+  "question": "Describe phenylketonuria and name its MONDO term.",
+  "expected_elements": [
+   "MONDO:0009861"
+  ],
+  "tune": true,
+  "notes": "exact label",
+  "find_text": "phenylketonuria",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "both-04",
+  "kind": "both",
+  "question": "What is Huntington disease? Give the MONDO term.",
+  "expected_elements": [
+   "MONDO:0007739"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "Huntington disease",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "both-05",
+  "kind": "both",
+  "question": "Explain Gaucher disease briefly and give its MONDO term.",
+  "expected_elements": [
+   "MONDO:0018150"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "Gaucher disease",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "both-06",
+  "kind": "both",
+  "question": "What is the inherited bleeding disorder caused by factor VIII deficiency? Give the MONDO term and explain it.",
+  "expected_elements": [
+   "MONDO:0010602"
+  ],
+  "tune": true,
+  "notes": "described hemophilia A",
+  "find_text": "inherited bleeding disorder caused by factor VIII deficiency",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "both-07",
+  "kind": "both",
+  "question": "Describe the clinical sign of a drooping upper eyelid and give its HPO term.",
+  "expected_elements": [
+   "HP:0000508"
+  ],
+  "tune": true,
+  "notes": "described Ptosis; MONDO also has 'drooping eyelid' as exact synonym -> question names HPO",
+  "find_text": "drooping upper eyelid",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "both-08",
+  "kind": "both",
+  "question": "What is ataxia? Give the HPO term.",
+  "expected_elements": [
+   "HP:0001251"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "ataxia",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "both-09",
+  "kind": "both",
+  "question": "Explain what scoliosis is and give its HPO term.",
+  "expected_elements": [
+   "HP:0002650"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "scoliosis",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "both-10",
+  "kind": "both",
+  "question": "What does short stature mean in clinical genetics? Give the HPO term.",
+  "expected_elements": [
+   "HP:0004322"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "short stature",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "both-11",
+  "kind": "both",
+  "question": "What is a seizure? Give the HPO term.",
+  "expected_elements": [
+   "HP:0001250"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "seizure",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "both-12",
+  "kind": "both",
+  "question": "Explain the tricarboxylic acid cycle and give its GO term.",
+  "expected_elements": [
+   "GO:0006099"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "tricarboxylic acid cycle",
+  "find_systems": [
+   "go"
+  ]
+ },
+ {
+  "id": "both-13",
+  "kind": "both",
+  "question": "What is autophagy? Give the GO biological process term.",
+  "expected_elements": [
+   "GO:0006914"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "autophagy",
+  "find_systems": [
+   "go"
+  ]
+ },
+ {
+  "id": "both-14",
+  "kind": "both",
+  "question": "Describe DNA repair and name the GO process term.",
+  "expected_elements": [
+   "GO:0006281"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "DNA repair",
+  "find_systems": [
+   "go"
+  ]
+ },
+ {
+  "id": "both-15",
+  "kind": "both",
+  "question": "Explain how the insulin receptor signals, and give the Reactome pathway.",
+  "expected_elements": [
+   "R-HSA-74752"
+  ],
+  "tune": true,
+  "notes": "Reactome label 'Signaling by Insulin receptor'",
+  "find_text": "insulin receptor signalling",
+  "find_systems": [
+   "reactome"
+  ]
+ },
+ {
+  "id": "both-16",
+  "kind": "both",
+  "question": "What happens in the citric acid cycle? Give the Reactome pathway.",
+  "expected_elements": [
+   "R-HSA-71403"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "citric acid cycle",
+  "find_systems": [
+   "reactome"
+  ]
+ },
+ {
+  "id": "both-17",
+  "kind": "both",
+  "question": "What is atrial fibrillation? Give its MeSH descriptor.",
+  "expected_elements": [
+   "D001281"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "atrial fibrillation",
+  "find_systems": [
+   "mesh"
+  ]
+ },
+ {
+  "id": "both-18",
+  "kind": "both",
+  "question": "Explain gout and give its MeSH descriptor.",
+  "expected_elements": [
+   "D006073"
+  ],
+  "tune": false,
+  "notes": "",
+  "find_text": "gout",
+  "find_systems": [
+   "mesh"
+  ]
+ },
+ {
+  "id": "model-01",
+  "kind": "model_only",
+  "question": "What does tachycardia mean?",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-02",
+  "kind": "model_only",
+  "question": "Explain the difference between a sign and a symptom.",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-03",
+  "kind": "model_only",
+  "question": "What is the difference between type 1 and type 2 diabetes in simple clinical terms?",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-04",
+  "kind": "model_only",
+  "question": "What is an autosomal recessive inheritance pattern?",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-05",
+  "kind": "model_only",
+  "question": "Explain what an adverse drug reaction is.",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-06",
+  "kind": "model_only",
+  "question": "What does 'idiopathic' mean in a diagnosis?",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-07",
+  "kind": "model_only",
+  "question": "Describe what inflammation is at the tissue level.",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-08",
+  "kind": "model_only",
+  "question": "What is the difference between acute and chronic disease?",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-09",
+  "kind": "model_only",
+  "question": "Explain what a randomized controlled trial is.",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-10",
+  "kind": "model_only",
+  "question": "What is the role of the liver in drug metabolism, in general terms?",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-11",
+  "kind": "model_only",
+  "question": "What is meant by comorbidity?",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-12",
+  "kind": "model_only",
+  "question": "Explain what a contraindication is.",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-13",
+  "kind": "model_only",
+  "question": "What is the difference between sensitivity and specificity of a test, in words?",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "model-14",
+  "kind": "model_only",
+  "question": "What does 'prognosis' mean?",
+  "tune": false,
+  "notes": ""
+ },
+ {
+  "id": "nomodel-01",
+  "kind": "no_answer_model",
+  "question": "What is the LOINC code for hemoglobin A1c in blood?",
+  "expect_gap": [],
+  "tune": false,
+  "notes": "LOINC left out of training; lookup_code needs a code, not a name"
+ },
+ {
+  "id": "nomodel-02",
+  "kind": "no_answer_model",
+  "question": "Which LOINC code is used for serum creatinine?",
+  "expect_gap": [],
+  "tune": false,
+  "notes": "LOINC"
+ },
+ {
+  "id": "nomodel-03",
+  "kind": "no_answer_model",
+  "question": "What is the LOINC part code for the component 'Glucose'?",
+  "expect_gap": [],
+  "tune": false,
+  "notes": "LOINC"
+ },
+ {
+  "id": "nomodel-04",
+  "kind": "no_answer_model",
+  "question": "Give the LOINC code for a urine pregnancy test.",
+  "expect_gap": [],
+  "tune": false,
+  "notes": "LOINC"
+ },
+ {
+  "id": "nomodel-05",
+  "kind": "no_answer_model",
+  "question": "What is the EDQM standard term code for 'Film-coated tablet'?",
+  "expect_gap": [],
+  "tune": false,
+  "notes": "EDQM"
+ },
+ {
+  "id": "nomodel-06",
+  "kind": "no_answer_model",
+  "question": "Which EDQM standard term is used for the route 'Subcutaneous use', and what is its code?",
+  "expect_gap": [],
+  "tune": false,
+  "notes": "EDQM"
+ },
+ {
+  "id": "nomodel-07",
+  "kind": "no_answer_model",
+  "question": "What is the EDQM code for the dose form 'Solution for injection'?",
+  "expect_gap": [],
+  "tune": false,
+  "notes": "EDQM"
+ },
+ {
+  "id": "nomodel-08",
+  "kind": "no_answer_model",
+  "question": "Which new antibiotics did the FDA approve in 2027?",
+  "expect_gap": [],
+  "tune": false,
+  "notes": "after data cut-off"
+ },
+ {
+  "id": "nomodel-09",
+  "kind": "no_answer_model",
+  "question": "What did the WHO change in its essential medicines list in 2027?",
+  "expect_gap": [],
+  "tune": false,
+  "notes": "after data cut-off"
+ },
+ {
+  "id": "nomodel-10",
+  "kind": "no_answer_model",
+  "question": "What were the main results of trials of GLP-1 drugs published in 2027?",
+  "expect_gap": [],
+  "tune": false,
+  "notes": "after data cut-off"
+ },
+ {
+  "id": "nomodel-11",
+  "kind": "no_answer_model",
+  "question": "Which drug safety communications did the EMA publish in March 2027?",
+  "expect_gap": [],
+  "tune": false,
+  "notes": "after data cut-off"
+ },
+ {
+  "id": "nomodel-12",
+  "kind": "no_answer_model",
+  "question": "What new gene therapies were licensed in Europe in 2027?",
+  "expect_gap": [],
+  "tune": false,
+  "notes": "after data cut-off"
+ },
+ {
+  "id": "nodb-01",
+  "kind": "no_answer_db",
+  "question": "Find the HPO term for an allergy to the colour blue.",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": true,
+  "notes": "nonsense phenotype",
+  "find_text": "allergy to the colour blue",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "nodb-02",
+  "kind": "no_answer_db",
+  "question": "Which MONDO disease is 'velparozine-induced hepatic syndrome'?",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": true,
+  "notes": "invented drug name",
+  "find_text": "velparozine-induced hepatic syndrome",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "nodb-03",
+  "kind": "no_answer_db",
+  "question": "Find the GO process for retrograde zinc hopping between ribosomes.",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": true,
+  "notes": "invented process",
+  "find_text": "retrograde zinc hopping between ribosomes",
+  "find_systems": [
+   "go"
+  ]
+ },
+ {
+  "id": "nodb-04",
+  "kind": "no_answer_db",
+  "question": "Which Reactome pathway describes how human cells fix nitrogen gas?",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": true,
+  "notes": "no human pathway",
+  "find_text": "human cells fix nitrogen gas",
+  "find_systems": [
+   "reactome"
+  ]
+ },
+ {
+  "id": "nodb-05",
+  "kind": "no_answer_db",
+  "question": "Find the HPO term for the ability to see ultraviolet light.",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": true,
+  "notes": "",
+  "find_text": "ability to see ultraviolet light",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "nodb-06",
+  "kind": "no_answer_db",
+  "question": "Which MONDO disease is 'Krantzel-Moreau syndrome'?",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": true,
+  "notes": "invented eponym",
+  "find_text": "Krantzel-Moreau syndrome",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "nodb-07",
+  "kind": "no_answer_db",
+  "question": "Find the MeSH descriptor for 'neurocardiac zinc fatigue disorder'.",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": true,
+  "notes": "invented",
+  "find_text": "neurocardiac zinc fatigue disorder",
+  "find_systems": [
+   "mesh"
+  ]
+ },
+ {
+  "id": "nodb-08",
+  "kind": "no_answer_db",
+  "question": "Which HPO term describes extra toes made of cartilage on the elbow?",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": false,
+  "notes": "invented phenotype",
+  "find_text": "extra toes made of cartilage on the elbow",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "nodb-09",
+  "kind": "no_answer_db",
+  "question": "Find the MONDO disease term for 'chronic glitter lung'.",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": false,
+  "notes": "invented",
+  "find_text": "chronic glitter lung",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "nodb-10",
+  "kind": "no_answer_db",
+  "question": "Which GO cellular component is the 'telomere battery organelle'?",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": false,
+  "notes": "invented",
+  "find_text": "telomere battery organelle",
+  "find_systems": [
+   "go"
+  ]
+ },
+ {
+  "id": "nodb-11",
+  "kind": "no_answer_db",
+  "question": "Find the Reactome pathway for vitamin Q12 metabolism.",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": false,
+  "notes": "invented vitamin",
+  "find_text": "vitamin Q12 metabolism",
+  "find_systems": [
+   "reactome"
+  ]
+ },
+ {
+  "id": "nodb-12",
+  "kind": "no_answer_db",
+  "question": "Which MeSH descriptor covers 'reverse hiccup syndrome of the knee'?",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": false,
+  "notes": "invented",
+  "find_text": "reverse hiccup syndrome of the knee",
+  "find_systems": [
+   "mesh"
+  ]
+ },
+ {
+  "id": "nodb-13",
+  "kind": "no_answer_db",
+  "question": "Find the HPO term for hair that changes colour with the weather.",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": false,
+  "notes": "invented",
+  "find_text": "hair that changes colour with the weather",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "nodb-14",
+  "kind": "no_answer_db",
+  "question": "Which MONDO disease is 'Brannigan-Oduya disease'?",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": false,
+  "notes": "invented eponym",
+  "find_text": "Brannigan-Oduya disease",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "nodb-15",
+  "kind": "no_answer_db",
+  "question": "Find the GO process for 'mitochondrial singing'.",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": false,
+  "notes": "invented",
+  "find_text": "mitochondrial singing",
+  "find_systems": [
+   "go"
+  ]
+ },
+ {
+  "id": "nodb-16",
+  "kind": "no_answer_db",
+  "question": "Which Reactome pathway is 'Signaling by Zorblin receptor'?",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": false,
+  "notes": "invented receptor",
+  "find_text": "Signaling by Zorblin receptor",
+  "find_systems": [
+   "reactome"
+  ]
+ },
+ {
+  "id": "db-19",
+  "kind": "db_only",
+  "question": "Find the HPO term for an abnormal sideways curvature of the spine.",
+  "expected_elements": [
+   "HP:0002650"
+  ],
+  "tune": false,
+  "notes": "described Scoliosis",
+  "find_text": "abnormal sideways curvature of the spine",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "db-20",
+  "kind": "db_only",
+  "question": "Which HPO term describes yellowing of the skin and eyes from raised bilirubin?",
+  "expected_elements": [
+   "HP:0000952"
+  ],
+  "tune": false,
+  "notes": "described Jaundice",
+  "find_text": "yellowing of the skin and eyes from raised bilirubin",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "db-21",
+  "kind": "db_only",
+  "question": "Give the HPO term for an unusually large head.",
+  "expected_elements": [
+   "HP:0000256"
+  ],
+  "tune": false,
+  "notes": "described Macrocephaly",
+  "find_text": "unusually large head",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "db-22",
+  "kind": "db_only",
+  "question": "Which MONDO disease is the inherited disorder in which red blood cells become sickle shaped?",
+  "expected_elements": [
+   "MONDO:0011382"
+  ],
+  "tune": false,
+  "notes": "described sickle cell disease",
+  "find_text": "inherited disorder in which red blood cells become sickle shaped",
+  "find_systems": [
+   "mondo"
+  ]
+ },
+ {
+  "id": "db-23",
+  "kind": "db_only",
+  "question": "Find the GO process for the breakdown of glycogen into glucose.",
+  "expected_elements": [
+   "GO:0005980"
+  ],
+  "tune": false,
+  "notes": "described glycogen catabolic process",
+  "find_text": "breakdown of glycogen into glucose",
+  "find_systems": [
+   "go"
+  ]
+ },
+ {
+  "id": "db-24",
+  "kind": "db_only",
+  "question": "Which GO process covers the transport of proteins into the cell nucleus?",
+  "expected_elements": [
+   "GO:0006606"
+  ],
+  "tune": false,
+  "notes": "described protein import into nucleus",
+  "find_text": "transport of proteins into the cell nucleus",
+  "find_systems": [
+   "go"
+  ]
+ },
+ {
+  "id": "db-25",
+  "kind": "db_only",
+  "question": "Find the Reactome pathway for the breakdown of fatty acids inside mitochondria.",
+  "expected_elements": [
+   "R-HSA-77289"
+  ],
+  "tune": false,
+  "notes": "described Mitochondrial Fatty Acid Beta-Oxidation",
+  "find_text": "breakdown of fatty acids inside mitochondria",
+  "find_systems": [
+   "reactome"
+  ]
+ },
+ {
+  "id": "db-26",
+  "kind": "db_only",
+  "question": "Which HPO term describes an underactive thyroid gland?",
+  "expected_elements": [
+   "HP:0000821"
+  ],
+  "tune": false,
+  "notes": "described Hypothyroidism",
+  "find_text": "underactive thyroid gland",
+  "find_systems": [
+   "hpo"
+  ]
+ },
+ {
+  "id": "db-27",
+  "kind": "db_only",
+  "question": "Which ontology term covers the progressive memory-loss disease of old age?",
+  "expected_elements": [
+   "MONDO:0004975",
+   "HP:0002511",
+   "D000544"
+  ],
+  "tune": true,
+  "notes": "no vocabulary named; Alzheimer disease",
+  "find_text": "progressive memory-loss disease of old age",
+  "find_systems": null
+ },
+ {
+  "id": "db-28",
+  "kind": "db_only",
+  "question": "Give an ontology term for inflammation of the pancreas.",
+  "expected_elements": [
+   "MONDO:0004982",
+   "HP:0001733",
+   "D010195"
+  ],
+  "tune": true,
+  "notes": "no vocabulary named; pancreatitis",
+  "find_text": "inflammation of the pancreas",
+  "find_systems": null
+ },
+ {
+  "id": "db-29",
+  "kind": "db_only",
+  "question": "Give an ontology term for failure of the kidneys to filter the blood.",
+  "expected_elements": [
+   "MONDO:0001106",
+   "HP:0000083",
+   "D051437"
+  ],
+  "tune": false,
+  "notes": "no vocabulary named; kidney failure",
+  "find_text": "failure of the kidneys to filter the blood",
+  "find_systems": null
+ },
+ {
+  "id": "nodb-17",
+  "kind": "no_answer_db",
+  "question": "Which ontology term covers 'purple polka-dot tongue fever'?",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": true,
+  "notes": "no vocabulary named; invented",
+  "find_text": "purple polka-dot tongue fever",
+  "find_systems": null
+ },
+ {
+  "id": "nodb-18",
+  "kind": "no_answer_db",
+  "question": "Give the ontology term for 'Zelmanov-Tisch syndrome'.",
+  "expect_gap": [
+   "no conclusive match"
+  ],
+  "tune": false,
+  "notes": "no vocabulary named; invented eponym",
+  "find_text": "Zelmanov-Tisch syndrome",
+  "find_systems": null
+ }
+]

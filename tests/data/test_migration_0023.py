@@ -79,7 +79,8 @@ def test_0023_seeded_limit_equals_config():
     assert config.API_RESULT_LIMITS["passage_time_budget_ms"] == (110000, 110000)
     # The other lookups keep their 20 s budget.
     assert config.API_RESULT_LIMITS["time_budget_ms"] == (20000, 20000)
-    assert len(config.API_RESULT_LIMITS) == 29
+    # 29 at 0023; 0024 adds "terms" (30).
+    assert len(config.API_RESULT_LIMITS) == 30
     assert "ON CONFLICT (family) DO NOTHING" in text
     assert text.index("VALUES ('passage_time_budget_ms'") < text.index("CREATE OR REPLACE FUNCTION")
 

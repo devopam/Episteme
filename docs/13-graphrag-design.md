@@ -138,7 +138,7 @@ Built 2026-12-02 in `src/episteme/harness/qa/` (spec `superpowers/specs/2026-12-
 |---|---|
 | `model.py` | The only place that builds the PydanticAI model (OpenAI-compatible, no client retries, temperature 0.0, seed 7). `check_server` reads `/v1/models` and refuses when the server is down or does not list `EPISTEME_HARNESS_MODEL`. It returns the models list and the `build_info` and `model_path` of llama-server `/props` for the trace snapshot. |
 | `evidence.py` | The evidence store of one run (thread-safe) and `GAP_PREFIXES`, the one list of gap notes. |
-| `tools.py` | The 12 tools: `translate_question`, `search_passages`, `literature_by_terms`, `literature_by_substance`, `resolve_entity`, `approval_status`, `safety_actions`, `current_label`, `label_section_text`, `label_changes`, `trials`, `faers_counts`. |
+| `tools.py` | The 13 tools: `translate_question`, `find_terms`, `search_passages`, `literature_by_terms`, `literature_by_substance`, `resolve_entity`, `approval_status`, `safety_actions`, `current_label`, `label_section_text`, `label_changes`, `trials`, `faers_counts`. |
 | `plan.py` | The typed plan and its check. |
 | `answer.py` | The typed answer, the post-answer checks and `finalize`. |
 | `run.py` | One question end to end, the limits and the trace events. |

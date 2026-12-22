@@ -21,10 +21,10 @@ def test_allowed_tools_are_the_qatools_methods():
         n for n, m in inspect.getmembers(QATools, inspect.isfunction) if not n.startswith("_")
     }
     assert set(ALLOWED_TOOLS) == public
-    assert len(ALLOWED_TOOLS) == 12
+    assert len(ALLOWED_TOOLS) == 13
     assert "translate_question" in ALLOWED_TOOLS and "faers_counts" in ALLOWED_TOOLS
     # An explicit tuple: every name is a QATools method, each named once.
-    assert isinstance(ALLOWED_TOOLS, tuple) and len(set(ALLOWED_TOOLS)) == 12
+    assert isinstance(ALLOWED_TOOLS, tuple) and len(set(ALLOWED_TOOLS)) == 13
     for name in ALLOWED_TOOLS:
         assert inspect.isfunction(getattr(QATools, name, None)), name
 
@@ -64,3 +64,37 @@ def test_empty_plan_and_empty_parts_rejected():
     problems = check_plan(_plan((" ", "trial", [])), ALLOWED, 4, 5)
     assert "sub-question 1: write its text" in problems
     assert "sub-question 1: name the tools it needs" in problems
+
+
+def test_model_only_plan_without_tools_passes():
+    plan = _plan(("what is hypertension", "model_only", []))
+    assert check_plan(plan, ALLOWED, 4, 5) == []
+
+
+def test_model_only_with_tools_fails():
+    plan = _plan(("x", "model_only", ["search_passages"]))
+    assert check_plan(plan, ALLOWED, 4, 5) == ["sub-question 1: model_only needs no tools"]
+
+
+def test_other_kind_without_tools_still_fails():
+    for kind in ("literature", "drug_fact", "label_change", "trial", "safety", "ontology"):
+        problems = check_plan(_plan(("x", kind, [])), ALLOWED, 4, 5)
+        assert problems == ["sub-question 1: name the tools it needs"], kind
+    # model_only is a plan of its own: next to another sub-question it needs tools too.
+    plan = _plan(("a", "model_only", []), ("b", "trial", ["trials"]))
+    assert "sub-question 1: name the tools it needs" in check_plan(plan, ALLOWED, 4, 5)
+
+
+def test_plan_instructions_name_find_terms_and_model_only():
+    from episteme.harness.qa.run import PLAN_INSTRUCTIONS
+
+    assert "ontology" in PLAN_INSTRUCTIONS and "model_only" in PLAN_INSTRUCTIONS
+    flat = " ".join(PLAN_INSTRUCTIONS.split())
+    assert (
+        "An ontology question: find_terms with the medical name of the concept when you know "
+        "it, the most specific name first (for example the neonatal form of a finding). When "
+        "find_terms gives no conclusive match, call it again with the broader medical name, "
+        "then with the described words." in flat
+    )
+    assert "Name as few tools as the question needs" in PLAN_INSTRUCTIONS
+    assert "{max_hops}" in PLAN_INSTRUCTIONS

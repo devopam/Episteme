@@ -1,0 +1,41 @@
+format-version: 1.2
+data-version: releases/2026-11-04
+ontology: mondo
+
+[Term]
+id: MONDO:0005015
+name: diabetes mellitus
+def: "A metabolic disease with high blood glucose." [MONDO:ref]
+synonym: "diabetes" EXACT []
+
+[Term]
+id: MONDO:0005148
+name: type 2 diabetes mellitus
+def: "A diabetes mellitus with insulin resistance." [MONDO:ref]
+synonym: "T2DM" EXACT []
+synonym: "diabetes" EXACT []
+synonym: "adult-onset diabetes" RELATED []
+synonym: "metabolic disorder" BROAD []
+synonym: "insulin-resistant type" NARROW []
+is_a: MONDO:0005015 ! diabetes mellitus
+
+[Term]
+id: MONDO:0009999
+name: obsolete NIDDM
+is_obsolete: true
+replaced_by: MONDO:0005148
+
+[Term]
+id: MONDO:0009998
+name: obsolete with outside replacement
+is_obsolete: true
+replaced_by: ENVO:03000144
+
+[Term]
+id: UBERON:0000955
+name: brain
+synonym: "encephalon" EXACT []
+
+[Term]
+id: http://purl.obolibrary.org/obo/FOO_0001
+name: imported iri term
