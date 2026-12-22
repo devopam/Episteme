@@ -206,7 +206,7 @@ def test_unknown_system_refused_without_db_call(systems):
 
 def test_settings_defaults_and_env(monkeypatch):
     s = config.get_settings()
-    assert s.find_terms_min_score == 0.0 and s.find_terms_min_margin == 0.0
+    assert s.find_terms_min_score == 0.95 and s.find_terms_min_margin == 0.03
     assert s.find_terms_min_score == config.DEFAULT_FIND_TERMS_MIN_SCORE
     assert s.find_terms_min_margin == config.DEFAULT_FIND_TERMS_MIN_MARGIN
     monkeypatch.setenv("EPISTEME_FIND_TERMS_MIN_SCORE", "0.7")

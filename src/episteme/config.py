@@ -263,10 +263,11 @@ DEFAULT_MEDCPT_BATCH = 32
 # Ontology term vectors: elements per transaction of ``embed_terms``
 # (EPISTEME_ONTO_EMBED_BATCH; the CLI ``--batch`` overrides it).
 DEFAULT_ONTO_EMBED_BATCH = 32
-# find_terms conclusive rule (EPISTEME_FIND_TERMS_MIN_SCORE / _MIN_MARGIN): 0 until tune-terms
-# sets them from the tune entries of the verify set r2.
-DEFAULT_FIND_TERMS_MIN_SCORE = 0.0
-DEFAULT_FIND_TERMS_MIN_MARGIN = 0.0
+# find_terms conclusive rule (EPISTEME_FIND_TERMS_MIN_SCORE / _MIN_MARGIN), on the cosine
+# re-score. Tuned 2026-12-22 on episteme with the verify set r2 (rulings R15, R16): 0 wrong
+# cited answers on the 17 tune and 24 held-out vector rows; no no_answer_db entry above 0.877.
+DEFAULT_FIND_TERMS_MIN_SCORE = 0.95
+DEFAULT_FIND_TERMS_MIN_MARGIN = 0.03
 # find_terms re-score (EPISTEME_FIND_TERMS_CANDIDATES / _KEEP): vector candidates asked of the
 # database (1..50; 50 is the maximum of the limit family ``terms``) and terms kept after the
 # cosine re-score (1..candidates).

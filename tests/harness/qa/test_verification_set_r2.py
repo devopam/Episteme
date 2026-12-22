@@ -51,4 +51,6 @@ def test_find_kinds_have_find_text_and_systems():
     for e in _entries():
         if e["kind"] in FIND_KINDS:
             assert e.get("find_text"), e["id"]
-            assert e.get("find_systems"), e["id"]
+            # null: no vocabulary named, find_terms searches all five systems
+            assert "find_systems" in e, e["id"]
+            assert e["find_systems"] is None or e["find_systems"], e["id"]
