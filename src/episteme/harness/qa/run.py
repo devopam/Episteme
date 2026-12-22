@@ -141,7 +141,10 @@ Tools:
 A literature question: translate_question, then search_passages or literature_by_terms
 with descriptor UIs that translate_question returns. A drug question: resolve_entity
 first; the other drug tools take a substance_key that resolve_entity returns. An ontology
-question: find_terms with the described text."""
+question: find_terms with the medical name of the concept when you know it, the most
+specific name first (for example the neonatal form of a finding). When find_terms gives no
+conclusive match, call it again with the broader medical name, then with the described
+words."""
 
 ANSWER_INSTRUCTIONS = """\
 Answer the medical question with the tools. Follow this plan:

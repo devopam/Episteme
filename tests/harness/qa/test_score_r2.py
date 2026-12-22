@@ -161,3 +161,34 @@ def test_status_over_context_fails(kind):
     entry = _entry(kind, expected_elements=["HP:1"])
     row = score_question(entry, _result(final=False, status="over_context"))
     assert row["element_ok"] is False
+
+
+def test_fallback_elements_score_ok_with_level():
+    entry = _entry("both", expected_elements=["HP:2"], fallback_elements=["HP:1"])
+    specific = score_question(entry, _result([_stmt("term:HP:2")], calls=FIND))
+    assert specific["element_ok"] is True and specific["element_level"] == "specific"
+    fallback = score_question(entry, _result([_stmt("term:HP:1")], calls=FIND))
+    assert fallback["element_ok"] is True and fallback["element_level"] == "fallback"
+    both = score_question(entry, _result([_stmt("term:HP:1", "term:HP:2")], calls=FIND))
+    assert both["element_ok"] is False and both["element_level"] is None
+    other = score_question(entry, _result([_stmt("term:HP:9")], calls=FIND))
+    assert other["element_ok"] is False and other["element_level"] is None
+    plain = score_question(
+        _entry("both", expected_elements=["HP:2"]), _result([_stmt("term:HP:1")])
+    )
+    assert plain["element_ok"] is False and plain["element_level"] is None
+    assert score_question(_entry("model_only"), _result())["element_level"] is None
+
+
+def test_fallback_elements_set_problems():
+    from episteme.harness.qa.score import r2_set_problems
+
+    ok = _entry("both", expected_elements=["A"], fallback_elements=["B"])
+    assert r2_set_problems([ok]) == []
+    bad = [
+        _entry("both", expected_elements=["A"], fallback_elements=[]),
+        _entry("both", expected_elements=["A"], fallback_elements=["A"]),
+        _entry("no_answer_db", expect_gap=["g"], fallback_elements=["B"]),
+        _entry("model_only", fallback_elements=["B"]),
+    ]
+    assert len(r2_set_problems(bad)) == 4

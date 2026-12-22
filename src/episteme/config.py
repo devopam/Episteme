@@ -265,13 +265,13 @@ DEFAULT_MEDCPT_BATCH = 32
 DEFAULT_ONTO_EMBED_BATCH = 32
 # find_terms conclusive rule (EPISTEME_FIND_TERMS_MIN_SCORE / _MIN_MARGIN), on the cosine
 # re-score. Tuned 2026-12-22 on episteme with the verify set r2 (rulings R15, R16): 0 wrong
-# cited answers on the 17 tune and 24 held-out vector rows; no no_answer_db entry above 0.877.
+# cited answers on the 19 tune entries (17 on the vector path; 14 right) and on the 24
+# held-out vector rows; no no_answer_db entry above 0.877.
 DEFAULT_FIND_TERMS_MIN_SCORE = 0.95
 DEFAULT_FIND_TERMS_MIN_MARGIN = 0.03
 # find_terms re-score (EPISTEME_FIND_TERMS_CANDIDATES / _KEEP): vector candidates asked of the
-# database (1..50; 50 is the maximum of the limit family ``terms``) and terms kept after the
-# cosine re-score (1..candidates).
-FIND_TERMS_CANDIDATES_MAX = 50
+# database (1..50; the maximum of the limit family ``terms``, ``FIND_TERMS_CANDIDATES_MAX``
+# below) and terms kept after the cosine re-score (1..candidates).
 DEFAULT_FIND_TERMS_CANDIDATES = 50
 DEFAULT_FIND_TERMS_KEEP = 10
 DEFAULT_HARNESS_MAX_CANDIDATES = 8
@@ -537,6 +537,9 @@ API_RESULT_LIMITS: dict[str, tuple[int, int]] = {
     # time_budget_ms.
     "passage_time_budget_ms": (110000, 110000),
 }
+# The most vector candidates ``find_terms`` asks of the database: the cap of the limit
+# family ``terms`` (read at call time by ``_get_find_terms_candidates``).
+FIND_TERMS_CANDIDATES_MAX = API_RESULT_LIMITS["terms"][1]
 _API_LIMIT_PREFIX = "EPISTEME_API_LIMIT_"
 
 

@@ -233,11 +233,13 @@ TOOL_KINDS = frozenset(ONTO_TOOL_KINDS)
 
 
 def verification_elements(verification: list[dict]) -> set[str]:
-    """The ``expected_elements`` ids of the verification set (round 2 entries), upper case."""
+    """The ``expected_elements`` and ``fallback_elements`` ids of the verification set
+    (round 2 entries), upper case: training must hold none of them."""
     return {
         str(x).strip().upper()
         for e in verification
-        for x in (e.get("expected_elements") or [])
+        for key in ("expected_elements", "fallback_elements")
+        for x in (e.get(key) or [])
         if str(x).strip()
     }
 

@@ -207,6 +207,9 @@ def _summary_of(
         for key in ("element_ok", "no_answer_ok", "model_only_ok"):
             counted = [r[key] for r in rows if not r.get("tune") and r.get(key) is not None]
             summary[key] = {"ok": sum(1 for v in counted if v), "of": len(counted)}
+        summary["element_fallback"] = sum(
+            1 for r in rows if not r.get("tune") and r.get("element_level") == "fallback"
+        )
     return summary
 
 

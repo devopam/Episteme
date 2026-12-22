@@ -42,7 +42,10 @@ items that ``finalize`` removed for an invented value (``value in background``),
 model-only answer is all background text.
 
 * ``element_ok`` (``both``, ``db_only``): the ``term:`` ids cited by the kept statements
-  include every ``expected_elements`` id and no other ``term:`` id. No answer: False.
+  equal the ``expected_elements`` ids, or equal the ``fallback_elements`` ids (a broader
+  term that the owner accepts only when the specific term is not found). No answer: False.
+  ``element_level`` is ``"specific"``, ``"fallback"`` or None (not ok, or not an element
+  kind).
 * ``no_answer_ok`` for ``no_answer_db``: status ``no_supported_answer``, a non-empty
   ``expect_gap`` list, and every ``expect_gap`` prefix starts a tool note that the
   model's gaps cover (the ``gaps_honest`` rule). For ``no_answer_model``: status
@@ -199,15 +202,20 @@ def _r2_scores(
         "tune": bool(entry.get("tune")),
         "judge": judge,
         "element_ok": None,
+        "element_level": None,
         "no_answer_ok": None,
         "model_only_ok": None,
     }
     if kind in ELEMENT_KINDS:
         expected = {str(e) for e in entry.get("expected_elements") or []}
+        fallback = {str(e) for e in entry.get("fallback_elements") or []}
+        cited = _cited_elements(final) if final is not None else None
         # An entry with no expected element is a set error: it never scores ok.
-        out["element_ok"] = (
-            bool(expected) and final is not None and _cited_elements(final) == expected
-        )
+        if expected and cited == expected:
+            out["element_level"] = "specific"
+        elif fallback and cited == fallback:
+            out["element_level"] = "fallback"
+        out["element_ok"] = out["element_level"] is not None
     elif kind == "no_answer_db":
         out["no_answer_ok"] = (
             final is not None
@@ -358,4 +366,12 @@ def r2_set_problems(entries: list[dict[str, Any]]) -> list[str]:
             out.append(f"{e.get('id')}: {kind} needs expected_elements")
         if kind == "no_answer_db" and not e.get("expect_gap"):
             out.append(f"{e.get('id')}: no_answer_db needs expect_gap")
+        if "fallback_elements" in e:
+            fallback = e["fallback_elements"]
+            if kind not in ELEMENT_KINDS:
+                out.append(f"{e.get('id')}: fallback_elements only on both or db_only")
+            elif not isinstance(fallback, list) or not fallback:
+                out.append(f"{e.get('id')}: fallback_elements must be a non-empty list")
+            elif set(map(str, fallback)) & set(map(str, e.get("expected_elements") or [])):
+                out.append(f"{e.get('id')}: fallback_elements overlap expected_elements")
     return out

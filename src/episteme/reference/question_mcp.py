@@ -605,8 +605,9 @@ class QuestionService:
         ``score`` of an exact term is None. ``score`` of a vector term is a cosine, in
         -1 to 1: the database returns ``find_terms_candidates`` candidates, each is
         re-scored as the cosine of the query vector and the better of the vectors of its
-        ``label`` and ``matched_text`` (the query encoder on both sides), and the first
-        ``find_terms_keep`` are kept, best first (ties by system, then element id). The
+        ``label`` and ``matched_text`` (the query encoder on both sides). All candidates
+        are returned, best first (ties by system, then element id); ``find_terms`` applies
+        the conclusive rule to all of them, then keeps ``find_terms_keep``. The
         raw database score is an inner product of the query encoder and the article
         encoder; it is not returned."""
         if not isinstance(text, str) or not text.strip():
@@ -646,7 +647,7 @@ class QuestionService:
             if r.get("kind") == "term"
         ]
         if rescore is not None and terms:
-            terms = self._rescore_terms(rescore, terms)[: settings.find_terms_keep]
+            terms = self._rescore_terms(rescore, terms)
         return terms, notes
 
     def _rescore_terms(
@@ -696,6 +697,8 @@ class QuestionService:
             searched = [s for s in ONTOLOGY_SYSTEMS if systems is None or s in systems]
             notes.append(f'no conclusive match: "{text}" in {", ".join(searched)}')
             terms = []
+        else:
+            terms = terms[: settings.find_terms_keep]
         for i, t in enumerate(terms, start=1):
             t["n"] = i
         return {"terms": terms, "notes": notes, "conclusive": conclusive}

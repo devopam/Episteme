@@ -52,7 +52,7 @@ def outcome(row: dict[str, Any], min_score: float, min_margin: float) -> dict[st
     if row["kind"] == "no_answer_db":
         right = not conclusive
     else:
-        right = conclusive and top in row["expected"]
+        right = conclusive and (top in row["expected"] or top in row.get("fallback", []))
     return {
         "id": row["id"],
         "kind": row["kind"],
@@ -112,6 +112,7 @@ def tune_rows(entries: list[dict[str, Any]], service: Any, err: TextIO) -> list[
                 "id": e["id"],
                 "kind": e["kind"],
                 "expected": list(e.get("expected_elements") or []),
+                "fallback": list(e.get("fallback_elements") or []),
                 "terms": terms,
             }
         )

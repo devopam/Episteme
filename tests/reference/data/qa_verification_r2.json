@@ -32,10 +32,13 @@
   "kind": "db_only",
   "question": "Give the HPO term for low muscle tone in an infant.",
   "expected_elements": [
+   "HP:0001319"
+  ],
+  "fallback_elements": [
    "HP:0001252"
   ],
   "tune": true,
-  "notes": "described; synonym 'Low muscle tone' -> Hypotonia",
+  "notes": "owner 2026-12-22: neonatal term first, Hypotonia only as fallback",
   "find_text": "low muscle tone in an infant",
   "find_systems": [
    "hpo"

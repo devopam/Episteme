@@ -155,3 +155,26 @@ def test_verify_judges_only_judged_kinds_with_the_flag(tmp_path):
     assert mo["judge"] == {"ok": True, "reason": "r"} and mo["model_only_ok"] is True
     assert db["judge"] is None
     assert data["summary"]["model_only_ok"] == {"ok": 1, "of": 1}
+
+
+def test_summary_counts_fallback_answers_apart(tmp_path):
+    from episteme.harness.qa.__main__ import _summary_of
+
+    base = {"kind": "both", "status": "answered", "tools_ok": True, "terms_ok": True}
+    rows = [
+        {**base, "id": "a", "element_ok": True, "element_level": "specific", "tune": False},
+        {**base, "id": "b", "element_ok": True, "element_level": "fallback", "tune": False},
+        {**base, "id": "c", "element_ok": True, "element_level": "fallback", "tune": True},
+    ]
+    for r in rows:
+        r.update(
+            no_answer_ok=None,
+            model_only_ok=None,
+            gaps_honest=True,
+            invented=0,
+            seconds=1.0,
+            unsupported_removed=0,
+            facts_carried=0.0,
+        )
+    s = _summary_of(rows, 3, False, False, True)
+    assert s["element_ok"] == {"ok": 2, "of": 2} and s["element_fallback"] == 1

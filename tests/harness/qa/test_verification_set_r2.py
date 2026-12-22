@@ -54,3 +54,10 @@ def test_find_kinds_have_find_text_and_systems():
             # null: no vocabulary named, find_terms searches all five systems
             assert "find_systems" in e, e["id"]
             assert e["find_systems"] is None or e["find_systems"], e["id"]
+
+
+def test_db03_neonatal_first_with_fallback():
+    e = next(x for x in _entries() if x["id"] == "db-03")
+    assert e["expected_elements"] == ["HP:0001319"]
+    assert e["fallback_elements"] == ["HP:0001252"]
+    assert e["find_text"] == "low muscle tone in an infant"

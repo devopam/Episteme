@@ -89,6 +89,12 @@ def test_plan_instructions_name_find_terms_and_model_only():
     from episteme.harness.qa.run import PLAN_INSTRUCTIONS
 
     assert "ontology" in PLAN_INSTRUCTIONS and "model_only" in PLAN_INSTRUCTIONS
-    assert "find_terms with the described text" in PLAN_INSTRUCTIONS
+    flat = " ".join(PLAN_INSTRUCTIONS.split())
+    assert (
+        "An ontology question: find_terms with the medical name of the concept when you know "
+        "it, the most specific name first (for example the neonatal form of a finding). When "
+        "find_terms gives no conclusive match, call it again with the broader medical name, "
+        "then with the described words." in flat
+    )
     assert "Name as few tools as the question needs" in PLAN_INSTRUCTIONS
     assert "{max_hops}" in PLAN_INSTRUCTIONS

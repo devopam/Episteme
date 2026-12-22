@@ -165,3 +165,31 @@ def test_outcome_cross_system_near_tie_is_right():
     assert outcome(row, 0.5, 0.25)["right"]
     same = _row("db_only", ["HP:1"], [_ts("HP:1", 0.75, "hpo"), _ts("HP:2", 0.625, "hpo")])
     assert not outcome(same, 0.5, 0.25)["conclusive"]
+
+
+def test_conclusive_top_in_fallback_counts_right():
+    row = {
+        "id": "f",
+        "kind": "db_only",
+        "expected": ["S"],
+        "fallback": ["B"],
+        "terms": [_t("B", 0.99), _t("C", 0.2)],
+    }
+    assert outcome(row, 0.9, 0.1)["right"] is True
+    other = {**row, "fallback": []}
+    assert outcome(other, 0.9, 0.1)["wrong"] is True
+
+
+def test_tune_rows_carry_fallback():
+    entries = [
+        {
+            "id": "a",
+            "kind": "db_only",
+            "tune": True,
+            "expected_elements": ["A"],
+            "fallback_elements": ["B"],
+            "find_text": "t",
+        }
+    ]
+    rows = tune_rows(entries, _Service(), io.StringIO())
+    assert rows[0]["fallback"] == ["B"]

@@ -339,12 +339,26 @@ def test_candidates_limit_passed_to_db():
     assert db.limits[1] == 37
 
 
-def test_keep_first_n_after_rescore():
+def test_raw_returns_all_candidates_find_terms_keeps_first_n():
     rows = [_row(f"HP:{i}", text=f"cos=0.{i}") for i in range(1, 6)]
     db = FakeDB(vector_rows=rows)
     svc, _ = _service(db, keep=2)
     terms, _ = svc.find_terms_raw("x")
-    assert [t["element_id"] for t in terms] == ["HP:5", "HP:4"]
+    assert [t["element_id"] for t in terms] == ["HP:5", "HP:4", "HP:3", "HP:2", "HP:1"]
+    out = svc.find_terms("x")
+    assert [t["element_id"] for t in out["terms"]] == ["HP:5", "HP:4"]
+
+
+def test_conclusive_rule_sees_same_system_competitor_beyond_keep():
+    rows = [
+        _row("HP:A", system="hpo", text="cos=0.97"),
+        _row("D1", system="mesh", text="cos=0.968"),
+        _row("HP:B", system="hpo", text="cos=0.96"),
+    ]
+    for keep in (2, 10):
+        svc, _ = _service(FakeDB(vector_rows=rows), min_score=0.95, min_margin=0.03, keep=keep)
+        out = svc.find_terms("x")
+        assert out["conclusive"] is False and out["terms"] == []
 
 
 def test_exact_match_skips_encoder_and_rescore():

@@ -751,3 +751,10 @@ def test_names_substance_whole_word():
     assert not names_substance("Metforminol", excluded)
     assert not names_substance("Valproic", excluded)
     assert not names_substance("Lisinopril", excluded)
+
+
+def test_verification_elements_include_fallback():
+    from episteme.sft.trajectories import verification_elements
+
+    ver = [{"expected_elements": ["HP:0001319"], "fallback_elements": ["hp:0001252"]}]
+    assert verification_elements(ver) == {"HP:0001319", "HP:0001252"}
