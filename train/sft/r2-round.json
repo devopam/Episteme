@@ -14,6 +14,15 @@
     "drug_fact": 900,
     "literature": 750
   },
+  "full_seeds": {
+    "both": 869,
+    "db_only": 567,
+    "no_answer_db": 418,
+    "model_only": 637,
+    "no_answer_model": 478,
+    "drug_fact": 637,
+    "literature": 425
+  },
   "onto_systems": {"mondo": 3, "hpo": 3, "go": 2, "reactome": 1, "mesh": 3},
   "no_answer_model_sources": {"loinc": 3, "edqm": 2, "after_cutoff": 2},
   "train_estimate": {"tokens_per_word": 1.4},
