@@ -262,3 +262,8 @@ def test_background_check_name_tokens_are_not_values():
 )
 def test_background_check_standalone_numbers_flagged(item):
     assert check_background(_bg(item))
+
+
+@pytest.mark.parametrize("item", ["The risk fell (HR-0.65).", "See PMID-12345678 for it."])
+def test_check_background_flags_ids_and_statistics_that_look_like_names(item):
+    assert check_background(_bg(item))

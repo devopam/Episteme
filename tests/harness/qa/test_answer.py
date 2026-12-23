@@ -801,3 +801,23 @@ def test_background_name_tokens_are_not_values(store_with_name_numbers):
 )
 def test_background_standalone_numbers_still_flagged(store_with_name_numbers, text):
     assert background_findings(_bg(text), store_with_name_numbers)
+
+
+def test_mask_name_tokens_masks_names_but_not_ids_decimals_or_statistics():
+    from episteme.harness.qa.answer import mask_name_tokens
+
+    assert mask_name_tokens("IL-18, COVID-19, CA-125, miR-155, CYP3A4, HbA1c, H1N1.") == (
+        "NAME, NAME, NAME, NAME, NAME, NAME, NAME."
+    )
+    for kept in ("PMID-12345678", "LOINC-2345-7", "HR-0.65", "OR-1.5", "NCT-123", "CI-95"):
+        assert mask_name_tokens(kept) == kept
+
+
+def test_mask_name_tokens_is_linear_on_a_long_letter_run():
+    import time
+
+    from episteme.harness.qa.answer import mask_name_tokens
+
+    start = time.perf_counter()
+    mask_name_tokens("A0" + "A" * 50_000 + "!")
+    assert time.perf_counter() - start < 1.0

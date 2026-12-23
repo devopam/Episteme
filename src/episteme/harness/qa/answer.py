@@ -641,10 +641,15 @@ def _evidence_numbers(store: EvidenceStore) -> set[str]:
     return out
 
 
-# A name token: letters, an optional hyphen, digits, then more letters or digits (IL-18,
-# COVID-19, CA-125, miR-155, CYP3A4, HbA1c, H1N1).
+# A name token: letters, an optional hyphen, 1 to 3 digits, then at most two groups of
+# letters with up to 3 digits (IL-18, COVID-19, CA-125, miR-155, CYP3A4, HbA1c, H1N1).
+# Not a name token: a decimal (HR-0.65), a run of 4 digits or more (PMID-12345678), or a
+# token with an id or statistic prefix (PMID, PMC, NCT, LOINC, MIM, HR, OR, RR, CI).
+# Each part has a fixed bound, so the match does not backtrack without limit.
+_NAME_PREFIX_EXCLUDED = r"(?:PMID|PMCID|PMC|NCT|LOINC|OMIM|MIM|aHR|aOR|HR|OR|RR|CI)-?\d"
 _NAME_TOKEN = re.compile(
-    r"(?<![A-Za-z0-9])[A-Za-z]+-?\d+(?:\.\d+)?(?:[A-Za-z]+\d*)*(?![A-Za-z0-9])"
+    rf"(?<![A-Za-z0-9.])(?!{_NAME_PREFIX_EXCLUDED})"
+    r"[A-Za-z]{1,12}-?\d{1,3}(?:[A-Za-z]{1,6}\d{0,3}){0,2}(?![A-Za-z0-9]|[.,]\d)"
 )
 
 
