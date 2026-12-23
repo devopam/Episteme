@@ -26,16 +26,26 @@ _UNLABELLED = (15, "UNIIT15", "Unlabelled Substance")
 # latest (17): neither is a seed.
 _NO_RECORD = (16, "UNIIT16", "Sertraline")
 _OLD_RECORD_ONLY = (17, "UNIIT17", "Citalopram")
+# Labelled, no record under their own name; found as reg_lookup finds them: by a 'name'
+# xref row (18), or by a family member (same moiety_key) that has a record (19 -> 20).
+_BY_XREF = (18, "UNIIT18", "Fluoxetine Hydrochloride")
+_BY_FAMILY = (19, "UNIIT19", "Bupropion Hydrochloride")
+_FAMILY_MOIETY = (20, "UNIIT20", "Bupropion")
 
 
 def _seed_rows(conn) -> None:
     with conn.cursor() as cur:
         rows = [(k, unii, name) for k, (unii, name) in _LABELLED.items()]
-        rows += [_UNLABELLED, _NO_RECORD, _OLD_RECORD_ONLY]
+        rows += [_UNLABELLED, _NO_RECORD, _OLD_RECORD_ONLY, _BY_XREF, _BY_FAMILY, _FAMILY_MOIETY]
         cur.executemany(
             "INSERT INTO episteme.substance (substance_key, unii, preferred_name, moiety_key) "
             "VALUES (%s, %s, %s, %s)",
-            [(k, unii, name, k) for k, unii, name in rows],
+            [(k, unii, name, 20 if k in (19, 20) else k) for k, unii, name in rows],
+        )
+        cur.execute(
+            "INSERT INTO episteme.substance_xref "
+            "(substance_key, id_type, id_value, method, confidence, source) "
+            "VALUES (18, 'name', 'fluoxetine', 'normalised_name', 1.0, 'fda_substance')"
         )
         # Metformin and Metformin Hydrochloride (from ref_db) get labels too; both are
         # excluded below ("metformin" as a whole word).
@@ -45,6 +55,8 @@ def _seed_rows(conn) -> None:
             "UNIIMET02",
             _NO_RECORD[1],
             _OLD_RECORD_ONLY[1],
+            _BY_XREF[1],
+            _BY_FAMILY[1],
         ]
         cur.executemany(
             "INSERT INTO episteme.label_substance (article_id, unii, ndc_product) "
@@ -60,7 +72,7 @@ def _seed_rows(conn) -> None:
     # Marketing records: names as episteme_api_internal.norm_name gives (lower case).
     # The unlabelled substance has a record too: the label row is still required.
     latest = ["lisinopril", "warfarin", "ondansetron", "amiodarone", "unlabelled substance"]
-    latest += ["metformin", "metformin hydrochloride"]
+    latest += ["metformin", "metformin hydrochloride", "fluoxetine", "bupropion"]
     add_release(
         conn,
         "fda_drugsfda",
@@ -95,7 +107,8 @@ def test_tool_question_seeds_drug_rows(ref_db):  # noqa: F811
     names = [r["topic"] for r in drug]
     assert len(set(names)) == 3
     labelled = {name for _, name in _LABELLED.values()}
-    assert set(names) <= labelled - {"Warfarin"}
+    allowed = (labelled - {"Warfarin"}) | {_BY_XREF[2], _BY_FAMILY[2]}
+    assert set(names) <= allowed
     assert not any("metformin" in n.lower() or "warfarin" in n.lower() for n in names)
     assert "Unlabelled Substance" not in names and "Aspirin" not in names
     assert "Sertraline" not in names and "Citalopram" not in names
@@ -115,6 +128,11 @@ def test_tool_question_seeds_drug_rows(ref_db):  # noqa: F811
         expected = [r[0] for r in cur.fetchall()]
     assert [r["topic"] for r in every] == expected
     # 5 labelled + Metformin + Metformin Hydrochloride, minus Warfarin and both Metformins.
-    assert len(every) == 4
-    assert {r["topic"] for r in every} == labelled - {"Warfarin"}
+    # Plus the xref match (Fluoxetine Hydrochloride) and the family match (Bupropion
+    # Hydrochloride); Bupropion itself has no label row.
+    assert len(every) == 6
+    assert {r["topic"] for r in every} == (labelled - {"Warfarin"}) | {
+        "Fluoxetine Hydrochloride",
+        "Bupropion Hydrochloride",
+    }
     assert not any("metformin" in r["topic"].lower() for r in every)

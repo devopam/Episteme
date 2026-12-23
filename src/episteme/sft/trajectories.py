@@ -153,14 +153,19 @@ SELECT s.preferred_name
    AND EXISTS (SELECT 1 FROM episteme.label_substance l WHERE l.unii = s.unii)
    AND EXISTS (
          SELECT 1
-           FROM episteme.reg_release rl
+           FROM episteme_api_internal.substance_family(s.substance_key) f
            JOIN episteme.reg_record rr
-             ON rr.dataset = rl.dataset AND rr.release_id = rl.release_id
+             ON rr.substance_names && ARRAY(
+                  SELECT btrim(regexp_replace(episteme_api_internal.norm_name(f.preferred_name),
+                                              '\\s+', ' ', 'g'))
+                  UNION ALL
+                  SELECT x.id_value
+                    FROM episteme.substance_xref x
+                   WHERE x.substance_key = f.substance_key AND x.id_type = 'name')
+           JOIN episteme.reg_release rl
+             ON rl.dataset = rr.dataset AND rl.release_id = rr.release_id
           WHERE rl.is_latest
-            AND rl.dataset = ANY(%s)
-            AND rr.substance_names @> ARRAY[
-                  btrim(regexp_replace(episteme_api_internal.norm_name(s.preferred_name),
-                                       '\\s+', ' ', 'g'))])
+            AND rr.dataset = ANY(%s))
  GROUP BY s.preferred_name, p.seed
  ORDER BY md5(s.preferred_name || p.seed), s.preferred_name
 """
@@ -188,7 +193,8 @@ def tool_question_seeds(
     Drug rows: ``n_drug`` distinct ``episteme.substance.preferred_name`` of substances with
     a row in ``episteme.label_substance`` (joined on ``unii``) and at least one record in
     the latest release of an approval dataset (``APPROVAL_DATASETS``; ``episteme.reg_record``
-    whose ``substance_names`` hold the name normalised as ``reg_lookup`` does), so that most
+    whose ``substance_names`` hold one of the names as ``reg_lookup`` matches them: the
+    normalised preferred names of the substance family and its xref names), so that most
     drug_fact questions have a findable answer. Ordered by
     ``md5(preferred_name || seed)``. A name that holds a name of ``exclude_substances`` as
     a whole word (case-insensitive, ``names_substance``) is skipped; the filter runs in
