@@ -119,7 +119,10 @@ def test_tool_question_seeds_drug_rows(ref_db):  # noqa: F811
     # Deterministic for a fixed seed; the full ordering is md5(preferred_name || seed).
     again = tool_question_seeds(ref_db, 3, ["A title", "Other"], exclude, seed=7)
     assert [r["topic"] for r in again if r["kind"] == "drug_fact"] == names
-    every = tool_question_seeds(ref_db, 10, [], exclude, seed=7)
+    # Asking for more drug seeds than pass raises (no silent shortfall).
+    with pytest.raises(ValueError, match="drug seeds"):
+        tool_question_seeds(ref_db, 10, [], exclude, seed=7)
+    every = tool_question_seeds(ref_db, 6, [], exclude, seed=7)
     with ref_db.cursor() as cur:
         cur.execute(
             "SELECT n FROM unnest(%s::text[]) AS n ORDER BY md5(n || '7'), n",
