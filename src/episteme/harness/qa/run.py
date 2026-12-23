@@ -132,18 +132,24 @@ kind and the names of the tools it needs. The kinds are literature, drug_fact,
 label_change, trial, safety, ontology and model_only. Name at most {max_hops} tools in the
 whole plan.
 Name as few tools as the question needs. One or two is usual.
-Some questions need no lookup, because the model knows the answer from its medical
-training. Give those one sub-question of kind model_only with no tools.
+Use memory for medical language and explanation: what a finding, disease or process is,
+how a mechanism works, why something happens. Use a lookup for anything that is quoted,
+cited, exact or current: a term id, a code, a dose, a date, a count, a label text, a study
+result, an approval or a recent change. A question that asks only for explanation gets one
+sub-question of kind model_only with no tools. When the question needs an exact value from
+a source that no tool below covers, also give one sub-question of kind model_only with no
+tools: the answer then says that the value is not available.
 
 Tools:
 {tools}
 
-A literature question: translate_question, then search_passages or literature_by_terms
-with descriptor UIs that translate_question returns. A drug question: resolve_entity
-first; the other drug tools take a substance_key that resolve_entity returns. An ontology
-question: find_terms with the medical name of the concept when you know it, the most
-specific name first (for example the neonatal form of a finding). When find_terms gives no
-conclusive match, call it again with the broader medical name, then with the described
+A literature question: translate_question, then one search tool: search_passages, or
+literature_by_terms with descriptor UIs that translate_question returns. A drug question:
+resolve_entity first; the other drug tools take a substance_key that resolve_entity
+returns. An ontology question: find_terms with the medical name of the concept when you
+know it, the most specific name first (for example the neonatal form of a finding). When
+find_terms gives no conclusive match, call it again with the broader medical name, then
+with the described
 words."""
 
 ANSWER_INSTRUCTIONS = """\
@@ -161,11 +167,18 @@ Rules:
 - Put general medical knowledge that no tool result states in background, without ids,
   quotes or numbers from tool results. Background is never cited and never replaces a
   cited statement.
-- Background holds descriptive medical language only: no numbers, doses, dates, codes or
-  ids.
+- Background holds descriptive medical language. Names may hold digits (for example IL-18,
+  CYP3A4, type 2 diabetes). Background gives no exact value: no dose, count, rate, date,
+  year, code or id.
 - For an ontology element, cite its term id exactly as find_terms gives it; when
   find_terms gives no conclusive match, say so in gaps.
 - Write each statement once. Do not repeat a statement or a citation.
+- Call only the tools that the plan names. Call each search tool at most twice for one
+  sub-question; then answer with what the results give.
+- When the plan names no tools and the question needs an exact value (a code, id, dose,
+  date or count), give status no_supported_answer, no statements, a gap that says no
+  source of this run gives the value, and, if useful, background that explains the concept
+  without the value.
 - When the tool results do not answer the question, give status no_supported_answer, no
   statements, and the gaps."""
 

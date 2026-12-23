@@ -20,8 +20,9 @@ Rejection reasons, in the order they are checked:
 - ``tool_use_mismatch`` (round 2 question kinds): a ``model_only`` or ``no_answer_model``
   run planned or called a tool; a ``both``, ``db_only`` or ``no_answer_db`` run called
   none.
-- ``no_answer_with_background``: a ``no_answer_model`` run kept background items (after
-  ``finalize``). The run must say it does not know; background text there is a guess.
+- ``no_answer_status``: a ``no_answer_model`` run did not give ``no_supported_answer``.
+  Background is allowed there (``finalize`` removes values from it); the run still needs
+  a model gap (``no_supported_answer_without_gap``).
 - ``statements_removed``: ``finalize`` removed statements and none is left.
 - ``gaps_missing``: ``finalize`` added a tool gap note the model left out (``gaps_added``
   without ``REMOVED_GAP``). The captured answer holds the model's answer without it, so it
@@ -99,6 +100,7 @@ from episteme.harness.qa.answer import _DESCRIPTOR_UI, REMOVED_GAP, FinalAnswer
 from episteme.harness.qa.capture import OUTPUT_TOOL, harness_tool_schemas
 from episteme.harness.qa.evidence import EvidenceStore
 from episteme.harness.qa.run import RunResult, ToolsFactory, run_question
+from episteme.reference.lookups import APPROVAL_DATASETS
 from episteme.sft.batch import (
     LEDGER_NAME,
     _append,
@@ -124,7 +126,7 @@ REJECT_REASONS: tuple[str, ...] = (
     "status_error",
     "plan_too_big",
     "tool_use_mismatch",
-    "no_answer_with_background",
+    "no_answer_status",
     "statements_removed",
     "gaps_missing",
     "licence",
@@ -145,12 +147,27 @@ def verification_substances(verification: list[dict]) -> set[str]:
 
 _SEED_SQL = """
 SELECT s.preferred_name
-  FROM episteme.substance s
+  FROM (SELECT %s::text AS seed) p, episteme.substance s
  WHERE s.preferred_name IS NOT NULL
    AND btrim(s.preferred_name) <> ''
    AND EXISTS (SELECT 1 FROM episteme.label_substance l WHERE l.unii = s.unii)
- GROUP BY s.preferred_name
- ORDER BY md5(s.preferred_name || %s::text), s.preferred_name
+   AND EXISTS (
+         SELECT 1
+           FROM episteme_api_internal.substance_family(s.substance_key) f
+           JOIN episteme.reg_record rr
+             ON rr.substance_names && ARRAY(
+                  SELECT btrim(regexp_replace(episteme_api_internal.norm_name(f.preferred_name),
+                                              '\\s+', ' ', 'g'))
+                  UNION ALL
+                  SELECT x.id_value
+                    FROM episteme.substance_xref x
+                   WHERE x.substance_key = f.substance_key AND x.id_type = 'name')
+           JOIN episteme.reg_release rl
+             ON rl.dataset = rr.dataset AND rl.release_id = rr.release_id
+          WHERE rl.is_latest
+            AND rr.dataset = ANY(%s))
+ GROUP BY s.preferred_name, p.seed
+ ORDER BY md5(s.preferred_name || p.seed), s.preferred_name
 """
 # Rows fetched per round trip while the seed names are filtered.
 _SEED_FETCH = 1000
@@ -174,7 +191,11 @@ def tool_question_seeds(
     """Seed rows ``{id, kind, topic}`` for the ``tool_question`` batch.
 
     Drug rows: ``n_drug`` distinct ``episteme.substance.preferred_name`` of substances with
-    a row in ``episteme.label_substance`` (joined on ``unii``), ordered by
+    a row in ``episteme.label_substance`` (joined on ``unii``) and at least one record in
+    the latest release of an approval dataset (``APPROVAL_DATASETS``; ``episteme.reg_record``
+    whose ``substance_names`` hold one of the names as ``reg_lookup`` matches them: the
+    normalised preferred names of the substance family and its xref names), so that most
+    drug_fact questions have a findable answer. Ordered by
     ``md5(preferred_name || seed)``. A name that holds a name of ``exclude_substances`` as
     a whole word (case-insensitive, ``names_substance``) is skipped; the filter runs in
     Python on the ordered rows, so the ``n_drug`` rows are the first that pass.
@@ -185,13 +206,15 @@ def tool_question_seeds(
         excluded = {s.strip().lower() for s in exclude_substances if s and s.strip()}
         names: list[str] = []
         with db.cursor() as cur:
-            cur.execute(_SEED_SQL, (str(seed),))
+            cur.execute(_SEED_SQL, (str(seed), list(APPROVAL_DATASETS)))
             while len(names) < n_drug and (batch := cur.fetchmany(_SEED_FETCH)):
                 for (name,) in batch:
                     if not names_substance(name, excluded):
                         names.append(name)
                         if len(names) == n_drug:
                             break
+        if len(names) < n_drug:
+            raise ValueError(f"{len(names)} drug seeds, {n_drug} needed")
         rows += [{"id": _seed_id("drug", n), "kind": "drug_fact", "topic": n} for n in names]
     seen: set[str] = set()
     for topic in n_lit_topics:
@@ -595,8 +618,8 @@ def _reject_reason(
         return "tool_use_mismatch", f"a {question_kind} run planned or called a tool"
     if question_kind in TOOL_KINDS and not called:
         return "tool_use_mismatch", f"a {question_kind} run called no tool"
-    if question_kind == "no_answer_model" and final.background:
-        return "no_answer_with_background", "a no_answer_model run kept background text"
+    if question_kind == "no_answer_model" and final.status != "no_supported_answer":
+        return "no_answer_status", "a no_answer_model run did not give no_supported_answer"
     if final.removed and not final.statements:
         return "statements_removed", "finalize removed every statement"
     missing = [g for g in final.gaps_added if g != REMOVED_GAP]
@@ -764,6 +787,8 @@ def capture_trajectories(
             line["outcome"] = "kept" if outcome == "kept" else "rejected"
             if outcome != "kept":
                 line["reason"] = outcome
+                if detail:
+                    line["detail"] = detail
             _append(ledger, line)
 
     def over_budget() -> bool:
@@ -799,19 +824,22 @@ def capture_trajectories(
             tin, tout = _status_tokens(result)
             state["runs"] += 1
             state["tokens"] += tin + tout
-            _append(
-                ledger,
-                {
-                    "event": "paid",
-                    "id": qid,
-                    "kind": KIND,
-                    "question_kind": q.kind,
-                    "status": result.status,
-                    "input_tokens": tin,
-                    "output_tokens": tout,
-                    "tokens": tin + tout,
-                },
-            )
+            paid_line: dict = {
+                "event": "paid",
+                "id": qid,
+                "kind": KIND,
+                "question_kind": q.kind,
+                "status": result.status,
+                "input_tokens": tin,
+                "output_tokens": tout,
+                "tokens": tin + tout,
+            }
+            if result.status == "limit" and (limits := result.trace.events("limit")):
+                paid_line["limit"] = {
+                    "type": limits[-1].get("type"),
+                    "reason": limits[-1].get("reason"),
+                }
+            _append(ledger, paid_line)
             paid_ids.add(qid)
             licence = _licence_of(result, stores[0] if stores else None)
             refusal = _reject_reason(

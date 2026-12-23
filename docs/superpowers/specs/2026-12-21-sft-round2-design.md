@@ -243,3 +243,51 @@ and the judge with spot checks (section 7.2); the budget includes the RunPod bal
 (section 3); the owner approves the verify set before the teacher capture (section 7.1).
 Builder calls written into the document: the tool set and licences (section 5), dropping
 the round 1 `tool_use` records (section 8), no MCPg repository change (section 5).
+
+## 13. Pilot fixes (owner 2026-12-23)
+
+The paid pilot (347 runs, 181 kept, 14.3M tokens) showed that the full capture costs about
+ten times the teacher budget. The causes are in the prompts and the capture rules, not in
+the teacher. The owner approved these fixes (2026-12-23):
+
+- **Plan size 3 everywhere.** The plan prompt, the plan check and the evaluation use
+  `qa_max_hops` 3. A plan with more tools is asked again in the plan step, before the paid
+  answer step.
+- **Memory or lookup (the owner's split).** The plan prompt tells the model: memory gives
+  medical language and explanation; a lookup gives anything quoted, cited, exact or
+  current. When no tool covers the source of an exact value, the plan names no tools and the
+  answer gives `no_supported_answer` with a gap. The prompts do not name a left-out source
+  (LOINC, EDQM): that would answer the verify set from the prompt.
+- **Fewer searches.** A literature plan names `translate_question` and one search tool. The
+  answer step calls each search tool at most twice per sub-question.
+- **Question writer.** `drug_fact` asks for exactly one fact. `model_only` asks a clinical
+  or mechanism question, not what a term means. `no_answer_model` events after the cut-off
+  are new guideline contents only; recent label, approval and safety changes are not
+  asked there (owner choice A: the lookups cover those).
+- **Capture matches the evaluation.** A `no_answer_model` run may keep descriptive
+  background when its status is `no_supported_answer` with a gap. The ledger records the
+  limit that ended a run and the detail of each rejection.
+- **Re-pilot.** About 15 questions per changed kind and 10 per other kind, off-peak, under
+  USD 2, before the full capture is sized again.
+
+### 13.1 Re-pilot fixes (owner 2026-12-23)
+
+The re-pilot ran 90 runs. It kept 67 and used 1.79M tokens. Tokens per kept run: literature
+28k, drug_fact 22k, model_only 44k, no_answer_model 35k, both 39k, db_only 10k,
+no_answer_db 20k. `round2 size` says that 3000 kept rows need 89.1M of 100M tokens. The
+owner decided two more fixes:
+
+- **Values, not digits.** A digit is not a value. Names that hold digits (IL-18, CYP3A4,
+  HbA1c, type 2 diabetes, trisomy 21) are normal medical language. The capture does not
+  block a digit in the model response. The checks that find invented values stay: dose,
+  count, rate, date, year, code, id, decimal and a number that a tool result states. The
+  answer rule, `check_background` and the background prompt now use this rule. The answer
+  rule says: "Background gives no exact value: no dose, count, rate, date, year, code or
+  id." `check_background` uses the `_VALUE_*` and `_DECIMAL` patterns of
+  `episteme.harness.qa.answer`. The message is "background N holds a value".
+  In the background checks, a digit run that is part of a name token (IL-18, COVID-19, CA-125, miR-155, CYP3A4, HbA1c, H1N1) is not a value. A standalone number keeps every rule. Statement checks do not change.
+- **drug_fact seeds with a marketing record.** A drug_fact seed is a substance that has at
+  least one record in the latest release of an approval dataset (`APPROVAL_DATASETS`). The
+  record must hold the substance name in `substance_names`. With this rule, most drug_fact
+  questions have an answer that a lookup can find.
+  The seeds match names as `reg_lookup` does: the substance family and its xref names. The first exact-name match gave only 200 of 637 seeds.

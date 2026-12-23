@@ -210,10 +210,18 @@ def test_background_check_passes_plain_items():
     assert run_checks(_bg("Clearance falls with kidney function.")) == []
 
 
+def test_background_check_allows_digits_in_names():
+    assert check_background(_bg("IL-18 and CYP3A4 take part.")) == []
+    assert check_background(_bg("Type 2 diabetes and trisomy 21 differ.")) == []
+    assert check_background(_bg("HbA1c reflects glucose control.")) == []
+
+
 @pytest.mark.parametrize(
     "item",
     [
         "Dose below 30 mL/min.",
+        "Give 500 mg twice daily.",
+        "Approved in 2019.",
         'It says "stop".',
         "It says “stop”.",
         "See PMC123.",
@@ -237,3 +245,25 @@ def test_background_check_counts_items():
 def test_tool_question_format():
     assert check_format(ToolQuestion("Is metformin approved?", "drug_fact", "metformin")) == []
     assert check_format(ToolQuestion(" ", "drug_fact", "metformin"))
+
+
+def test_background_check_name_tokens_are_not_values():
+    assert check_background(_bg("IL-18 and COVID-19 raise CA-125 and miR-155 levels.")) == []
+    assert check_background(_bg("H1N1 and CYP3A4 and HbA1c differ.")) == []
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "A count of 1500 patients was seen.",
+        "The level is 2.5 here.",
+        "Take it twice daily 3 times a day.",
+    ],
+)
+def test_background_check_standalone_numbers_flagged(item):
+    assert check_background(_bg(item))
+
+
+@pytest.mark.parametrize("item", ["The risk fell (HR-0.65).", "See PMID-12345678 for it."])
+def test_check_background_flags_ids_and_statistics_that_look_like_names(item):
+    assert check_background(_bg(item))

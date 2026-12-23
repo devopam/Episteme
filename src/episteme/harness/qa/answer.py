@@ -641,13 +641,33 @@ def _evidence_numbers(store: EvidenceStore) -> set[str]:
     return out
 
 
+# A name token: letters, an optional hyphen, 1 to 3 digits, then at most two groups of
+# letters with up to 3 digits (IL-18, COVID-19, CA-125, miR-155, CYP3A4, HbA1c, H1N1).
+# Not a name token: a decimal (HR-0.65), a run of 4 digits or more (PMID-12345678), or a
+# token with an id or statistic prefix (PMID, PMC, NCT, LOINC, MIM, HR, OR, RR, CI).
+# Each part has a fixed bound, so the match does not backtrack without limit.
+_NAME_PREFIX_EXCLUDED = r"(?:PMID|PMCID|PMC|NCT|LOINC|OMIM|MIM|aHR|aOR|HR|OR|RR|CI)-?\d"
+_NAME_TOKEN = re.compile(
+    rf"(?<![A-Za-z0-9.])(?!{_NAME_PREFIX_EXCLUDED})"
+    r"[A-Za-z]{1,12}-?\d{1,3}(?:[A-Za-z]{1,6}\d{0,3}){0,2}(?![A-Za-z0-9]|[.,]\d)"
+)
+
+
+def mask_name_tokens(text: str) -> str:
+    """``text`` with each name token (IL-18, CYP3A4) replaced by ``NAME``. Background
+    checks use it so that the digits of a name are not read as a value."""
+    return _NAME_TOKEN.sub("NAME", text)
+
+
 def _background_problems(text: str, store: EvidenceStore, numbers: set[str]) -> list[str]:
     problems: list[str] = []
-    lowered = text.lower()
+    original = text
+    text = mask_name_tokens(text)
+    lowered = original.lower()
     if (
-        _TEXT_ID.search(text)
-        or _TEXT_PMC.search(text)
-        or _DESCRIPTOR_UI.search(text)
+        _TEXT_ID.search(original)
+        or _TEXT_PMC.search(original)
+        or _DESCRIPTOR_UI.search(original)
         or any(i.lower() in lowered for i in store.ids())
     ):
         problems.append("citation in background")
@@ -658,12 +678,12 @@ def _background_problems(text: str, store: EvidenceStore, numbers: set[str]) -> 
         problems.append("tool value in background")
     if (
         "citation in background" in problems
-        or _VALUE_CODE.search(text)
-        or _VALUE_UNIT.search(text)
+        or _VALUE_CODE.search(original)
+        or _VALUE_UNIT.search(original)
         or _VALUE_COUNT.search(text)
-        or _VALUE_FREQUENCY.search(text)
-        or _VALUE_YEAR.search(text)
-        or _VALUE_DATE.search(text)
+        or _VALUE_FREQUENCY.search(original)
+        or _VALUE_YEAR.search(original)
+        or _VALUE_DATE.search(original)
         or _DECIMAL.search(text)
     ):
         problems.append("value in background")

@@ -562,6 +562,22 @@ def test_background_kept_when_clean(store_with_faers):
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "Interleukin-18 and IL-1 beta drive the inflammation.",
+        "CYP3A4 metabolises the drug.",
+    ],
+)
+def test_background_keeps_names_with_digits(store_with_faers, text):
+    assert background_findings(_bg(text), store_with_faers) == []
+
+
+@pytest.mark.parametrize("text", ["The dose is 500 mg.", "It was approved in 2019."])
+def test_background_flags_values(store_with_faers, text):
+    assert background_findings(_bg(text), store_with_faers)
+
+
+@pytest.mark.parametrize(
     "text,label",
     [
         ("See pmcid:PMC123#4 for details.", "citation in background"),
@@ -760,3 +776,48 @@ def test_more_values_in_background_are_flagged(text):
 )
 def test_plain_language_with_small_numbers_passes(text):
     assert background_findings(_bg(text), _store()) == []
+
+
+@pytest.fixture
+def store_with_name_numbers():
+    return _store(_ev("c:1", "Reported values 18, 19 and 125 and 2.5 appear here"))
+
+
+def test_background_name_tokens_are_not_values(store_with_name_numbers):
+    a = _bg("IL-18 and COVID-19 raise CA-125 and miR-155 levels.")
+    assert background_findings(a, store_with_name_numbers) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "In 18 of the patients the level rose.",
+        "A count of 1500 patients was seen.",
+        "The level is 2.5 here.",
+        "Take it twice daily 3 times a day.",
+        "The dose is 500 mg.",
+        "It was approved in 2019.",
+    ],
+)
+def test_background_standalone_numbers_still_flagged(store_with_name_numbers, text):
+    assert background_findings(_bg(text), store_with_name_numbers)
+
+
+def test_mask_name_tokens_masks_names_but_not_ids_decimals_or_statistics():
+    from episteme.harness.qa.answer import mask_name_tokens
+
+    assert mask_name_tokens("IL-18, COVID-19, CA-125, miR-155, CYP3A4, HbA1c, H1N1.") == (
+        "NAME, NAME, NAME, NAME, NAME, NAME, NAME."
+    )
+    for kept in ("PMID-12345678", "LOINC-2345-7", "HR-0.65", "OR-1.5", "NCT-123", "CI-95"):
+        assert mask_name_tokens(kept) == kept
+
+
+def test_mask_name_tokens_is_linear_on_a_long_letter_run():
+    import time
+
+    from episteme.harness.qa.answer import mask_name_tokens
+
+    start = time.perf_counter()
+    mask_name_tokens("A0" + "A" * 50_000 + "!")
+    assert time.perf_counter() - start < 1.0

@@ -11,6 +11,10 @@ config):
   literature and ontology questions are all in). ``onto_systems`` are the weights of the
   ontology systems; ``no_answer_model_sources`` the weights of the sources of
   ``no_answer_model`` topics.
+- ``full_seeds`` (optional): the sized seed counts of the full capture, from
+  ``size_from_pilot``. It holds the same seven kinds as ``questions``. ``questions`` stays
+  the mix that ``size_from_pilot`` reads; ``full_seeds`` only gives the counts of the full
+  seed rows.
 - ``pilot``: ``per_kind`` questions per kind of the paid pilot (``--pilot``); the pilot
   results size the full capture (``size_from_pilot``).
 - ``teacher_budget_usd``, ``teacher_usd_per_m_tokens``, ``budget_tokens``: spec 9 gives
@@ -76,7 +80,8 @@ def load_round2(path: Path | str | None = None) -> dict[str, Any]:
     missing or unknown, an unknown ontology system or source, a non-positive count, a
     ``tool_use`` entry in ``from_round_1``, a target with no source (not ``tool_use`` and
     not in ``from_round_1``), a share bound on a kind without a target, or a
-    ``budget_tokens`` above what the USD budget buys."""
+    ``budget_tokens`` above what the USD budget buys. An optional ``full_seeds`` block must
+    hold exactly the question kinds, each a positive number."""
     data = json.loads(Path(path or DEFAULT_ROUND2).read_text("utf-8"))
     try:
         data["verification_file"]
@@ -97,7 +102,18 @@ def load_round2(path: Path | str | None = None) -> dict[str, Any]:
             f"round 2 plan: questions must hold exactly {sorted(_QUESTION_KINDS)}, "
             f"not {sorted(questions)}"
         )
-    for name, block in (("questions", questions), ("onto_systems", systems)):
+    full_seeds = data.get("full_seeds")
+    if full_seeds is not None and (
+        not isinstance(full_seeds, dict) or set(full_seeds) != _QUESTION_KINDS
+    ):
+        raise ValueError(
+            f"round 2 plan: full_seeds must hold exactly {sorted(_QUESTION_KINDS)}, "
+            f"not {sorted(full_seeds) if isinstance(full_seeds, dict) else full_seeds!r}"
+        )
+    blocks = [("questions", questions), ("onto_systems", systems)]
+    if full_seeds is not None:
+        blocks.append(("full_seeds", full_seeds))
+    for name, block in blocks:
         for key, value in block.items():
             _positive(value, f"{name}.{key}")
     unknown = sorted(set(systems) - set(TERM_LICENCE_SUBSETS))
@@ -133,10 +149,12 @@ def load_round2(path: Path | str | None = None) -> dict[str, Any]:
 
 
 def question_counts(plan: dict[str, Any], *, pilot: bool = False) -> dict[str, int]:
-    """Seed counts per question kind: the plan's, or ``pilot.per_kind`` of each kind."""
+    """Seed counts per question kind: ``pilot.per_kind`` of each kind for a pilot, else
+    ``full_seeds`` of the plan when present, else ``questions`` (the mix)."""
     if pilot:
         return dict.fromkeys(plan["questions"], int(plan["pilot"]["per_kind"]))
-    return {k: int(v) for k, v in plan["questions"].items()}
+    block = plan.get("full_seeds") or plan["questions"]
+    return {k: int(v) for k, v in block.items()}
 
 
 # -- sizing the full capture from the pilot -------------------------------------------------

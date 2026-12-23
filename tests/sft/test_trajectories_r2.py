@@ -201,22 +201,51 @@ def test_tool_kind_run_without_a_tool_call_is_dropped(tmp_path):
     assert out["rejected"]["tool_use_mismatch"] == 1 and out["kept"] == 0
 
 
-def test_no_answer_model_run_with_background_is_dropped(tmp_path):
-    # A no_answer_model run says it does not know; background text would be a guess.
+def test_no_answer_model_run_needs_status_no_supported_answer(tmp_path, monkeypatch):
+    # Background is allowed on a no_answer_model run; the status must say it does not know.
     gap = "I have no knowledge of LOINC codes; no tool reaches LOINC."
-    guess = {
+    background = ["A glucose test measures the sugar in the blood."]
+    good = {
         "statements": [],
         "gaps": [gap],
+        "background": background,
+        "status": "no_supported_answer",
+    }
+    out = _capture(tmp_path, _q("no_answer_model"), Turns([_final(**MODEL_PLAN), _final(**good)]))
+    assert out["kept"] == 1
+    # finalize turns a run without statements into no_supported_answer; force the status
+    # that a surviving statement would give.
+    from episteme.sft import trajectories
+
+    real = trajectories.run_question
+
+    def answered(*args, **kwargs):
+        result = real(*args, **kwargs)
+        result.final.status = "answered"
+        return result
+
+    monkeypatch.setattr(trajectories, "run_question", answered)
+    bad = {"statements": [], "gaps": [gap], "background": background, "status": "answered"}
+    out = _capture(
+        tmp_path / "bad", _q("no_answer_model"), Turns([_final(**MODEL_PLAN), _final(**bad)])
+    )
+    assert out["rejected"]["no_answer_status"] == 1 and out["kept"] == 0
+    assert out["rejected"]["no_supported_answer_without_gap"] == 0
+    detail = [
+        e["detail"] for e in _lines(tmp_path / "bad" / "requests.jsonl") if e["event"] == "outcome"
+    ]
+    assert detail == ["a no_answer_model run did not give no_supported_answer"]
+
+
+def test_no_answer_model_run_without_gap_is_dropped(tmp_path):
+    nogap = {
+        "statements": [],
+        "gaps": [],
         "background": ["A glucose test measures the sugar in the blood."],
         "status": "no_supported_answer",
     }
-    out = _capture(tmp_path, _q("no_answer_model"), Turns([_final(**MODEL_PLAN), _final(**guess)]))
-    assert out["rejected"]["no_answer_with_background"] == 1 and out["kept"] == 0
-    honest = {"statements": [], "gaps": [gap], "background": [], "status": "no_supported_answer"}
-    ok = _capture(
-        tmp_path / "ok", _q("no_answer_model"), Turns([_final(**MODEL_PLAN), _final(**honest)])
-    )
-    assert ok["kept"] == 1
+    out = _capture(tmp_path, _q("no_answer_model"), Turns([_final(**MODEL_PLAN), _final(**nogap)]))
+    assert out["rejected"]["no_supported_answer_without_gap"] == 1 and out["kept"] == 0
 
 
 def test_no_answer_db_run_keeps_a_gap_answer(tmp_path):
@@ -477,3 +506,43 @@ def test_onto_seeds_log_the_filtered_counts_per_system(caplog):
     text = caplog.text
     assert "hpo" in text and "1 by find_text" in text and "1 by expected element" in text
     assert "go" in text and "0 by find_text" in text
+
+
+def test_drug_seed_sql_needs_a_marketing_record_and_passes_the_datasets():
+    from episteme.reference.lookups import APPROVAL_DATASETS
+    from episteme.sft.trajectories import _SEED_SQL, tool_question_seeds
+
+    for word in ("reg_record", "is_latest", "substance_names", "norm_name", "ANY(%s)"):
+        assert word in _SEED_SQL
+    assert "fda_drugsfda" not in _SEED_SQL
+    db = FakeDb({"7": [("Metformin",)]})
+    rows = tool_question_seeds(db, 1, [], set(), seed=7)
+    assert [r["topic"] for r in rows] == ["Metformin"]
+    sql, params = db.log[0]
+    assert sql == _SEED_SQL
+    assert params == ("7", list(APPROVAL_DATASETS))
+
+
+def test_tool_question_seeds_raises_on_drug_shortfall():
+    from episteme.sft.trajectories import tool_question_seeds
+
+    class Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            self.rows = [("Aspirin",), ("Metformin",)]
+
+        def fetchmany(self, n):
+            rows, self.rows = self.rows, []
+            return rows
+
+    class Db:
+        def cursor(self):
+            return Cur()
+
+    with pytest.raises(ValueError, match="2 drug seeds, 5 needed"):
+        tool_question_seeds(Db(), 5, [], set(), seed=1)

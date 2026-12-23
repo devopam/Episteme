@@ -41,6 +41,73 @@ def test_plan_counts_every_kind_and_every_topic():
     assert set(counts) <= set(TOOL_QUESTION_KINDS)
 
 
+FULL_SEEDS = {
+    "both": 869,
+    "db_only": 567,
+    "no_answer_db": 418,
+    "model_only": 637,
+    "no_answer_model": 478,
+    "drug_fact": 637,
+    "literature": 425,
+}
+
+
+def _write_plan(tmp_path, **changes):
+    data = json.loads(json.dumps(load_round2()))
+    data.pop("full_seeds", None)
+    data.update(changes)
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps(data), "utf-8")
+    return path
+
+
+def test_real_plan_gives_the_sized_seed_counts():
+    plan = load_round2()
+    assert plan["full_seeds"] == FULL_SEEDS
+    assert question_counts(plan) == FULL_SEEDS
+    assert question_counts(plan) != {k: int(v) for k, v in plan["questions"].items()}
+
+
+def test_question_counts_falls_back_to_the_mix_without_full_seeds(tmp_path):
+    plan = load_round2(_write_plan(tmp_path))
+    assert "full_seeds" not in plan
+    assert question_counts(plan) == plan["questions"]
+    assert set(question_counts(plan, pilot=True).values()) == {50}
+
+
+def test_question_counts_pilot_ignores_full_seeds(tmp_path):
+    plan = load_round2(_write_plan(tmp_path, full_seeds=FULL_SEEDS))
+    assert question_counts(plan) == FULL_SEEDS
+    assert question_counts(plan, pilot=True) == dict.fromkeys(FULL_SEEDS, 50)
+
+
+def _bad_full_seeds():
+    missing = dict(FULL_SEEDS)
+    del missing["literature"]
+    return [
+        missing,
+        {**FULL_SEEDS, "bogus": 5},
+        {**FULL_SEEDS, "both": 0},
+        {**FULL_SEEDS, "both": -3},
+        {**FULL_SEEDS, "both": True},
+    ]
+
+
+@pytest.mark.parametrize("block", _bad_full_seeds())
+def test_load_round2_rejects_a_bad_full_seeds_block(tmp_path, block):
+    with pytest.raises(ValueError, match="full_seeds"):
+        load_round2(_write_plan(tmp_path, full_seeds=block))
+
+
+def test_size_from_pilot_reads_the_mix_not_full_seeds(tmp_path):
+    results = {k: {"runs": 50, "kept": 40, "mean_tokens": 20000.0} for k in FULL_SEEDS}
+    base = load_round2(_write_plan(tmp_path))
+    skewed = load_round2(
+        _write_plan(tmp_path, full_seeds={**FULL_SEEDS, "both": 5000, "literature": 7})
+    )
+    assert size_from_pilot(skewed, results) == size_from_pilot(base, results)
+
+
 def test_plan_budget_follows_the_teacher_spend():
     plan = load_round2()
     assert 50 <= plan["teacher_budget_usd"] <= 60  # spec 9
@@ -252,3 +319,8 @@ def test_assemble_manifest_reports_the_train_estimate(tmp_path):
     assert got == estimate_train_tokens(train, **est)
     assert got["records"] == out["counts"]["train"] and math.isfinite(got["tokens_total"])
     assert out["train_tokens"] == got
+
+
+def test_load_round2_rejects_a_non_dict_full_seeds(tmp_path):
+    with pytest.raises(ValueError, match="full_seeds"):
+        load_round2(_write_plan(tmp_path, full_seeds=[1, 2]))

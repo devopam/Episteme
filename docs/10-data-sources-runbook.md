@@ -2359,13 +2359,36 @@ capture_trajectories(
 
    The capture keeps a run only when its plan names at most 3 tools. It drops a run that fails a harness check, a run with a repeated statement, and a run that fails the licence check (section 6.5 step 5; `_licence_allowed` and `_term_allowed` in `src/episteme/sft/trajectories.py`). Use a new folder for each run. A re-run skips each question that has a `paid` line in the folder.
 
+**8a. Pilot result and fixes (Task 16, 2026-12-23).** The first pilot ran 347 runs. It kept 181 runs and used 14.3 M tokens. The sizing gave 520 kept rows of 2182 wanted. At these rates the full capture costs about ten times the teacher budget. Task 16 fixes the cause:
+
+- The plan size is 3 tools (`EPISTEME_QA_MAX_HOPS`, was 5).
+- The plan prompt tells the model when to use memory and when to use a lookup. It names one search tool for a literature question.
+- The answer prompt tells the model to call only the planned tools, and to call each search tool at most twice. It gives the answer for a question that needs an exact value and has no tool.
+- The question writer asks for one fact of a drug, for mechanism questions in the `model_only` kind, and for guideline contents for an event after the cut-off.
+- A `no_answer_model` run is kept when its status is `no_supported_answer` and it has a gap. Background text is allowed. The reject reason `no_answer_status` replaces `no_answer_with_background`.
+- The ledger shows more. A `paid` line of a run that ended at a limit has `limit` (`type` and `reason`). An `outcome` line of a rejected run has `detail`.
+
+Run the pilot again:
+
+1. Write about 15 questions for each kind that the fixes changed, and 10 for each other kind.
+2. Use a new output folder, for example `D:/episteme/sft_r2/pilot2`.
+3. Run the capture off-peak (see the rule below). Keep the cost under USD 2.
+4. Write the results file as in step 9.
+5. Run `round2 size` again.
+
+Re-pilot result (2026-12-23): 90 runs, 67 kept, 1.79M tokens. Tokens per kept run: literature 28k, drug_fact 22k, model_only 44k, no_answer_model 35k, both 39k, db_only 10k, no_answer_db 20k. `round2 size`: 3000 kept rows need 89.1M of 100M tokens.
+
+The re-pilot led to two more fixes (spec section 13.1). (1) Background may hold names with digits (IL-18, CYP3A4, type 2 diabetes). `check_background` and the answer rule block exact values (dose, count, rate, date, year, code, id, decimal), not digits. (2) A `drug_fact` seed is a substance with at least one record in the latest release of an approval dataset (`fda_drugsfda`, `ema_medicines`, `ema_article57`, `ema_outside_eu`). A short check of about 20 `drug_fact` and `model_only` runs follows these fixes.
+
+Off-peak rule: run the teacher capture only outside the DeepSeek peak hours. The peak hours are 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday.
+
 **9. Cost check, then the full capture.** After the pilot, read `requests.jsonl` and `examples.jsonl` of the pilot folder. For each question kind, count the paid runs (`event` `paid`, field `question_kind`) and the mean `tokens` of a paid run. The `outcome` lines have no `question_kind`: join each `outcome` line to its `paid` line on `id`, then count the kept runs (`outcome` `kept`) per kind. Write the result as JSON (`{"both": {"runs": 50, "kept": <n>, "mean_tokens": <n>}, ...}` for all seven kinds) and size the capture:
 
 ```bash
 uv run python -m episteme.sft.round2 size --pilot-results D:/episteme/sft_r2/pilot/results.json
 ```
 
-The command prints the seed counts per kind, `kept_rows` (the `tool_use` target for `assemble`), `expected_tokens` and the shares (`tool_use_share`, `lookup_share`: the lookup kinds only, and `abstain_share`). It refuses when a kind was never kept (fix its questions or rules first), when the shares cannot be met, or when `budget_tokens` pays for too few rows. Compare `expected_tokens` times the price with USD 50 to 60. If it is above, stop and ask the owner. Then write the full seed rows with the same command as step 8, without `--pilot` (the counts come from the sizing: copy them into `questions` of the plan file first), generate the questions, and capture them into `D:/episteme/sft_r2/stage_b/tool_use`. The teacher cap for the whole capture is USD 60. After each job, add the `budget_used` of the batch manifests and write the sum into the round notes.
+The command prints the seed counts per kind, `kept_rows` (the `tool_use` target for `assemble`), `expected_tokens` and the shares (`tool_use_share`, `lookup_share`: the lookup kinds only, and `abstain_share`). It refuses when a kind was never kept (fix its questions or rules first), when the shares cannot be met, or when `budget_tokens` pays for too few rows. Compare `expected_tokens` times the price with USD 50 to 60. If it is above, stop and ask the owner. Then write the full seed rows with the same command as step 8, without `--pilot` (the counts come from the sizing: copy them into `full_seeds` of the plan file first; `questions` stays as it is, because it is the mix that `size` reads), generate the questions, and capture them into `D:/episteme/sft_r2/stage_b/tool_use`. The teacher cap for the whole capture is USD 60. After each job, add the `budget_used` of the batch manifests and write the sum into the round notes. After a new sizing, write the new counts into `full_seeds` again. The re-test after Task 17 (2026-12-23) gave 20 runs, 16 kept and 370k tokens. The owner approved the full capture (about 89M tokens, teacher cap USD 60).
 
 **10. Convert, assemble and upload the data.** Convert the reused round 1 batches (`grounded_qa`, `background`, `medquad`, `abstain`) as in section 6.5 step 6. Do not reuse the round 1 `tool_use` records: they teach plans of 5 tools. Assemble with the targets and the share bounds of the plan:
 
@@ -3250,7 +3273,7 @@ All keys are read in `src/episteme/config.py`. Values are in `.env` or in the en
 | `EPISTEME_QA_MAX_REQUESTS` | 12 | Model requests per question |
 | `EPISTEME_QA_QUESTION_TIME_S` | 1200 | Wall clock per question |
 | `EPISTEME_QA_MAX_SUBQUESTIONS` | 4 | Sub-questions in the plan |
-| `EPISTEME_QA_MAX_HOPS` | 5 | Tools named in the plan |
+| `EPISTEME_QA_MAX_HOPS` | 3 | Tools named in the plan |
 | `EPISTEME_QA_ANSWER_RETRIES` | 2 | Failed answer checks before the failing statements are removed |
 | `EPISTEME_QA_SUPPORT_MIN_OVERLAP` | 0.5 | Least word overlap of a statement with its cited evidence |
 | `EPISTEME_QA_TRACE_DIR` | `<data root>/_harness/traces` | Folder of the trace files |
