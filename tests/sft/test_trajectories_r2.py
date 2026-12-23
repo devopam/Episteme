@@ -506,3 +506,18 @@ def test_onto_seeds_log_the_filtered_counts_per_system(caplog):
     text = caplog.text
     assert "hpo" in text and "1 by find_text" in text and "1 by expected element" in text
     assert "go" in text and "0 by find_text" in text
+
+
+def test_drug_seed_sql_needs_a_marketing_record_and_passes_the_datasets():
+    from episteme.reference.lookups import APPROVAL_DATASETS
+    from episteme.sft.trajectories import _SEED_SQL, tool_question_seeds
+
+    for word in ("reg_record", "is_latest", "substance_names", "norm_name", "ANY(%s)"):
+        assert word in _SEED_SQL
+    assert "fda_drugsfda" not in _SEED_SQL
+    db = FakeDb({"7": [("Metformin",)]})
+    rows = tool_question_seeds(db, 1, [], set(), seed=7)
+    assert [r["topic"] for r in rows] == ["Metformin"]
+    sql, params = db.log[0]
+    assert sql == _SEED_SQL
+    assert params == ("7", list(APPROVAL_DATASETS))

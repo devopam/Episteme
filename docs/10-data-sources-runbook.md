@@ -2376,6 +2376,10 @@ Run the pilot again:
 4. Write the results file as in step 9.
 5. Run `round2 size` again.
 
+Re-pilot result (2026-12-23): 90 runs, 67 kept, 1.79M tokens. Tokens per kept run: literature 28k, drug_fact 22k, model_only 44k, no_answer_model 35k, both 39k, db_only 10k, no_answer_db 20k. `round2 size`: 3000 kept rows need 89.1M of 100M tokens.
+
+The re-pilot led to two more fixes (spec section 13.1). (1) Background may hold names with digits (IL-18, CYP3A4, type 2 diabetes). `check_background` and the answer rule block exact values (dose, count, rate, date, year, code, id, decimal), not digits. (2) A `drug_fact` seed is a substance with at least one record in the latest release of an approval dataset (`fda_drugsfda`, `ema_medicines`, `ema_article57`, `ema_outside_eu`). A short check of about 20 `drug_fact` and `model_only` runs follows these fixes.
+
 Off-peak rule: run the teacher capture only outside the DeepSeek peak hours. The peak hours are 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday.
 
 **9. Cost check, then the full capture.** After the pilot, read `requests.jsonl` and `examples.jsonl` of the pilot folder. For each question kind, count the paid runs (`event` `paid`, field `question_kind`) and the mean `tokens` of a paid run. The `outcome` lines have no `question_kind`: join each `outcome` line to its `paid` line on `id`, then count the kept runs (`outcome` `kept`) per kind. Write the result as JSON (`{"both": {"runs": 50, "kept": <n>, "mean_tokens": <n>}, ...}` for all seven kinds) and size the capture:

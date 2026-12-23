@@ -261,7 +261,7 @@ def test_background_input_and_messages():
     msgs = build_messages("background", row)
     assert msgs[0] == {"role": "system", "content": PROMPTS["background"]}
     assert PASSAGE in msgs[1]["content"]
-    for word in ("1 to 4", "no numbers", "quote"):
+    for word in ("1 to 4", "no values", "IL-18", "quote"):
         assert word in PROMPTS["background"]
 
 

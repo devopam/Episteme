@@ -269,3 +269,23 @@ the teacher. The owner approved these fixes (2026-12-23):
   limit that ended a run and the detail of each rejection.
 - **Re-pilot.** About 15 questions per changed kind and 10 per other kind, off-peak, under
   USD 2, before the full capture is sized again.
+
+### 13.1 Re-pilot fixes (owner 2026-12-23)
+
+The re-pilot ran 90 runs. It kept 67 and used 1.79M tokens. Tokens per kept run: literature
+28k, drug_fact 22k, model_only 44k, no_answer_model 35k, both 39k, db_only 10k,
+no_answer_db 20k. `round2 size` says that 3000 kept rows need 89.1M of 100M tokens. The
+owner decided two more fixes:
+
+- **Values, not digits.** A digit is not a value. Names that hold digits (IL-18, CYP3A4,
+  HbA1c, type 2 diabetes, trisomy 21) are normal medical language. The capture does not
+  block a digit in the model response. The checks that find invented values stay: dose,
+  count, rate, date, year, code, id, decimal and a number that a tool result states. The
+  answer rule, `check_background` and the background prompt now use this rule. The answer
+  rule says: "Background gives no exact value: no dose, count, rate, date, year, code or
+  id." `check_background` uses the `_VALUE_*` and `_DECIMAL` patterns of
+  `episteme.harness.qa.answer`. The message is "background N holds a value".
+- **drug_fact seeds with a marketing record.** A drug_fact seed is a substance that has at
+  least one record in the latest release of an approval dataset (`APPROVAL_DATASETS`). The
+  record must hold the substance name in `substance_names`. With this rule, most drug_fact
+  questions have an answer that a lookup can find.

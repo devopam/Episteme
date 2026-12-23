@@ -210,10 +210,18 @@ def test_background_check_passes_plain_items():
     assert run_checks(_bg("Clearance falls with kidney function.")) == []
 
 
+def test_background_check_allows_digits_in_names():
+    assert check_background(_bg("IL-18 and CYP3A4 take part.")) == []
+    assert check_background(_bg("Type 2 diabetes and trisomy 21 differ.")) == []
+    assert check_background(_bg("HbA1c reflects glucose control.")) == []
+
+
 @pytest.mark.parametrize(
     "item",
     [
         "Dose below 30 mL/min.",
+        "Give 500 mg twice daily.",
+        "Approved in 2019.",
         'It says "stop".',
         "It says “stop”.",
         "See PMC123.",

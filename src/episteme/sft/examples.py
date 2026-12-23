@@ -80,8 +80,9 @@ PROMPTS: dict[str, str] = {
         " pharmacovigilance staff. You get one source passage. Write one question that a"
         " researcher or a pharmacovigilance assessor could ask about the passage's subject,"
         " and 1 to 4 short background items: general medical knowledge that helps to read"
-        " the subject, in one sentence each. The background items contain no numbers (no"
-        " doses, rates, counts, dates or years), no quote marks and no quoted text, and no"
+        " the subject, in one sentence each. The background items contain no values (no"
+        " doses, rates, counts, dates or years); names that hold digits, such as IL-18 or"
+        " CYP3A4, are fine. The items contain no quote marks and no quoted text, and no"
         " references or identifiers. Do not copy sentences of the passage. "
         + _JSON_ONLY
         + ' Keys: "question" (string), "background" (list of 1 to 4 strings).'

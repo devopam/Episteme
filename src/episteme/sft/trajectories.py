@@ -100,6 +100,7 @@ from episteme.harness.qa.answer import _DESCRIPTOR_UI, REMOVED_GAP, FinalAnswer
 from episteme.harness.qa.capture import OUTPUT_TOOL, harness_tool_schemas
 from episteme.harness.qa.evidence import EvidenceStore
 from episteme.harness.qa.run import RunResult, ToolsFactory, run_question
+from episteme.reference.lookups import APPROVAL_DATASETS
 from episteme.sft.batch import (
     LEDGER_NAME,
     _append,
@@ -146,12 +147,22 @@ def verification_substances(verification: list[dict]) -> set[str]:
 
 _SEED_SQL = """
 SELECT s.preferred_name
-  FROM episteme.substance s
+  FROM (SELECT %s::text AS seed) p, episteme.substance s
  WHERE s.preferred_name IS NOT NULL
    AND btrim(s.preferred_name) <> ''
    AND EXISTS (SELECT 1 FROM episteme.label_substance l WHERE l.unii = s.unii)
- GROUP BY s.preferred_name
- ORDER BY md5(s.preferred_name || %s::text), s.preferred_name
+   AND EXISTS (
+         SELECT 1
+           FROM episteme.reg_release rl
+           JOIN episteme.reg_record rr
+             ON rr.dataset = rl.dataset AND rr.release_id = rl.release_id
+          WHERE rl.is_latest
+            AND rl.dataset = ANY(%s)
+            AND rr.substance_names @> ARRAY[
+                  btrim(regexp_replace(episteme_api_internal.norm_name(s.preferred_name),
+                                       '\\s+', ' ', 'g'))])
+ GROUP BY s.preferred_name, p.seed
+ ORDER BY md5(s.preferred_name || p.seed), s.preferred_name
 """
 # Rows fetched per round trip while the seed names are filtered.
 _SEED_FETCH = 1000
@@ -175,7 +186,10 @@ def tool_question_seeds(
     """Seed rows ``{id, kind, topic}`` for the ``tool_question`` batch.
 
     Drug rows: ``n_drug`` distinct ``episteme.substance.preferred_name`` of substances with
-    a row in ``episteme.label_substance`` (joined on ``unii``), ordered by
+    a row in ``episteme.label_substance`` (joined on ``unii``) and at least one record in
+    the latest release of an approval dataset (``APPROVAL_DATASETS``; ``episteme.reg_record``
+    whose ``substance_names`` hold the name normalised as ``reg_lookup`` does), so that most
+    drug_fact questions have a findable answer. Ordered by
     ``md5(preferred_name || seed)``. A name that holds a name of ``exclude_substances`` as
     a whole word (case-insensitive, ``names_substance``) is skipped; the filter runs in
     Python on the ordered rows, so the ``n_drug`` rows are the first that pass.
@@ -186,7 +200,7 @@ def tool_question_seeds(
         excluded = {s.strip().lower() for s in exclude_substances if s and s.strip()}
         names: list[str] = []
         with db.cursor() as cur:
-            cur.execute(_SEED_SQL, (str(seed),))
+            cur.execute(_SEED_SQL, (str(seed), list(APPROVAL_DATASETS)))
             while len(names) < n_drug and (batch := cur.fetchmany(_SEED_FETCH)):
                 for (name,) in batch:
                     if not names_substance(name, excluded):

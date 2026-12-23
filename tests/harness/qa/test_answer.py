@@ -562,6 +562,22 @@ def test_background_kept_when_clean(store_with_faers):
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "Interleukin-18 and IL-1 beta drive the inflammation.",
+        "CYP3A4 metabolises the drug.",
+    ],
+)
+def test_background_keeps_names_with_digits(store_with_faers, text):
+    assert background_findings(_bg(text), store_with_faers) == []
+
+
+@pytest.mark.parametrize("text", ["The dose is 500 mg.", "It was approved in 2019."])
+def test_background_flags_values(store_with_faers, text):
+    assert background_findings(_bg(text), store_with_faers)
+
+
+@pytest.mark.parametrize(
     "text,label",
     [
         ("See pmcid:PMC123#4 for details.", "citation in background"),

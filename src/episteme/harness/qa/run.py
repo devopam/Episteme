@@ -167,8 +167,9 @@ Rules:
 - Put general medical knowledge that no tool result states in background, without ids,
   quotes or numbers from tool results. Background is never cited and never replaces a
   cited statement.
-- Background holds descriptive medical language only: no numbers, doses, dates, codes or
-  ids.
+- Background holds descriptive medical language. Names may hold digits (for example IL-18,
+  CYP3A4, type 2 diabetes). Background gives no exact value: no dose, count, rate, date,
+  year, code or id.
 - For an ontology element, cite its term id exactly as find_terms gives it; when
   find_terms gives no conclusive match, say so in gaps.
 - Write each statement once. Do not repeat a statement or a citation.
