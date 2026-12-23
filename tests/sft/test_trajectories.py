@@ -646,6 +646,11 @@ def test_capture_status_limit(tmp_path):
     )
     out = _capture(tmp_path, _questions("Liver fat?"), turns, settings=settings)
     assert out["rejected"]["status_limit"] == 1 and out["kept"] == 0
+    paid = [e for e in _lines(tmp_path / "requests.jsonl") if e["event"] == "paid"]
+    assert paid[0]["limit"]["type"] == "UsageLimitExceeded" and paid[0]["limit"]["reason"]
+    outcome = [e for e in _lines(tmp_path / "requests.jsonl") if e["event"] == "outcome"]
+    assert outcome[0]["reason"] == "status_limit"
+    assert outcome[0]["detail"] == "the run ended at a limit"
 
 
 def test_capture_over_context_has_its_own_reason(tmp_path):

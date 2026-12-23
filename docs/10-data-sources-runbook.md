@@ -2359,6 +2359,25 @@ capture_trajectories(
 
    The capture keeps a run only when its plan names at most 3 tools. It drops a run that fails a harness check, a run with a repeated statement, and a run that fails the licence check (section 6.5 step 5; `_licence_allowed` and `_term_allowed` in `src/episteme/sft/trajectories.py`). Use a new folder for each run. A re-run skips each question that has a `paid` line in the folder.
 
+**8a. Pilot result and fixes (Task 16, 2026-12-23).** The first pilot ran 347 runs. It kept 181 runs and used 14.3 M tokens. The sizing gave 520 kept rows of 2182 wanted. At these rates the full capture costs about ten times the teacher budget. Task 16 fixes the cause:
+
+- The plan size is 3 tools (`EPISTEME_QA_MAX_HOPS`, was 5).
+- The plan prompt tells the model when to use memory and when to use a lookup. It names one search tool for a literature question.
+- The answer prompt tells the model to call only the planned tools, and to call each search tool at most twice. It gives the answer for a question that needs an exact value and has no tool.
+- The question writer asks for one fact of a drug, for mechanism questions in the `model_only` kind, and for guideline contents for an event after the cut-off.
+- A `no_answer_model` run is kept when its status is `no_supported_answer` and it has a gap. Background text is allowed. The reject reason `no_answer_status` replaces `no_answer_with_background`.
+- The ledger shows more. A `paid` line of a run that ended at a limit has `limit` (`type` and `reason`). An `outcome` line of a rejected run has `detail`.
+
+Run the pilot again:
+
+1. Write about 15 questions for each kind that the fixes changed, and 10 for each other kind.
+2. Use a new output folder, for example `D:/episteme/sft_r2/pilot2`.
+3. Run the capture off-peak (see the rule below). Keep the cost under USD 2.
+4. Write the results file as in step 9.
+5. Run `round2 size` again.
+
+Off-peak rule: run the teacher capture only outside the DeepSeek peak hours. The peak hours are 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday.
+
 **9. Cost check, then the full capture.** After the pilot, read `requests.jsonl` and `examples.jsonl` of the pilot folder. For each question kind, count the paid runs (`event` `paid`, field `question_kind`) and the mean `tokens` of a paid run. The `outcome` lines have no `question_kind`: join each `outcome` line to its `paid` line on `id`, then count the kept runs (`outcome` `kept`) per kind. Write the result as JSON (`{"both": {"runs": 50, "kept": <n>, "mean_tokens": <n>}, ...}` for all seven kinds) and size the capture:
 
 ```bash
@@ -3250,7 +3269,7 @@ All keys are read in `src/episteme/config.py`. Values are in `.env` or in the en
 | `EPISTEME_QA_MAX_REQUESTS` | 12 | Model requests per question |
 | `EPISTEME_QA_QUESTION_TIME_S` | 1200 | Wall clock per question |
 | `EPISTEME_QA_MAX_SUBQUESTIONS` | 4 | Sub-questions in the plan |
-| `EPISTEME_QA_MAX_HOPS` | 5 | Tools named in the plan |
+| `EPISTEME_QA_MAX_HOPS` | 3 | Tools named in the plan |
 | `EPISTEME_QA_ANSWER_RETRIES` | 2 | Failed answer checks before the failing statements are removed |
 | `EPISTEME_QA_SUPPORT_MIN_OVERLAP` | 0.5 | Least word overlap of a statement with its cited evidence |
 | `EPISTEME_QA_TRACE_DIR` | `<data root>/_harness/traces` | Folder of the trace files |

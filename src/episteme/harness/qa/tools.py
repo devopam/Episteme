@@ -678,7 +678,7 @@ class QATools:
         return self._run("current_label", {"substance_key": key}, run)
 
     def label_section_text(self, article_id: str, section: str) -> dict[str, Any]:
-        """The text of one section (LOINC code or title) of a label from current_label."""
+        """The text of one section (section code or title) of a label from current_label."""
         aid = (article_id or "").strip() if isinstance(article_id, str) else ""
         if aid not in self.store.label_article_ids():
             raise ToolRefused(

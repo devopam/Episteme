@@ -91,8 +91,10 @@ PROMPTS: dict[str, str] = {
         " literature search, drug-fact lookups (approvals, labels, trials) and ontology term"
         " lookups. The users are"
         " researchers and pharmacovigilance staff. You get a kind and a topic. For the kind"
-        ' "drug_fact", write one question about the approval status, the current label or'
-        " the clinical trials of the topic substance, and name the substance. For the kind"
+        ' "drug_fact", write one question about exactly one of these: the approval'
+        " status, one section of the current label (for example the indication or the boxed"
+        " warning), or the clinical trials of the topic substance. Name the substance with its"
+        " common name. Ask for one fact only. For the kind"
         ' "literature", write one short clinical question about the topic. Write one'
         " question of one sentence, with no answer. For the ontology kinds the topic is a term"
         ' label and "system" names its ontology (mondo: diseases, hpo: phenotypes, go:'
@@ -100,14 +102,19 @@ PROMPTS: dict[str, str] = {
         ' identifier. For the kind "db_only", ask for the ontology term of the topic in plain'
         ' words. For "both", ask what the topic means and for its term in the system. For'
         ' "no_answer_db", ask for the term of an invented concept built from the topic that'
-        ' no ontology holds. For "model_only", ask a general-knowledge question about the'
-        " topic that needs no lookup and no exact value (no code, dose, count or date). For"
+        ' no ontology holds. For "model_only", ask a clinical or mechanism question about the'
+        " topic (how it works, why it happens, what it causes or how it presents) that general"
+        " medical training answers. Do not ask what a term means or which term, code or"
+        " identifier it has, and ask for no exact value (no code, dose, count or date). For"
         ' "no_answer_model" the topic is a code or term of a source that was left out of'
         ' training on purpose and that no tool reaches ("source": loinc, edqm), or an event'
         ' after the training cut-off ("source": after_cutoff): ask a question in the medical'
         " domain that only that source or event can answer, for example what a LOINC code"
-        " stands for, the EDQM standard term of a dose form, or what a guideline of the"
-        " event says. Do not copy the examples. " + _JSON_ONLY + ' Keys: "question"'
+        " stands for, the EDQM standard term of a dose form, or what a new clinical practice"
+        " guideline of the event recommends. For an event, ask only about the contents of a"
+        " guideline, never about approvals, label changes, boxed warnings or safety"
+        " communications. Do not copy"
+        " the examples. " + _JSON_ONLY + ' Keys: "question"'
         " (string)."
     ),
 }

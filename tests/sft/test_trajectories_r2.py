@@ -201,22 +201,51 @@ def test_tool_kind_run_without_a_tool_call_is_dropped(tmp_path):
     assert out["rejected"]["tool_use_mismatch"] == 1 and out["kept"] == 0
 
 
-def test_no_answer_model_run_with_background_is_dropped(tmp_path):
-    # A no_answer_model run says it does not know; background text would be a guess.
+def test_no_answer_model_run_needs_status_no_supported_answer(tmp_path, monkeypatch):
+    # Background is allowed on a no_answer_model run; the status must say it does not know.
     gap = "I have no knowledge of LOINC codes; no tool reaches LOINC."
-    guess = {
+    background = ["A glucose test measures the sugar in the blood."]
+    good = {
         "statements": [],
         "gaps": [gap],
+        "background": background,
+        "status": "no_supported_answer",
+    }
+    out = _capture(tmp_path, _q("no_answer_model"), Turns([_final(**MODEL_PLAN), _final(**good)]))
+    assert out["kept"] == 1
+    # finalize turns a run without statements into no_supported_answer; force the status
+    # that a surviving statement would give.
+    from episteme.sft import trajectories
+
+    real = trajectories.run_question
+
+    def answered(*args, **kwargs):
+        result = real(*args, **kwargs)
+        result.final.status = "answered"
+        return result
+
+    monkeypatch.setattr(trajectories, "run_question", answered)
+    bad = {"statements": [], "gaps": [gap], "background": background, "status": "answered"}
+    out = _capture(
+        tmp_path / "bad", _q("no_answer_model"), Turns([_final(**MODEL_PLAN), _final(**bad)])
+    )
+    assert out["rejected"]["no_answer_status"] == 1 and out["kept"] == 0
+    assert out["rejected"]["no_supported_answer_without_gap"] == 0
+    detail = [
+        e["detail"] for e in _lines(tmp_path / "bad" / "requests.jsonl") if e["event"] == "outcome"
+    ]
+    assert detail == ["a no_answer_model run did not give no_supported_answer"]
+
+
+def test_no_answer_model_run_without_gap_is_dropped(tmp_path):
+    nogap = {
+        "statements": [],
+        "gaps": [],
         "background": ["A glucose test measures the sugar in the blood."],
         "status": "no_supported_answer",
     }
-    out = _capture(tmp_path, _q("no_answer_model"), Turns([_final(**MODEL_PLAN), _final(**guess)]))
-    assert out["rejected"]["no_answer_with_background"] == 1 and out["kept"] == 0
-    honest = {"statements": [], "gaps": [gap], "background": [], "status": "no_supported_answer"}
-    ok = _capture(
-        tmp_path / "ok", _q("no_answer_model"), Turns([_final(**MODEL_PLAN), _final(**honest)])
-    )
-    assert ok["kept"] == 1
+    out = _capture(tmp_path, _q("no_answer_model"), Turns([_final(**MODEL_PLAN), _final(**nogap)]))
+    assert out["rejected"]["no_supported_answer_without_gap"] == 1 and out["kept"] == 0
 
 
 def test_no_answer_db_run_keeps_a_gap_answer(tmp_path):

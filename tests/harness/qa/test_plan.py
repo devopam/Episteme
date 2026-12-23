@@ -98,3 +98,63 @@ def test_plan_instructions_name_find_terms_and_model_only():
     )
     assert "Name as few tools as the question needs" in PLAN_INSTRUCTIONS
     assert "{max_hops}" in PLAN_INSTRUCTIONS
+
+
+def test_check_plan_names_four_tools_against_three():
+    plan = _plan(
+        ("a", "drug_fact", ["resolve_entity", "approval_status", "trials"]),
+        ("b", "safety", ["safety_actions"]),
+    )
+    problems = check_plan(plan, ALLOWED, max_sub=4, max_hops=3)
+    assert len(problems) == 1
+    assert problems[0].startswith("the plan names 4 tools in all; name at most 3")
+
+
+def test_plan_prompt_memory_and_lookup_rules():
+    from episteme.harness.qa.run import PLAN_INSTRUCTIONS
+
+    flat = " ".join(PLAN_INSTRUCTIONS.split())
+    for text in (
+        "Use memory for medical language and explanation: what a finding, disease or process "
+        "is, how a mechanism works, why something happens.",
+        "Use a lookup for anything that is quoted, cited, exact or current: a term id, a "
+        "code, a dose, a date, a count, a label text, a study result, an approval or a "
+        "recent change.",
+        "A question that asks only for explanation gets one sub-question of kind model_only "
+        "with no tools.",
+        "When the question needs an exact value from a source that no tool below covers, "
+        "also give one sub-question of kind model_only with no tools: the answer then says "
+        "that the value is not available.",
+        "A literature question: translate_question, then one search tool: search_passages, "
+        "or literature_by_terms with descriptor UIs that translate_question returns.",
+    ):
+        assert text in flat
+    assert "Some questions need no lookup" not in flat
+
+
+def test_rendered_plan_instructions_name_no_withheld_source():
+    from episteme.harness.qa.run import PLAN_INSTRUCTIONS
+
+    tool_lines = "\n".join(
+        f"- {name}: {(getattr(QATools, name).__doc__ or '').strip().splitlines()[0]}"
+        for name in ALLOWED_TOOLS
+    )
+    text = PLAN_INSTRUCTIONS.format(max_sub=4, max_hops=3, tools=tool_lines).lower()
+    assert "loinc" not in text and "edqm" not in text
+
+
+def test_answer_prompt_rules():
+    from episteme.harness.qa.run import ANSWER_INSTRUCTIONS
+
+    flat = " ".join(ANSWER_INSTRUCTIONS.split())
+    for text in (
+        "- Call only the tools that the plan names. Call each search tool at most twice for "
+        "one sub-question; then answer with what the results give.",
+        "- When the plan names no tools and the question needs an exact value (a code, id, "
+        "dose, date or count), give status no_supported_answer, no statements, a gap that "
+        "says no source of this run gives the value, and, if useful, background that "
+        "explains the concept without the value.",
+    ):
+        assert text in flat
+    assert flat.rindex("- When the tool results do not answer") > flat.index("- Call only")
+    assert "loinc" not in flat.lower() and "edqm" not in flat.lower()

@@ -285,7 +285,7 @@ QA_DEFAULTS = {
     "qa_max_requests": 12,
     "qa_question_time_s": 1200,
     "qa_max_subquestions": 4,
-    "qa_max_hops": 5,
+    "qa_max_hops": 3,
     "qa_answer_retries": 2,
     "qa_support_min_overlap": 0.5,
     "qa_hmac_key": None,
