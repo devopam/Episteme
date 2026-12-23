@@ -285,7 +285,9 @@ owner decided two more fixes:
   rule says: "Background gives no exact value: no dose, count, rate, date, year, code or
   id." `check_background` uses the `_VALUE_*` and `_DECIMAL` patterns of
   `episteme.harness.qa.answer`. The message is "background N holds a value".
+  In the background checks, a digit run that is part of a name token (IL-18, COVID-19, CA-125, miR-155, CYP3A4, HbA1c, H1N1) is not a value. A standalone number keeps every rule. Statement checks do not change.
 - **drug_fact seeds with a marketing record.** A drug_fact seed is a substance that has at
   least one record in the latest release of an approval dataset (`APPROVAL_DATASETS`). The
   record must hold the substance name in `substance_names`. With this rule, most drug_fact
   questions have an answer that a lookup can find.
+  The seeds match names as `reg_lookup` does: the substance family and its xref names. The first exact-name match gave only 200 of 637 seeds.

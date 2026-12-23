@@ -25,6 +25,7 @@ from episteme.harness.qa.answer import (
     _VALUE_FREQUENCY,
     _VALUE_UNIT,
     _VALUE_YEAR,
+    mask_name_tokens,
 )
 from episteme.reference.claims import LookupResult
 from episteme.reference.rules import REGIONS, Finding
@@ -196,17 +197,10 @@ def check_background(example: Background) -> list[str]:
             continue
         if len(item) > BACKGROUND_MAX_CHARS:
             problems.append(f"background {n} is over {BACKGROUND_MAX_CHARS} characters")
-        if any(
+        masked = mask_name_tokens(item)
+        if any(p.search(masked) for p in (_VALUE_COUNT, _DECIMAL)) or any(
             p.search(item)
-            for p in (
-                _VALUE_CODE,
-                _VALUE_UNIT,
-                _VALUE_COUNT,
-                _VALUE_FREQUENCY,
-                _VALUE_YEAR,
-                _VALUE_DATE,
-                _DECIMAL,
-            )
+            for p in (_VALUE_CODE, _VALUE_UNIT, _VALUE_FREQUENCY, _VALUE_YEAR, _VALUE_DATE)
         ):
             problems.append(f"background {n} holds a value")
         if any(q in item for q in _DOUBLE_QUOTES):

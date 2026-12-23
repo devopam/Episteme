@@ -641,13 +641,28 @@ def _evidence_numbers(store: EvidenceStore) -> set[str]:
     return out
 
 
+# A name token: letters, an optional hyphen, digits, then more letters or digits (IL-18,
+# COVID-19, CA-125, miR-155, CYP3A4, HbA1c, H1N1).
+_NAME_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]+-?\d+(?:\.\d+)?(?:[A-Za-z]+\d*)*(?![A-Za-z0-9])"
+)
+
+
+def mask_name_tokens(text: str) -> str:
+    """``text`` with each name token (IL-18, CYP3A4) replaced by ``NAME``. Background
+    checks use it so that the digits of a name are not read as a value."""
+    return _NAME_TOKEN.sub("NAME", text)
+
+
 def _background_problems(text: str, store: EvidenceStore, numbers: set[str]) -> list[str]:
     problems: list[str] = []
-    lowered = text.lower()
+    original = text
+    text = mask_name_tokens(text)
+    lowered = original.lower()
     if (
-        _TEXT_ID.search(text)
-        or _TEXT_PMC.search(text)
-        or _DESCRIPTOR_UI.search(text)
+        _TEXT_ID.search(original)
+        or _TEXT_PMC.search(original)
+        or _DESCRIPTOR_UI.search(original)
         or any(i.lower() in lowered for i in store.ids())
     ):
         problems.append("citation in background")
@@ -658,12 +673,12 @@ def _background_problems(text: str, store: EvidenceStore, numbers: set[str]) -> 
         problems.append("tool value in background")
     if (
         "citation in background" in problems
-        or _VALUE_CODE.search(text)
-        or _VALUE_UNIT.search(text)
+        or _VALUE_CODE.search(original)
+        or _VALUE_UNIT.search(original)
         or _VALUE_COUNT.search(text)
-        or _VALUE_FREQUENCY.search(text)
-        or _VALUE_YEAR.search(text)
-        or _VALUE_DATE.search(text)
+        or _VALUE_FREQUENCY.search(original)
+        or _VALUE_YEAR.search(original)
+        or _VALUE_DATE.search(original)
         or _DECIMAL.search(text)
     ):
         problems.append("value in background")

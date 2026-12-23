@@ -776,3 +776,28 @@ def test_more_values_in_background_are_flagged(text):
 )
 def test_plain_language_with_small_numbers_passes(text):
     assert background_findings(_bg(text), _store()) == []
+
+
+@pytest.fixture
+def store_with_name_numbers():
+    return _store(_ev("c:1", "Reported values 18, 19 and 125 and 2.5 appear here"))
+
+
+def test_background_name_tokens_are_not_values(store_with_name_numbers):
+    a = _bg("IL-18 and COVID-19 raise CA-125 and miR-155 levels.")
+    assert background_findings(a, store_with_name_numbers) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "In 18 of the patients the level rose.",
+        "A count of 1500 patients was seen.",
+        "The level is 2.5 here.",
+        "Take it twice daily 3 times a day.",
+        "The dose is 500 mg.",
+        "It was approved in 2019.",
+    ],
+)
+def test_background_standalone_numbers_still_flagged(store_with_name_numbers, text):
+    assert background_findings(_bg(text), store_with_name_numbers)

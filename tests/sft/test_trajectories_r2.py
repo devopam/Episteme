@@ -521,3 +521,28 @@ def test_drug_seed_sql_needs_a_marketing_record_and_passes_the_datasets():
     sql, params = db.log[0]
     assert sql == _SEED_SQL
     assert params == ("7", list(APPROVAL_DATASETS))
+
+
+def test_tool_question_seeds_raises_on_drug_shortfall():
+    from episteme.sft.trajectories import tool_question_seeds
+
+    class Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            self.rows = [("Aspirin",), ("Metformin",)]
+
+        def fetchmany(self, n):
+            rows, self.rows = self.rows, []
+            return rows
+
+    class Db:
+        def cursor(self):
+            return Cur()
+
+    with pytest.raises(ValueError, match="2 drug seeds, 5 needed"):
+        tool_question_seeds(Db(), 5, [], set(), seed=1)

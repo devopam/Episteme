@@ -213,6 +213,8 @@ def tool_question_seeds(
                         names.append(name)
                         if len(names) == n_drug:
                             break
+        if len(names) < n_drug:
+            raise ValueError(f"{len(names)} drug seeds, {n_drug} needed")
         rows += [{"id": _seed_id("drug", n), "kind": "drug_fact", "topic": n} for n in names]
     seen: set[str] = set()
     for topic in n_lit_topics:

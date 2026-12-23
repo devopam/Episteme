@@ -319,3 +319,8 @@ def test_assemble_manifest_reports_the_train_estimate(tmp_path):
     assert got == estimate_train_tokens(train, **est)
     assert got["records"] == out["counts"]["train"] and math.isfinite(got["tokens_total"])
     assert out["train_tokens"] == got
+
+
+def test_load_round2_rejects_a_non_dict_full_seeds(tmp_path):
+    with pytest.raises(ValueError, match="full_seeds"):
+        load_round2(_write_plan(tmp_path, full_seeds=[1, 2]))
