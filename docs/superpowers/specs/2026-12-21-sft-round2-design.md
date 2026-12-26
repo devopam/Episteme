@@ -291,3 +291,37 @@ owner decided two more fixes:
   record must hold the substance name in `substance_names`. With this rule, most drug_fact
   questions have an answer that a lookup can find.
   The seeds match names as `reg_lookup` does: the substance family and its xref names. The first exact-name match gave only 200 of 637 seeds.
+
+### 13.2 Full-capture fixes (owner 2026-12-26)
+
+The full capture stopped twice. The owner decided these fixes:
+
+- **Out of memory.** The capture process grew to about 50 GB on a 16 GB machine and
+  stopped with exit 139 after 3,157 runs. Each run drives the model in its own event loop,
+  so the tool calls run in new worker threads. A torch encoder call from a new thread
+  leaves 3 native threads and about 50 MB behind (not OpenMP: `OMP_NUM_THREADS=1` does not
+  stop it). `QuestionService` runs every encoder and cross-encoder call on one long-lived
+  worker thread. The model, the inputs and the intra-op thread count do not change, so
+  the scores do not change. The capture runs in slices of 150 questions until this fix
+  is in place.
+- **Mixed plans.** The plan prompt tells the model to add a `model_only` sub-question with
+  no tools next to the lookups when a source is not covered. `check_plan` refused a
+  `model_only` sub-question with no tools in a plan of more than one sub-question, so the
+  model had to retry and gave up the `model_only` part. `check_plan` accepts a
+  `model_only` sub-question with no tools in any plan. A `model_only` sub-question with
+  tools still fails, and every other kind still needs tools.
+- **no_answer_model may look up.** The r2 score allows a tool call on a `no_answer_model`
+  question (a lookup can only end in a gap). The capture refused one as
+  `tool_use_mismatch` (73 of 107 runs). The capture now accepts tool calls on a
+  `no_answer_model` run. The run still needs status `no_supported_answer` and a model gap.
+  A `model_only` run still plans and calls no tool.
+- **Proposals stay bounded.** `QuestionService` keeps at most the latest 1,000
+  proposals; the oldest goes first.
+- **Re-run.** After the merge, the capture runs in two parts. The 378 unpaid questions
+  (no `paid` line in `stage_b/tool_use/requests.jsonl`) run into the same folder
+  `stage_b/tool_use`: its ledger skips the paid ids, and its budget counts the 77.35 M
+  tokens already used, so the cap holds. The 73 `no_answer_model` questions refused as
+  `tool_use_mismatch` run into a separate folder `stage_b/tool_use_rerun` with its own
+  ledger and `budget_tokens` 3000000 (about 73 x 35k tokens plus a margin). Before
+  `assemble`, the two `examples.jsonl` files are joined into one file. The re-run uses the
+  code of this change, so the last part of the capture data comes from this code.

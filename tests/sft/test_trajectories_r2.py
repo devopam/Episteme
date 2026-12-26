@@ -237,6 +237,22 @@ def test_no_answer_model_run_needs_status_no_supported_answer(tmp_path, monkeypa
     assert detail == ["a no_answer_model run did not give no_supported_answer"]
 
 
+def test_no_answer_model_run_may_call_a_tool(tmp_path):
+    terms = [_term("mondo", "CC BY (commercial)")]
+    gap_answer = {
+        "statements": [],
+        "gaps": ["The lookup does not cover this source."],
+        "status": "no_supported_answer",
+    }
+    q = _q("no_answer_model", "Which LOINC code covers glucose?")
+    out = _capture(tmp_path, q, _term_turns(answer=gap_answer), terms)
+    assert out["kept"] == 1 and out["rejected"]["tool_use_mismatch"] == 0, out
+    # The same run with status answered is refused as no_answer_status.
+    out = _capture(tmp_path / "bad", q, _term_turns(), terms)
+    assert out["kept"] == 0 and out["rejected"]["no_answer_status"] == 1
+    assert out["rejected"]["tool_use_mismatch"] == 0
+
+
 def test_no_answer_model_run_without_gap_is_dropped(tmp_path):
     nogap = {
         "statements": [],

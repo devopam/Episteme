@@ -2,9 +2,9 @@
 
 The first model step returns a ``Plan``: sub-questions, each with a kind and the tools it
 needs. ``check_plan`` rejects a plan that names a tool outside the allowed set, has too
-many sub-questions or names too many tools (hops). A plan of one ``model_only``
-sub-question with no tools passes: the question needs no lookup. The run gives its messages to the
-model as a retry.
+many sub-questions or names too many tools (hops). A ``model_only`` sub-question names no
+tools, alone or next to lookups (round 2: the plan prompt asks for one when a source is not
+covered). Every other kind needs tools. The run gives its messages to the model as a retry.
 """
 
 from __future__ import annotations
@@ -62,8 +62,8 @@ def check_plan(plan: Plan, allowed: set[str], max_sub: int, max_hops: int) -> li
             problems.append(f"sub-question {i}: write its text")
         if sub.kind == "model_only" and sub.tools:
             problems.append(f"sub-question {i}: model_only needs no tools")
-        elif not sub.tools and not (sub.kind == "model_only" and n == 1):
-            # A model_only plan is one sub-question and no tools: the model answers alone.
+        elif not sub.tools and sub.kind != "model_only":
+            # A model_only sub-question needs no tools, alone or next to lookups.
             problems.append(f"sub-question {i}: name the tools it needs")
         unknown = [t for t in sub.tools if t not in allowed]
         if unknown:
