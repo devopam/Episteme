@@ -317,7 +317,11 @@ The full capture stopped twice. The owner decided these fixes:
   A `model_only` run still plans and calls no tool.
 - **Proposals stay bounded.** `QuestionService` keeps at most the latest 1,000
   proposals; the oldest goes first.
-- **Re-run.** After the merge, the capture runs the 378 unpaid questions and again the 73
-  `no_answer_model` questions refused as `tool_use_mismatch`. The re-run goes to a separate
-  output folder with its own ledger. The data of the last part of the capture comes from
-  the code after this change.
+- **Re-run.** After the merge, the capture runs in two parts. The 378 unpaid questions
+  (no `paid` line in `stage_b/tool_use/requests.jsonl`) run into the same folder
+  `stage_b/tool_use`: its ledger skips the paid ids, and its budget counts the 77.35 M
+  tokens already used, so the cap holds. The 73 `no_answer_model` questions refused as
+  `tool_use_mismatch` run into a separate folder `stage_b/tool_use_rerun` with its own
+  ledger and `budget_tokens` 3000000 (about 73 x 35k tokens plus a margin). Before
+  `assemble`, the two `examples.jsonl` files are joined into one file. The re-run uses the
+  code of this change, so the last part of the capture data comes from this code.
