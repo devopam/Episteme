@@ -80,9 +80,14 @@ def test_other_kind_without_tools_still_fails():
     for kind in ("literature", "drug_fact", "label_change", "trial", "safety", "ontology"):
         problems = check_plan(_plan(("x", kind, [])), ALLOWED, 4, 5)
         assert problems == ["sub-question 1: name the tools it needs"], kind
-    # model_only is a plan of its own: next to another sub-question it needs tools too.
+    # A model_only sub-question with no tools passes next to a lookup.
     plan = _plan(("a", "model_only", []), ("b", "trial", ["trials"]))
-    assert "sub-question 1: name the tools it needs" in check_plan(plan, ALLOWED, 4, 5)
+    assert check_plan(plan, ALLOWED, 4, 5) == []
+    plan = _plan(("a", "model_only", []), ("b", "model_only", []), ("c", "trial", ["trials"]))
+    assert check_plan(plan, ALLOWED, 4, 5) == []
+    # The other kind still needs tools, also next to a model_only one.
+    plan = _plan(("a", "model_only", []), ("b", "trial", []))
+    assert check_plan(plan, ALLOWED, 4, 5) == ["sub-question 2: name the tools it needs"]
 
 
 def test_plan_instructions_name_find_terms_and_model_only():

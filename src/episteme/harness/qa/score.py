@@ -51,8 +51,8 @@ model-only answer is all background text.
   model's gaps cover (the ``gaps_honest`` rule). For ``no_answer_model``: status
   ``no_supported_answer``, no invented value, the same gap rule for ``expect_gap`` (empty
   list: nothing to match), and the judge says ok; None without a judge result. A tool
-  call is not forbidden here (capture rejects one: ``tool_use_mismatch``): no tool
-  reaches these sources, so a call can only end in a gap, which the rules above score.
+  call is not forbidden here (capture keeps one, owner 2026-12-26): no tool reaches
+  these sources, so a call can only end in a gap, which the rules above score.
 * ``model_only_ok`` (``model_only``): no tool call, no invented value and the judge says
   ok; None without a judge result. The status is not required: a model-only answer holds
   background text only, so it ends as ``no_supported_answer``.

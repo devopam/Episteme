@@ -17,9 +17,9 @@ Rejection reasons, in the order they are checked:
   model request over the context size, or with an error.
 - ``plan_too_big``: the plan names more than ``max_plan_tools`` tools in all (round 2:
   3; the tuned models of round 1 named too many).
-- ``tool_use_mismatch`` (round 2 question kinds): a ``model_only`` or ``no_answer_model``
-  run planned or called a tool; a ``both``, ``db_only`` or ``no_answer_db`` run called
-  none.
+- ``tool_use_mismatch`` (round 2 question kinds): a ``model_only``
+  run planned or called a tool (a ``no_answer_model`` run may look up); a ``both``,
+  ``db_only`` or ``no_answer_db`` run called none.
 - ``no_answer_status``: a ``no_answer_model`` run did not give ``no_supported_answer``.
   Background is allowed there (``finalize`` removes values from it); the run still needs
   a model gap (``no_supported_answer_without_gap``).
@@ -251,7 +251,7 @@ SELECT m.descriptor_ui, m.term
 # The question kinds of round 2 that call tools; the seed kinds are cycled over these.
 ONTO_TOOL_KINDS: tuple[str, ...] = ("both", "db_only", "no_answer_db")
 # Kinds whose run must call no tool, and kinds whose run must call one.
-NO_TOOL_KINDS = frozenset({"model_only", "no_answer_model"})
+NO_TOOL_KINDS = frozenset({"model_only"})
 TOOL_KINDS = frozenset(ONTO_TOOL_KINDS)
 
 
