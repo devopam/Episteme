@@ -44,6 +44,14 @@ The elicitation runs through the SDK's ``Resolve`` mechanism, so it works on bot
 generations: a mid-call ``elicitation/create`` request (protocol 2025-11-25 and older) and
 ``InputRequiredResult`` rounds (2026-07-28 and later).
 
+One model thread (round 2, spec 13.2): the harness runs each question in its own event
+loop, so tool calls arrive on new worker threads. A torch call from a new thread leaves 3
+native threads and about 50 MB behind, which ended a full capture by memory. A
+``QuestionService`` runs every encoder and cross-encoder call (the model loads too) on one
+long-lived worker thread; ``close()`` stops it. The model, the inputs and the intra-op
+thread count do not change, so the scores do not change. The service keeps at most
+``MAX_PROPOSALS`` proposals; the oldest goes first.
+
 No ``from __future__ import annotations`` here: the ``Resolve`` marker in a tool
 annotation refers to a closure, and the SDK evaluates the annotations.
 """
@@ -56,6 +64,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -71,6 +80,7 @@ from episteme.reference.passage_results import TIERS, bm25_key, order_results
 
 _LOG = logging.getLogger(__name__)
 
+MAX_PROPOSALS = 1000  # proposals one service keeps; the oldest goes first
 READER_ROLE = "episteme_api_reader"
 CONFIRMED_BY = "user via MCP elicitation"
 UNMATCHED_PREFIX = "unmatched:"
@@ -530,10 +540,20 @@ class QuestionService:
         self._clock = clock  # the re-rank deadline only (timings use perf_counter)
         self._settings = settings
         self._limits = limits
+        # One worker thread for every encoder and scorer call (module docstring).
+        self._model_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qs-model")
+
+    def close(self) -> None:
+        """Stop the model thread. Later model calls raise ``RuntimeError``."""
+        self._model_pool.shutdown(wait=True)
 
     # -- translate -------------------------------------------------------------------
 
     def _encode_queries(self, texts: list[str]) -> list[Any]:
+        return self._model_pool.submit(self._encode_queries_here, texts).result()
+
+    def _encode_queries_here(self, texts: list[str]) -> list[Any]:
+        """The encoder load and call; runs on the model thread."""
         if self._encoder is None:
             self._encoder = self._encoder_factory()
         return list(self._encoder.encode_queries(texts))
@@ -570,9 +590,12 @@ class QuestionService:
             t["n"] = i
         mesh_release = next((t["mesh_release"] for t in terms if t.get("mesh_release")), None)
         cid = confirmation_id(question, mesh_release, terms)
+        self._proposals.pop(cid, None)  # a repeat goes to the newest place
         self._proposals[cid] = Proposal(
             question, mesh_release, model, revision, tuple(terms), tuple(notes)
         )
+        while len(self._proposals) > MAX_PROPOSALS:
+            del self._proposals[next(iter(self._proposals))]
         self._log(
             event="translate",
             question=question,
@@ -928,7 +951,7 @@ class QuestionService:
     def _get_scorer(self) -> Any:
         with self._scorer_lock:
             if self._scorer is None:
-                self._scorer = self._scorer_factory()
+                self._scorer = self._model_pool.submit(self._scorer_factory).result()
             return self._scorer
 
     def _search_passages_for(
@@ -1006,9 +1029,10 @@ class QuestionService:
             with self._score_lock:
                 t1 = time.perf_counter()
                 deadline = self._clock() + budget_ms / 1000.0
-                top_scores = scorer.score_batches(
-                    question, [rows[i]["text"] for i in top], deadline, clock=self._clock
-                )
+                texts = [rows[i]["text"] for i in top]
+                top_scores = self._model_pool.submit(
+                    scorer.score_batches, question, texts, deadline, clock=self._clock
+                ).result()
                 rerank_ms = round((time.perf_counter() - t1) * 1000, 1)
             if top_scores is None:
                 notes_extra.append("not reranked: budget")

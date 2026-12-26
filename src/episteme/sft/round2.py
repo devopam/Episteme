@@ -45,7 +45,6 @@ from typing import Any
 from episteme.config import TERM_LICENCE_SUBSETS
 from episteme.sft.examples import TOOL_QUESTION_KINDS
 from episteme.sft.trajectories import (
-    NO_TOOL_KINDS,
     _seed_id,
     _squash,
     onto_seed_rows_for_counts,
@@ -67,7 +66,8 @@ NO_ANSWER_SOURCES: tuple[str, ...] = ("loinc", "edqm", "after_cutoff")
 _KINDS = ("medquad", "grounded_qa", "background", "abstain", "tool_use")
 _QUESTION_KINDS = frozenset(FIVE_KINDS) | {"drug_fact", "literature"}
 # The question kinds whose runs look up (call a tool); the lookup share counts their records.
-LOOKUP_KINDS = _QUESTION_KINDS - NO_TOOL_KINDS
+# A no_answer_model run may look up (capture keeps it) but is not a lookup record here.
+LOOKUP_KINDS = _QUESTION_KINDS - {"model_only", "no_answer_model"}
 
 
 def _positive(value: Any, what: str) -> None:

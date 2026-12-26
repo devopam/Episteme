@@ -1545,3 +1545,109 @@ def test_question_db_against_reader(ref_db, tmp_path):
         with psycopg.connect(su_dsn, autocommit=True) as su:
             su.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
             su.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+# ---------------------------------------------------------------------------
+# One model thread; bounded proposals (round 2, spec 13.2)
+
+
+class _ThreadDB(FakeDB):
+    def find_terms(self, text, vector, model_revision, systems, limit=None):
+        self.calls.append(("find_terms", text, vector is not None))
+        return []
+
+
+def _in_new_thread(fn, *args, **kwargs):
+    box: dict = {}
+
+    def run():
+        try:
+            box["out"] = fn(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller
+            box["err"] = exc
+
+    t = threading.Thread(target=run)
+    t.start()
+    t.join()
+    if "err" in box:
+        raise box["err"]
+    return box["out"]
+
+
+def test_model_calls_run_on_one_thread(tmp_path):
+    seen: dict[str, list[int]] = {"encode": [], "score": [], "enc_load": [], "score_load": []}
+
+    class Encoder:
+        def encode_queries(self, texts):
+            seen["encode"].append(threading.get_ident())
+            return np.full((len(texts), 768), 0.5, dtype=np.float32)
+
+    class Scorer(FakeScorer):
+        def score_batches(self, question, passages, deadline, clock):
+            seen["score"].append(threading.get_ident())
+            return super().score_batches(question, passages, deadline, clock)
+
+    def encoder_factory():
+        seen["enc_load"].append(threading.get_ident())
+        return Encoder()
+
+    def scorer_factory():
+        seen["score_load"].append(threading.get_ident())
+        return Scorer()
+
+    db = _ThreadDB(_EXACT + [_note(_UNMATCHED)], _SUGGESTED)
+    svc = qm.QuestionService(
+        db,
+        tmp_path / "log",
+        encoder_factory=encoder_factory,
+        now=lambda: _NOW,
+        scorer_factory=scorer_factory,
+        clock=FakeClock(),
+        settings=lambda: SimpleNamespace(
+            rerank_max=200,
+            rerank_max_tokens=256,
+            rerank_question_max_tokens=64,
+            rerank_budget_ms=8000,
+            table_passage_weight=0.5,
+            find_terms_candidates=5,
+            find_terms_keep=5,
+            find_terms_min_score=0.9,
+            find_terms_min_margin=0.1,
+        ),
+        limits=lambda: dict(_LIMITS),
+    )
+    try:
+        cid = None
+        for i in range(3):
+            tr = _in_new_thread(svc.translate_question, f"SJS after amoxicillin zzword{i}")
+            cid = tr["confirmation_id"]
+            _in_new_thread(svc.find_terms, f"pyrexia{i}")
+        assert _confirm(svc, cid, FakeCtx(ticks=(1, 3)))["status"] == "searched"
+        for _ in range(3):
+            out = _in_new_thread(svc.search_passages, cid)
+            assert out["status"] == "searched"
+        assert len(seen["encode"]) >= 6 and len(seen["score"]) == 3
+        used = set(seen["encode"]) | set(seen["score"]) | set(seen["enc_load"] + seen["score_load"])
+        assert len(used) == 1, seen
+        assert threading.get_ident() not in used
+        assert len(seen["enc_load"]) == 1 and len(seen["score_load"]) == 1
+    finally:
+        svc.close()
+
+
+def test_close_stops_the_model_thread(tmp_path):
+    svc = _service(tmp_path, FakeDB([]))
+    svc.close()
+    with pytest.raises(RuntimeError):
+        svc._encode_queries(["x"])
+
+
+def test_proposals_stay_bounded(tmp_path):
+    svc = _service(tmp_path, FakeDB([]))
+    first = svc.translate_question("question 0")["confirmation_id"]
+    last = first
+    for i in range(1, qm.MAX_PROPOSALS + 1):
+        last = svc.translate_question(f"question {i}")["confirmation_id"]
+    assert len(svc._proposals) == qm.MAX_PROPOSALS == 1000
+    assert svc.complete(first, None)["status"] == "unknown_confirmation"
+    assert svc.elicit_request(last).status == "nothing_accepted"
