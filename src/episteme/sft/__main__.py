@@ -8,8 +8,8 @@ call.
 ``judge-filter`` (round 3 step 2, spec 5.3): check the own-knowledge records with the judge
 (a paid call) and drop the ones that fail; ``--count`` only counts and estimates.
 
-``assemble-r3`` (round 3 step 2, spec 5.6): merge the reused, re-captured, F2, stage B and
-optional replay records, assemble with the round 2 mix limits, write the round and its manifest.
+``assemble-r3`` (round 3 step 2, spec 5.6): merge the reused, re-captured, F2 and
+stage B records, assemble with the round 2 mix limits, write the round and its manifest.
 
 ``no-such-term`` (round 3 step 2, spec 5.4): write ``no_answer_db`` questions on made-up
 concepts, no model call. Without ``--dry`` each concept is checked through
@@ -138,7 +138,7 @@ def _assemble_r3(args: Any, out: Any, err: Any) -> int:
             allow_unjudged=args.allow_unjudged,
             recapture=args.recapture,
             f2=args.f2,
-            replay=args.replay,
+            allow_missing_stage_b=args.allow_missing_stage_b,
             round2_dir=args.round2_dir,
             plan=assemble_r3.load_plan(args.plan),
             progress=lambda m: print(m, file=err, flush=True),
@@ -192,7 +192,11 @@ def main(argv: list[str] | None = None, out: Any = None, err: Any = None) -> int
     a.add_argument("--allow-unjudged", action="store_true", help="leave out unjudged records")
     a.add_argument("--recapture", default=None, help="re-captured tool_use records")
     a.add_argument("--f2", default=None, help="no-such-term tool_use records from the capture")
-    a.add_argument("--replay", default=None, help="optional PubMedQA replay records")
+    a.add_argument(
+        "--allow-missing-stage-b",
+        action="store_true",
+        help="do not stop when a stage B kind with a target has no --stage-b input",
+    )
     a.add_argument("--round2-dir", default=None, help="round 2 round directory (test check)")
     a.add_argument("--plan", default=None, help="plan file (default train/sft/r3-round.json)")
     a.add_argument("--out", required=True, help="output directory")

@@ -8,7 +8,6 @@ The round 3 set has these origins:
 - ``new_f2``: ``no_answer_db`` rows from the no-such-term capture;
 - ``stage_b``: the round 2 ``grounded_qa``, ``medquad``, ``background`` and ``abstain``
   training records, minus the ``background`` rows that the judge filter dropped;
-- ``replay`` (optional): PubMedQA replay examples. The assembly works without them.
 
 ``assemble_round3`` writes the merged inputs, calls ``dataset.assemble`` (the round 2 sampling,
 row-level split and mix limits; the plan file ``train/sft/r3-round.json`` holds the numbers)
@@ -19,7 +18,7 @@ The split is a hash of the row id (``dataset.split_of``), so a reused row stays 
 that it had in round 2. With ``round2_dir`` the step also checks that no row of the round 2
 test split is in the round 3 train or validation split.
 
-Stage B records and replay records get the current answer system message (their stored plan
+Stage B records get the current answer system message (their stored plan
 is kept; the rules text is replaced), as ``reuse`` does for ``tool_use`` records.
 """
 
@@ -39,10 +38,9 @@ from episteme.sft.render import prompt_digest
 
 DEFAULT_PLAN = Path(__file__).resolve().parents[3] / "train" / "sft" / "r3-round.json"
 STAGE_B_KINDS: tuple[str, ...] = ("grounded_qa", "medquad", "background", "abstain")
-REPLAY_KIND = "replay"
 TOOL_USE = "tool_use"
 NO_ANSWER_DB = "no_answer_db"
-ORIGINS: tuple[str, ...] = ("reused", "re_captured", "new_f2", "stage_b", REPLAY_KIND)
+ORIGINS: tuple[str, ...] = ("reused", "re_captured", "new_f2", "stage_b")
 
 
 class AssembleError(ValueError):
@@ -128,6 +126,20 @@ def _check_digest(manifest: dict, what: str) -> None:
         )
 
 
+def _check_capture(path: Path, what: str) -> None:
+    """The capture manifest next to ``path`` (``manifest.json``) must hold the current
+    ``prompt_digest`` (``config.prompt_digest``)."""
+    mpath = path.parent / "manifest.json"
+    if not mpath.exists():
+        raise AssembleError(f"{what}: no manifest.json next to {path}")
+    manifest = json.loads(mpath.read_text("utf-8"))
+    digest = (manifest.get("config") or {}).get("prompt_digest", manifest.get("prompt_digest"))
+    if digest != prompt_digest():
+        raise AssembleError(
+            f"{what}: its prompt_digest differs from the current prompts; capture again"
+        )
+
+
 def _row_split(rec: dict) -> tuple[str, str]:
     row = str((rec.get("lineage") or {}).get("row"))
     return rec["kind"], row
@@ -143,7 +155,7 @@ def assemble_round3(
     allow_unjudged: bool = False,
     recapture: Path | str | None = None,
     f2: Path | str | None = None,
-    replay: Path | str | None = None,
+    allow_missing_stage_b: bool = False,
     round2_dir: Path | str | None = None,
     plan: dict[str, Any] | None = None,
     progress: Callable[[str], None] | None = None,
@@ -158,6 +170,14 @@ def assemble_round3(
     unknown = sorted(set(stage_b) - set(STAGE_B_KINDS))
     if unknown:
         raise AssembleError(f"unknown stage B kinds {unknown}; expected {STAGE_B_KINDS}")
+    missing = sorted(
+        k for k in STAGE_B_KINDS if k not in stage_b and int(plan["targets"].get(k, 0)) > 0
+    )
+    if missing and not allow_missing_stage_b:
+        raise AssembleError(
+            f"no stage B input for {missing} (each has a target); pass --stage-b or "
+            "allow_missing_stage_b"
+        )
     sha: dict[str, str] = {}
 
     def track(path: Path | str) -> Path:
@@ -211,12 +231,14 @@ def assemble_round3(
     )
     captured: dict[str, dict[str, dict]] = {}
     if recapture is not None:
+        _check_capture(Path(recapture), "the re-capture manifest")
         captured = _tool_rows(reuse.read_jsonl(track(recapture)), "re-captured records")
         stray = sorted(set(captured) - recapture_list)
         if stray:
             raise AssembleError(f"re-captured rows not on the re-capture list: {stray[:5]}")
     f2_rows: dict[str, dict[str, dict]] = {}
     if f2 is not None:
+        _check_capture(Path(f2), "the F2 capture manifest")
         f2_rows = _tool_rows(reuse.read_jsonl(track(f2)), "F2 records")
         bad = sorted(
             r
@@ -240,7 +262,7 @@ def assemble_round3(
     }
     tool_records = _flat(reused) + _flat(captured) + _flat(f2_rows)
 
-    # -- stage B and replay -----------------------------------------------------------
+    # -- stage B -----------------------------------------------------------
     kind_records: dict[str, list[dict]] = {TOOL_USE: tool_records}
     stage_b_dropped = Counter()
     for kind in STAGE_B_KINDS:
@@ -255,15 +277,6 @@ def assemble_round3(
             recs = keep
         if kind in stage_b:
             kind_records[kind] = [refresh_system(r, settings) for r in recs]
-    replay_records: list[dict] = []
-    if replay is not None:
-        for rec in reuse.read_jsonl(track(replay)):
-            new = refresh_system(rec, settings)
-            new = copy.deepcopy(new)
-            new["kind"] = REPLAY_KIND
-            replay_records.append(new)
-        _single_rows(replay_records, REPLAY_KIND, "replay")
-        kind_records[REPLAY_KIND] = replay_records
 
     # -- merged input files, targets ----------------------------------------------------
     inputs_dir = out / "inputs"
@@ -296,11 +309,7 @@ def assemble_round3(
         for rec in reuse.read_jsonl(out / f"{split}.jsonl"):
             kind, row = _row_split(rec)
             keys.add(split_key(row))
-            origin = (
-                tool_origin.get(row, "?")
-                if kind == TOOL_USE
-                else (REPLAY_KIND if kind == REPLAY_KIND else "stage_b")
-            )
+            origin = tool_origin.get(row, "?") if kind == TOOL_USE else "stage_b"
             chosen[origin][f"{split}_records"] += 1
             rows_chosen[origin].add((kind, row, split))
         split_rows[split] = keys
@@ -326,7 +335,6 @@ def assemble_round3(
         "re_captured": len(captured),
         "new_f2": len(f2_rows),
         "stage_b": sum(len(v) for k, v in kind_records.items() if k in STAGE_B_KINDS),
-        REPLAY_KIND: len(replay_records),
     }
     for origin in ORIGINS:
         by_split = {s: chosen[origin].get(f"{s}_records", 0) for s in SPLITS}
@@ -354,7 +362,6 @@ def assemble_round3(
             "tool_use_rows_dropped": judge_dropped_tool,
             "background_rows_dropped": stage_b_dropped["judge"],
         },
-        "replay_used": replay is not None,
         "round2_test_leaks": round2_leaks,
         "input_sha256": dict(sorted(sha.items())),
     }

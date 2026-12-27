@@ -1,4 +1,4 @@
-"""Round 3 assembly: origins, judge drops, split safety, optional replay, manifest. Small
+"""Round 3 assembly: origins, judge drops, split safety, manifest. Small
 fixtures; no database, no network."""
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ ROUND_PLAN = {
         "grounded_qa": 5,
         "background": 5,
         "abstain": 5,
-        "replay": 5,
         "tool_use": "all",
     },
     "train_estimate": {"epochs": 1, "max_seq_len": 16384, "tokens_per_word": 1.4},
@@ -46,6 +45,14 @@ def row_id(prefix: str, split: str, n: int) -> str:
 def write(path: Path, records: list[dict]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     reuse.write_jsonl(path, records)
+    return path
+
+
+def capture(path: Path, records: list[dict], digest: str | None = None) -> Path:
+    """Capture records and the manifest.json next to them."""
+    write(path, records)
+    man = {"config": {"prompt_digest": digest or prompt_digest()}}
+    (path.parent / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
     return path
 
 
@@ -166,37 +173,28 @@ def test_all_origins_merge_and_the_manifest_counts_them(world):
     world.reuse(
         world.rows["train"] + world.rows["validation"] + world.rows["test"], recapture=[cap_row]
     )
-    cap = write(world.tmp / "cap.jsonl", tool_row(cap_row))
-    f2 = write(world.tmp / "f2.jsonl", tool_row(f2_row, "no_answer_db"))
-    replay = write(
-        world.tmp / "replay.jsonl",
-        [
-            stage_rec("grounded_qa", f"pqa:{row_id('pqa', 'train', n)}", "pubmedqa_artificial")
-            for n in range(3)
-        ],
-    )
-    m = world.run(recapture=cap, f2=f2, replay=replay)
+    cap = capture(world.tmp / "cap" / "records.jsonl", tool_row(cap_row))
+    f2 = capture(world.tmp / "f2" / "records.jsonl", tool_row(f2_row, "no_answer_db"))
+    m = world.run(recapture=cap, f2=f2)
     r3 = m["round3"]
     assert r3["prompt_digest"] == prompt_digest() == m["prompt_digest"]
     org = r3["origins"]
     assert org["reused"]["rows_chosen"] == 18
     assert org["re_captured"]["rows_chosen"] == 1
     assert org["new_f2"]["rows_chosen"] == 1
-    assert org["replay"]["rows_chosen"] == 3
+    assert "replay" not in org
     assert r3["reuse"]["dropped_by_reason"] == {"no_answer_status": 3}
     assert r3["reuse"]["recapture_missing"] == 0
-    assert r3["replay_used"] is True
-    assert set(r3["input_sha256"]) >= {str(cap), str(f2), str(replay)}
+    assert "replay_used" not in r3
+    assert set(r3["input_sha256"]) >= {str(cap), str(f2)}
     # every tool_use question has its plan and answer in one split
     total = sum(len(out_rows(world, s)) for s in ("train", "validation", "test"))
     assert total == 20
 
 
-def test_the_assembly_works_without_replay_and_without_extras(world):
+def test_the_assembly_works_without_recapture_and_f2(world):
     m = world.run()
-    assert m["round3"]["replay_used"] is False
-    assert m["counts"].get("replay") is None
-    assert m["round3"]["origins"]["replay"]["rows_chosen"] == 0
+    assert "replay" not in m["round3"]["origins"] and "replay" not in m["counts"]
     assert m["round3"]["origins"]["re_captured"]["rows_chosen"] == 0
 
 
@@ -234,19 +232,21 @@ def test_stale_prompts_refuse(world):
 
 
 def test_a_row_in_two_origins_refuses(world):
-    clash = write(world.tmp / "f2.jsonl", tool_row(world.rows["train"][0], "no_answer_db"))
+    clash = capture(
+        world.tmp / "f2" / "records.jsonl", tool_row(world.rows["train"][0], "no_answer_db")
+    )
     with pytest.raises(assemble_r3.AssembleError, match="both reused and new_f2"):
         world.run(f2=clash)
 
 
 def test_f2_rows_must_be_no_answer_db(world):
-    f2 = write(world.tmp / "f2.jsonl", tool_row(row_id("f2", "train", 0), "db_only"))
+    f2 = capture(world.tmp / "f2" / "records.jsonl", tool_row(row_id("f2", "train", 0), "db_only"))
     with pytest.raises(assemble_r3.AssembleError, match="no_answer_db"):
         world.run(f2=f2)
 
 
 def test_recaptured_rows_must_be_on_the_list(world):
-    cap = write(world.tmp / "cap.jsonl", tool_row(row_id("cap", "train", 0)))
+    cap = capture(world.tmp / "cap" / "records.jsonl", tool_row(row_id("cap", "train", 0)))
     with pytest.raises(assemble_r3.AssembleError, match="re-capture list"):
         world.run(recapture=cap)
 
@@ -260,9 +260,11 @@ def test_a_repeated_stage_b_row_refuses(world):
 
 
 def test_an_incomplete_tool_row_refuses(world):
-    write(world.tmp / "f2.jsonl", [tool_row(row_id("f2", "train", 0), "no_answer_db")[0]])
+    f2 = capture(
+        world.tmp / "f2" / "records.jsonl", [tool_row(row_id("f2", "train", 0), "no_answer_db")[0]]
+    )
     with pytest.raises(assemble_r3.AssembleError, match="plan and an answer"):
-        world.run(f2=world.tmp / "f2.jsonl")
+        world.run(f2=f2)
 
 
 def test_reused_rows_keep_their_round_2_split_and_the_test_split_stays_test(world):
@@ -277,11 +279,8 @@ def test_reused_rows_keep_their_round_2_split_and_the_test_split_stays_test(worl
         world.run(round2_dir=r2)
 
 
-def test_stage_b_and_replay_records_get_the_current_system_message(world):
-    replay = write(
-        world.tmp / "replay.jsonl", [stage_rec("grounded_qa", "pqa:" + row_id("pqa", "train", 0))]
-    )
-    world.run(replay=replay)
+def test_stage_b_records_get_the_current_system_message(world):
+    world.run()
     out = world.tmp / "out"
     seen = []
     for split in ("train", "validation", "test"):
@@ -294,10 +293,46 @@ def test_stage_b_and_replay_records_get_the_current_system_message(world):
     assert med and all(r["messages"][0]["role"] == "user" for r in med)
 
 
-def test_eval_only_replay_source_is_refused(world):
-    replay = write(world.tmp / "replay.jsonl", [stage_rec("grounded_qa", "pqa:x", "pubmedqa")])
+def test_an_eval_only_source_in_stage_b_is_refused(world):
+    st = world.stage()
+    recs = reuse.read_jsonl(st["grounded_qa"][0])
+    recs[0]["lineage"]["source"] = "pubmedqa"
+    write(st["grounded_qa"][0], recs)
     with pytest.raises(ValueError, match="evaluation-only"):
-        world.run(replay=replay)
+        world.run(stage_b=st)
+
+
+def test_there_is_no_replay_input_or_origin(world):
+    with pytest.raises(TypeError):
+        world.run(replay=world.tmp / "r.jsonl")
+    assert "replay" not in assemble_r3.ORIGINS
+    with pytest.raises(SystemExit):
+        sft_main.main(["assemble-r3", "--reuse-dir", "x", "--out", "y", "--replay", "z"])
+
+
+def test_stale_capture_manifests_refuse(world):
+    cap_row = row_id("cap", "train", 0)
+    world.reuse(world.rows["train"], recapture=[cap_row])
+    cap = capture(world.tmp / "cap" / "records.jsonl", tool_row(cap_row), digest="0" * 64)
+    with pytest.raises(assemble_r3.AssembleError, match="re-capture manifest"):
+        world.run(recapture=cap)
+    f2_row = row_id("f2", "train", 0)
+    f2 = capture(world.tmp / "f2" / "records.jsonl", tool_row(f2_row, "no_answer_db"), "1")
+    with pytest.raises(assemble_r3.AssembleError, match="F2 capture manifest"):
+        world.run(f2=f2)
+    bare = write(world.tmp / "bare" / "records.jsonl", tool_row(f2_row, "no_answer_db"))
+    with pytest.raises(assemble_r3.AssembleError, match="no manifest.json"):
+        world.run(f2=bare)
+
+
+def test_a_missing_stage_b_kind_refuses_unless_allowed(world):
+    st = world.stage()
+    del st["abstain"]
+    with pytest.raises(assemble_r3.AssembleError, match="abstain"):
+        world.run(stage_b=st)
+    assert not (world.tmp / "out" / "train.jsonl").exists()
+    m = world.run(stage_b=st, allow_missing_stage_b=True)
+    assert "abstain" not in m["counts"]
 
 
 def test_plan_file_is_valid_and_keeps_the_round_2_limits():

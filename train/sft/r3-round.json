@@ -5,7 +5,6 @@
     "grounded_qa": 3000,
     "background": 1500,
     "abstain": 800,
-    "replay": 800,
     "tool_use": "all"
   },
   "min_lookup_share": 0.3,
