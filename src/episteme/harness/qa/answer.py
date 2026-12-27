@@ -17,24 +17,34 @@ Checks per statement:
    ``n =`` (ruling R9) and bare MeSH descriptor UIs. A statement with no known cited
    evidence is scanned against the question only, so its values still count;
 3. it has at least 2 content words, and they overlap the text of its cited evidence by
-   at least ``min_overlap``; a negation in it is also in the cited evidence;
+   at least ``min_overlap``; a negation in it is also in the cited evidence. When every
+   cited evidence item is a ``term:`` item (a ``find_terms`` element), the statement must
+   name the label or the bare element id of a cited term (case and runs of space ignored),
+   and the support is the cited evidence, the question and the words that describe a
+   lookup result (``TERM_META_WORDS``: term, id, label, entry ...);
 4. each cited evidence item has a provenance and a ``confidence_basis``.
 
 Checks of the whole answer: every number, date and id of a gap the model wrote is stated
-by the question, a tool note or any evidence of the store (the same scan); every gap note
+by the question, a tool note, any evidence of the store or a retry message of an earlier
+attempt of the same run (the same scan); every gap note
 of the store is covered by the model's gaps that pass; the status ``no_supported_answer``
 has no statements.
 
 The model may also give ``background``: general medical knowledge that no tool result
 states. It is never cited and never counts for the status. ``background_findings`` rejects
-an item that holds an id, a quoted span of 4 words or more, or a number that a tool
-result states; ``finalize`` removes such items and renders the rest under
-``BACKGROUND_HEADING``.
+an item that holds an id or a code (``citation in background``: codes come from tool results
+only), a quoted span of 4 words or more (``quote in background``), or a number that a tool
+result states (``tool value in background``: a sourced value is cited, not put in
+background; a format problem, not an invented value). A number, a unit, a year or a date
+that no tool result states is not rejected (owner rule 2026-12-27: numbers are not banned
+to stop invented values). ``finalize`` removes the rejected items and renders the rest
+under ``BACKGROUND_HEADING``.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -61,6 +71,12 @@ _BARE_PMC = re.compile(r"^PMC\d+$", re.IGNORECASE)
 _ORD = re.compile(r"#\d+$")
 # The evidence id prefix of a ``find_terms`` element (``term:<element_id>``).
 TERM_EVIDENCE_PREFIX = "term:"
+# Words that describe a lookup result, not a medical claim ("the term id is ..."). In a
+# statement that cites only ``term:`` evidence they count as supported.
+TERM_META_WORDS = (
+    "term id identifier label labeled labelled name named entry code stable descriptor "
+    "element ontology"
+)
 # The provenance fields that state values (identity, release, year). Scores, ranks and
 # passage ordinals are not stated values: ``ord: 42`` must not let "42 adults" pass.
 STATING_FIELDS: tuple[str, ...] = (
@@ -112,6 +128,9 @@ _UNIT_DIGIT = re.compile(
 _N_DIGIT = re.compile(r"\bn\s*=\s*(\d)(?![\d.])", re.IGNORECASE)
 _HAY_DIGIT = re.compile(r"(?<![\d.])\d(?!\d|\.\d)")
 _INTEGER = re.compile(r"(?<![\w.])(?:\d{1,3}(?:,\d{3})+|\d{2,})(?!\w|\.\d)")
+# The ``_VALUE_*`` patterns below are not used by the background check of the harness any
+# more (owner 2026-12-27: no number ban); the Stage B check ``sft.checks.check_background``
+# still reads them for the teacher data.
 # Dose and unit words. A number that one of these follows is an exact value, also in
 # ``background`` (a bare number such as "type 2" or "chromosome 21" is not).
 DOSE_UNITS: tuple[str, ...] = (
@@ -186,6 +205,20 @@ _VALUE_CODE = re.compile(
     r"\bNCT\d{8}\b|(?<![\w.])[A-Z]\d{2}\.\d{1,4}\b|\brs\d{4,}\b|\b10\.\d{4,}/\S+"
     r"|\bR-[A-Z]{3}-\d+\b"
 )
+# An ontology id written as ``PREFIX:digits`` (HP:0000256, MONDO:0009061, GO:0006606).
+_ONTOLOGY_ID = re.compile(r"(?<![\w:/.#-])[A-Z][A-Za-z]{1,9}:\d{3,}(?!\w)")
+# An ATC code (A10BA02).
+_ATC = re.compile(r"(?<![\w.])[A-Z]\d{2}[A-Z]{2}\d{2}(?!\w)")
+# A code-system word: a code that follows it within a few words is a code, not a number.
+# The plain words "code" and "concept" need a mixed letter-digit token or 5 digits.
+_CODE_SYSTEM_WORD = re.compile(
+    r"\b(?:LOINC|SNOMED|RxNorm|ATC|ICD(?:-?\d+)?|UMLS|CUI|NDC|UNII|EDQM)\b", re.IGNORECASE
+)
+_CODE_PLAIN_WORD = re.compile(r"\b(?:code|concept)\b", re.IGNORECASE)
+_TWO_DIGITS = re.compile(r"(?:\D*\d){2}")
+_MIXED_CODE = re.compile(r"(?=.*[A-Za-z])(?=.*\d)|(?=.*\d)(?=.*[.-])|\d{5,}")
+_CODE_WINDOW_SYSTEM = 5
+_CODE_WINDOW_PLAIN = 3
 _QUOTED = re.compile(r"\"([^\"]*)\"|“([^”]*)”")
 _QUOTE_MIN_WORDS = 4
 _NEGATION = re.compile(r"\b(?:no|not|nor|without|never|none|cannot)\b|n't\b")
@@ -513,6 +546,27 @@ def _support_words(evidence: list[Evidence]) -> set[str]:
     return words
 
 
+def _is_term(e: Evidence) -> bool:
+    return _ORD.sub("", e.id).lower().startswith(TERM_EVIDENCE_PREFIX)
+
+
+def _norm_space(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _names_term(text: str, evidence: list[Evidence]) -> bool:
+    """True when ``text`` holds the label or the bare element id of one of the ``term:``
+    items of ``evidence`` (case and runs of space ignored; whole words)."""
+    flat = _norm_space(text)
+    for e in evidence:
+        label = _norm_space(str((e.provenance or {}).get("label") or ""))
+        bare = _norm_space(_ORD.sub("", e.id)[len(TERM_EVIDENCE_PREFIX) :])
+        for name in (label, bare):
+            if name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", flat):
+                return True
+    return False
+
+
 def _problems(
     statement: Statement, store: EvidenceStore, question: str, min_overlap: float
 ) -> list[str]:
@@ -544,6 +598,9 @@ def _problems(
         )
     if not evidence:
         return problems
+    terms_only = all(_is_term(e) for e in evidence)
+    if terms_only and not _names_term(statement.text, evidence):
+        problems.append("name the cited term by its label or id")
     words = _content_words(text)
     if len(words) < 2:
         problems.append(
@@ -551,6 +608,9 @@ def _problems(
         )
     else:
         support = _support_words(evidence)
+        if terms_only:
+            # A term statement may repeat the question and name the lookup result.
+            support |= _content_words(question) | _content_words(TERM_META_WORDS)
         overlap = len(words & support) / len(words)
         if overlap < min_overlap:
             problems.append(
@@ -597,22 +657,39 @@ def _missing_gaps(gaps: list[str], store: EvidenceStore) -> list[str]:
     return [n for n in store.gap_notes() if not gap_covered(n, gaps)]
 
 
+# The phrase that the checker itself puts into a retry message: the word overlap of a
+# statement and the overlap it needs (``_problems``). A gap may quote it. The other values
+# of a message (the excerpt, ``value <v>``, ``unknown id <v>``) come from the model.
+_CHECKER_PHRASE = re.compile(r"\(word overlap \d+\.\d+, needs \d+\.\d+\)")
+
+
+def _checker_phrases(messages: Sequence[str]) -> set[str]:
+    return {m.group(0) for msg in messages for m in _CHECKER_PHRASE.finditer(msg)}
+
+
 def _gap_hay(store: EvidenceStore, question: str) -> str:
-    """What states values for a gap the model wrote: the question, every tool note, and
+    """What states values for a gap the model wrote: the question, every tool note and
     every evidence item of the store (its id, text and ``STATING_FIELDS``)."""
     evidence = [e for i in sorted(store.ids()) if (e := store.get(i)) is not None]
     return "\n".join([_hay(evidence, question), *(note for _, note in store.notes())])
 
 
-def gap_findings(answer: Answer, store: EvidenceStore, question: str) -> list[StatementFinding]:
+def gap_findings(
+    answer: Answer, store: EvidenceStore, question: str, earlier_messages: Sequence[str] = ()
+) -> list[StatementFinding]:
     """The gaps of ``answer`` (1-based) with a number, date or id that no tool note, no
-    evidence of the store and not the question states."""
+    evidence of the store, not the question and no earlier retry message states."""
     if not answer.gaps:
         return []
     hay = _gap_hay(store, question)
+    phrases = _checker_phrases(earlier_messages)
     out: list[StatementFinding] = []
     for i, gap in enumerate(answer.gaps, start=1):
-        values = _unstated(gap, hay)
+        # An exact phrase of an earlier retry message is the checker's own text: not scanned.
+        scanned = gap
+        for phrase in phrases:
+            scanned = scanned.replace(phrase, " ")
+        values = _unstated(scanned, hay)
         if values:
             out.append(
                 StatementFinding(
@@ -659,40 +736,67 @@ def mask_name_tokens(text: str) -> str:
     return _NAME_TOKEN.sub("NAME", text)
 
 
+def _code_context_tokens(text: str) -> list[str]:
+    """The tokens that follow a code-system word (LOINC, SNOMED, RxNorm, ATC, ICD, UMLS,
+    CUI, NDC, UNII, EDQM: within 5 words; "code", "concept": within 3 words) and look
+    like a code. A bare number such as "type 2" or "in 2027" is not one."""
+    out: list[str] = []
+    for pattern, window, strict in (
+        (_CODE_SYSTEM_WORD, _CODE_WINDOW_SYSTEM, False),
+        (_CODE_PLAIN_WORD, _CODE_WINDOW_PLAIN, True),
+    ):
+        for m in pattern.finditer(text):
+            words = re.findall(r"[\w.-]+", text[m.end() :])[:window]
+            for w in words:
+                w = w.strip(".-")
+                if len(w) < 3 or not _TWO_DIGITS.match(w):
+                    continue
+                if strict and not _MIXED_CODE.match(w):
+                    continue
+                out.append(w)
+    return out
+
+
+def _id_tokens(text: str) -> list[str]:
+    """Every id or code written in a background ``text``."""
+    out = [
+        m.group(0)
+        for p in (_TEXT_ID, _TEXT_PMC, _DESCRIPTOR_UI, _ONTOLOGY_ID)
+        for m in p.finditer(text)
+    ]
+    out += [m.group(0) for p in (_VALUE_CODE, _ATC) for m in p.finditer(text)]
+    return out + _code_context_tokens(text)
+
+
 def _background_problems(text: str, store: EvidenceStore, numbers: set[str]) -> list[str]:
     problems: list[str] = []
     original = text
     text = mask_name_tokens(text)
     lowered = original.lower()
-    if (
-        _TEXT_ID.search(original)
-        or _TEXT_PMC.search(original)
-        or _DESCRIPTOR_UI.search(original)
-        or any(i.lower() in lowered for i in store.ids())
-    ):
+    # An id of this run's store is a format problem (a citation); an id or code that the
+    # store does not hold is made up (an invented value): codes come from tool results only.
+    held = [i.lower() for i in store.ids()]
+    held += [_ORD.sub("", i)[len(TERM_EVIDENCE_PREFIX) :] for i in held if i.startswith("term:")]
+    tokens = _id_tokens(original)
+    unheld = [t for t in tokens if not any(t.lower() in h for h in held)]
+    if unheld:
+        problems.append("code in background")
+    if any(i in lowered for i in held) or len(unheld) < len(tokens):
         problems.append("citation in background")
     if any(len((a or b).split()) >= _QUOTE_MIN_WORDS for a, b in _QUOTED.findall(text)):
         problems.append("quote in background")
+    for token in sorted(tokens, key=len, reverse=True):
+        text = text.replace(token, " ")  # the digits of an id are not a tool value
     written = {n.replace(",", "") for n in _INTEGER.findall(text)} | set(_DECIMAL.findall(text))
     if written & numbers:
         problems.append("tool value in background")
-    if (
-        "citation in background" in problems
-        or _VALUE_CODE.search(original)
-        or _VALUE_UNIT.search(original)
-        or _VALUE_COUNT.search(text)
-        or _VALUE_FREQUENCY.search(original)
-        or _VALUE_YEAR.search(original)
-        or _VALUE_DATE.search(original)
-        or _DECIMAL.search(text)
-    ):
-        problems.append("value in background")
     return problems
 
 
 def background_findings(answer: Answer, store: EvidenceStore) -> list[StatementFinding]:
-    """The background items of ``answer`` (1-based) that hold an id, a quoted span of 4
-    words or more, or a number that an evidence item of the store states."""
+    """The background items of ``answer`` (1-based) that hold an id or a code, a quoted span
+    of 4 words or more, or a number that an evidence item of the store states. A number that
+    no tool result states is not a problem."""
     if not answer.background:
         return []
     numbers = _evidence_numbers(store)
@@ -709,15 +813,21 @@ def _passing_gaps(answer: Answer, failing: set[int]) -> list[str]:
 
 
 def check_answer(
-    answer: Answer, store: EvidenceStore, question: str, min_overlap: float
+    answer: Answer,
+    store: EvidenceStore,
+    question: str,
+    min_overlap: float,
+    *,
+    earlier_messages: Sequence[str] = (),
 ) -> list[str]:
-    """The retry messages for ``answer``; empty when it passes every check."""
+    """The retry messages for ``answer``; empty when it passes every check.
+    ``earlier_messages`` are the retry messages of the earlier attempts of the run."""
     messages = [
         f'statement {f.index} ("{_excerpt(answer.statements[f.index - 1].text)}"): '
         + "; ".join(f.problems)
         for f in statement_findings(answer, store, question, min_overlap)
     ]
-    bad_gaps = gap_findings(answer, store, question)
+    bad_gaps = gap_findings(answer, store, question, earlier_messages)
     messages += [
         f'gap {f.index} ("{_excerpt(answer.gaps[f.index - 1])}"): ' + "; ".join(f.problems)
         for f in bad_gaps
@@ -742,14 +852,20 @@ def check_answer(
 
 # -- final answer --------------------------------------------------------------------
 def finalize(
-    answer: Answer, store: EvidenceStore, question: str, min_overlap: float
+    answer: Answer,
+    store: EvidenceStore,
+    question: str,
+    min_overlap: float,
+    *,
+    earlier_messages: Sequence[str] = (),
 ) -> FinalAnswer:
     """The answer after the checks: failing statements removed (with the gap
     ``REMOVED_GAP``), the model's gaps with an unstated value removed, gap notes the
     model's remaining gaps do not cover added as written (``gaps_added``), provenance,
     confidence basis and the source tool and text of each cited item attached. The
     status is ``answered`` when a statement remains; background never changes it. Background
-    items that fail ``background_findings`` are removed (``background_removed``)."""
+    items that fail ``background_findings`` are removed (``background_removed``).
+    ``earlier_messages`` are the retry messages of the earlier attempts of the run."""
     failing = {
         f.index: f.problems for f in statement_findings(answer, store, question, min_overlap)
     }
@@ -788,7 +904,9 @@ def finalize(
                 "evidence": [{"id": e.id, "tool": e.source_tool, "text": e.text} for e in evidence],
             }
         )
-    bad_gaps = {f.index: f.problems for f in gap_findings(answer, store, question)}
+    bad_gaps = {
+        f.index: f.problems for f in gap_findings(answer, store, question, earlier_messages)
+    }
     own = _passing_gaps(answer, set(bad_gaps))
     gaps_removed = [
         {"index": i, "text": answer.gaps[i - 1], "problems": problems}
