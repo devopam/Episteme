@@ -27,7 +27,6 @@ import copy
 import hashlib
 import json
 import re
-import sys
 from collections import Counter
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -57,7 +56,9 @@ _PLAN_END = "\n\nRules:"
 _ORD = re.compile(r"#\d+$")
 # A gap that says a term lookup gave only its label or id.
 _PARTIAL_LABEL_ID = re.compile(r"\b(label|identifier|ids?)\b", re.IGNORECASE)
-_WORD_OVERLAP = re.compile(r"word overlap", re.IGNORECASE)
+# The checker's message holds a number ("word overlap 0.10, needs 0.50"); the bare words
+# are rule text that the teacher repeats.
+_WORD_OVERLAP = re.compile(r"word overlap\s*\d", re.IGNORECASE)
 _TOOL_VALUE_BG = re.compile(r"tool value in background", re.IGNORECASE)
 # ``value in background`` as a check message: at the start of the text or after a quote,
 # bracket or punctuation mark. The same words inside a sentence ("no exact value in
@@ -189,7 +190,7 @@ def _retried_old_check(
         return "the reasoning repeats the retry message 'value in background'"
     if _WORD_OVERLAP.search(text) and terms:
         cites = [c for s in final.get("statements") or [] for c in s.get("cites") or []]
-        if all(_is_term_cite(c) for c in cites):
+        if cites and all(_is_term_cite(c) for c in cites):
             return "the reasoning repeats the word-overlap retry of a term statement"
     return None
 
@@ -348,6 +349,7 @@ def probe_close_twins(
                     "row": row,
                     "question": question_text(ans),
                     "question_kind": (ans.get("lineage") or {}).get("question_kind"),
+                    "seed": (ans.get("lineage") or {}).get("seed"),
                     "calls": [{"text": t, "systems": list(s) if s else None} for t, s in hits],
                 }
             )
@@ -405,6 +407,21 @@ def run_reuse(
     ]
     write_jsonl(out / "dropped.jsonl", dropped_all)
     write_jsonl(out / "recapture.jsonl", recapture)
+    # The capture input: the format of the ``tool_question`` examples file.
+    write_jsonl(
+        out / "recapture_questions.jsonl",
+        (
+            {
+                "kind": "tool_question",
+                "example": {
+                    "question": r["question"],
+                    "kind": r["question_kind"],
+                    "seed": r["seed"],
+                },
+            }
+            for r in recapture
+        ),
+    )
     by_reason = Counter(d["reason"] for d in dropped)
     manifest = {
         "input": str(in_path),
@@ -427,7 +444,3 @@ def run_reuse(
         json.dumps(manifest, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     return manifest
-
-
-def _stderr(msg: str) -> None:
-    print(msg, file=sys.stderr, flush=True)

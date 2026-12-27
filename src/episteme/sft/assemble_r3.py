@@ -3,7 +3,9 @@
 The round 3 set has these origins:
 
 - ``reused``: the round 2 ``tool_use`` rows that ``reuse`` kept, minus the rows that the
-  judge filter dropped (``tool_use/<row>`` ids);
+  judge filter dropped (``tool_use/<row>`` ids). With a judge run only the ``model_only``
+  rows that have a passing verdict in ``judged.jsonl`` stay; a candidate with no verdict stops
+  the command (``allow_unjudged`` leaves it out and counts it);
 - ``re_captured``: ``tool_use`` rows captured again for the close-twin list of ``reuse``;
 - ``new_f2``: ``no_answer_db`` rows from the no-such-term capture;
 - ``stage_b``: the round 2 ``grounded_qa``, ``medquad``, ``background`` and ``abstain``
@@ -32,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from episteme.harness.qa.run import answer_instructions
-from episteme.sft import reuse
+from episteme.sft import judge_filter, reuse
 from episteme.sft.dataset import SPLITS, assemble, split_key
 from episteme.sft.render import prompt_digest
 
@@ -127,17 +129,20 @@ def _check_digest(manifest: dict, what: str) -> None:
 
 
 def _check_capture(path: Path, what: str) -> None:
-    """The capture manifest next to ``path`` (``manifest.json``) must hold the current
-    ``prompt_digest`` (``config.prompt_digest``)."""
+    """The capture manifest next to ``path`` (``manifest.json``) and the manifests of its
+    earlier runs (``manifest.run-<k>.json``) must hold the current ``prompt_digest``
+    (``config.prompt_digest``)."""
     mpath = path.parent / "manifest.json"
     if not mpath.exists():
         raise AssembleError(f"{what}: no manifest.json next to {path}")
-    manifest = json.loads(mpath.read_text("utf-8"))
-    digest = (manifest.get("config") or {}).get("prompt_digest", manifest.get("prompt_digest"))
-    if digest != prompt_digest():
-        raise AssembleError(
-            f"{what}: its prompt_digest differs from the current prompts; capture again"
-        )
+    for one in [mpath, *sorted(path.parent.glob("manifest.run-*.json"))]:
+        manifest = json.loads(one.read_text("utf-8"))
+        digest = (manifest.get("config") or {}).get("prompt_digest", manifest.get("prompt_digest"))
+        if digest != prompt_digest():
+            raise AssembleError(
+                f"{what}: its prompt_digest ({one.name}) differs from the current prompts; "
+                "capture again"
+            )
 
 
 def _row_split(rec: dict) -> tuple[str, str]:
@@ -153,6 +158,7 @@ def assemble_round3(
     stage_b: dict[str, list[Path | str]],
     judge_dir: Path | str | None = None,
     allow_unjudged: bool = False,
+    allow_partial_probe: bool = False,
     recapture: Path | str | None = None,
     f2: Path | str | None = None,
     allow_missing_stage_b: bool = False,
@@ -187,42 +193,58 @@ def assemble_round3(
 
     # -- judge result -----------------------------------------------------------------
     judge_ids: set[str] = set()
-    judge_unjudged: set[str] = set()
+    judge_ok: set[str] = set()
     judge_info: dict[str, Any] = {"run": False}
-    if judge_dir is not None:
-        jd = Path(judge_dir)
+    jman: dict = {}
+    jd: Path | None = Path(judge_dir) if judge_dir is not None else None
+    if jd is not None:
         track(jd / "dropped.jsonl")
         track(jd / "manifest.json")
         judge_ids, jman = _read_dropped_ids(jd)
         _check_digest(jman, "the judge-filter manifest")
-        if not jman.get("complete") and not allow_unjudged:
-            raise AssembleError(
-                f"the judge filter is not complete ({jman.get('unjudged')} candidates "
-                "have no verdict); finish it or pass allow_unjudged"
-            )
-        if not jman.get("complete"):
-            track(jd / "unjudged.jsonl")
-            judge_unjudged = {
-                f"{r['kind']}/{r['lineage']['row']}"
-                for r in reuse.read_jsonl(jd / "unjudged.jsonl")
-                if r.get("kind") in ("background", TOOL_USE)
-            }
-        judge_info = {
-            "run": True,
-            "complete": bool(jman.get("complete")),
-            "dropped": len(judge_ids),
-            "unjudged": len(judge_unjudged),
-            "judge_digest": jman.get("judge_digest"),
-        }
-    excluded = judge_ids | judge_unjudged
+        judged = judge_filter.read_judged(track(jd / "judged.jsonl"))
+        judge_ok = {i for i, v in judged.items() if v["ok"]}
+    unjudged: Counter = Counter()
+
+    def verdict(cid: str, what: str) -> str:
+        """``keep``, ``drop`` or ``unjudged`` for a candidate id; ``keep`` with no judge run."""
+        if jd is None:
+            return "keep"
+        if cid in judge_ids:
+            return "drop"
+        if cid in judge_ok:
+            return "keep"
+        unjudged[what] += 1
+        return "unjudged"
 
     # -- tool_use origins ---------------------------------------------------------------
     track(reuse_dir / "manifest.json")
     reuse_manifest = json.loads((reuse_dir / "manifest.json").read_text("utf-8"))
     _check_digest(reuse_manifest, "the reuse manifest")
+    probe = reuse_manifest.get("probe") or {}
+    if (not probe.get("run") or probe.get("limit") is not None) and not allow_partial_probe:
+        raise AssembleError(
+            "the close-twin probe did not run on every call (probe.run false or a limit set); "
+            "run reuse --probe without --limit or pass allow_partial_probe"
+        )
     reused_all = _tool_rows(reuse.read_jsonl(track(reuse_dir / "records.jsonl")), "reused records")
-    reused = {r: s for r, s in reused_all.items() if f"{TOOL_USE}/{r}" not in excluded}
-    judge_dropped_tool = len(reused_all) - len(reused)
+    if jd is not None and sha[str(reuse_dir / "records.jsonl")] not in {
+        i.get("sha256") for i in jman.get("inputs") or []
+    }:
+        raise AssembleError(
+            "the judge filter ran on other reuse records (no input sha256 equals the sha256 "
+            "of the reuse records.jsonl); run judge-filter again"
+        )
+    reused = {}
+    judge_dropped_tool = 0
+    for row, steps in reused_all.items():
+        if (steps["answer"].get("lineage") or {}).get("question_kind") == judge_filter.JUDGE_KIND:
+            v = verdict(f"{TOOL_USE}/{row}", TOOL_USE)
+            if v == "drop":
+                judge_dropped_tool += 1
+            if v != "keep":
+                continue
+        reused[row] = steps
 
     recapture_list = (
         {r["row"] for r in reuse.read_jsonl(track(reuse_dir / "recapture.jsonl"))}
@@ -272,11 +294,31 @@ def assemble_round3(
             recs.extend(r for r in reuse.read_jsonl(track(p)) if r.get("kind") == kind)
         _single_rows(recs, kind, f"stage B {kind}")
         if kind == "background":
-            keep = [r for r in recs if f"background/{r['lineage']['row']}" not in excluded]
-            stage_b_dropped["judge"] = len(recs) - len(keep)
+            keep = [
+                r
+                for r in recs
+                if verdict(f"background/{r['lineage']['row']}", "background") == "keep"
+            ]
+            stage_b_dropped["judge"] = len(recs) - len(keep) - unjudged["background"]
             recs = keep
         if kind in stage_b:
             kind_records[kind] = [refresh_system(r, settings) for r in recs]
+
+    if unjudged and not allow_unjudged:
+        raise AssembleError(
+            f"judge candidates with no verdict: {dict(unjudged)}; finish judge-filter "
+            "(the round 2 background file it reads must be the one passed here) or pass "
+            "allow_unjudged to leave them out"
+        )
+
+    if jd is not None:
+        judge_info = {
+            "run": True,
+            "dropped": len(judge_ids),
+            "ok_verdicts": len(judge_ok),
+            "unjudged": dict(unjudged),
+            "judge_digest": jman.get("judge_digest"),
+        }
 
     # -- merged input files, targets ----------------------------------------------------
     inputs_dir = out / "inputs"

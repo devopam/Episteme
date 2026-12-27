@@ -113,8 +113,19 @@ class World:
             s: [row_id("tq", s, n) for n in range(6)] for s in ("train", "validation", "test")
         }
 
-    def reuse(self, rows: list[str], recapture: list[str] | None = None, digest=None) -> None:
-        recs = [r for row in rows for r in tool_row(row)]
+    def reuse(
+        self,
+        rows: list[str],
+        recapture: list[str] | None = None,
+        digest=None,
+        model_only: tuple[str, ...] = (),
+        probe: dict | None = None,
+    ) -> None:
+        recs = [
+            r
+            for row in rows
+            for r in tool_row(row, "model_only" if row in model_only else "db_only")
+        ]
         write(self.reuse_dir / "records.jsonl", recs)
         write(self.reuse_dir / "recapture.jsonl", [{"row": r} for r in recapture or []])
         write(self.reuse_dir / "dropped.jsonl", [])
@@ -123,15 +134,36 @@ class World:
             "rows_in": len(rows) + 3,
             "rows_kept": len(rows),
             "dropped": {"no_answer_status": 3},
-            "probe": {"run": True},
+            "probe": probe or {"run": True, "limit": None},
         }
         (self.reuse_dir / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
 
-    def judge(self, dropped: list[str], complete: bool = True, unjudged=()) -> Path:
+    def judge(self, dropped: list[str], skip: tuple[str, ...] = (), inputs_sha=None) -> Path:
+        """A judge result for the stage B background rows and the reused model_only rows.
+        ``dropped`` ids failed; ``skip`` ids have no verdict."""
         d = self.tmp / "judge"
+        ids = [
+            f"background/{r['lineage']['row']}"
+            for r in reuse.read_jsonl(self.stage()["background"][0])
+        ] + [
+            f"tool_use/{r['lineage']['row']}"
+            for r in reuse.read_jsonl(self.reuse_dir / "records.jsonl")
+            if r["lineage"]["step"] == "answer" and r["lineage"]["question_kind"] == "model_only"
+        ]
         write(d / "dropped.jsonl", [{"id": i, "reason": "judge_failed"} for i in dropped])
-        write(d / "unjudged.jsonl", list(unjudged))
-        man = {"prompt_digest": prompt_digest(), "complete": complete, "unjudged": len(unjudged)}
+        write(
+            d / "judged.jsonl",
+            [{"id": i, "ok": i not in dropped, "tokens": 1} for i in ids if i not in skip],
+        )
+        man = {
+            "prompt_digest": prompt_digest(),
+            "inputs": [
+                {
+                    "path": "r",
+                    "sha256": inputs_sha or reuse.file_sha256(self.reuse_dir / "records.jsonl"),
+                }
+            ],
+        }
         (d / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
         return d
 
@@ -203,6 +235,9 @@ def test_judge_drops_remove_the_whole_tool_use_row_and_background_rows(world):
     bg_row = bg["background"][0]
     first_bg = reuse.read_jsonl(bg_row)[0]["lineage"]["row"]
     gone = world.rows["train"][0]
+    world.reuse(
+        world.rows["train"] + world.rows["validation"] + world.rows["test"], model_only=(gone,)
+    )
     jd = world.judge([f"tool_use/{gone}", f"background/{first_bg}"])
     m = world.run(judge_dir=jd, stage_b=bg)
     assert gone not in out_rows(world, "train")
@@ -214,15 +249,45 @@ def test_judge_drops_remove_the_whole_tool_use_row_and_background_rows(world):
     assert j["dropped"] == 2
 
 
-def test_an_incomplete_judge_run_is_refused_unless_allowed(world):
+def test_a_candidate_with_no_verdict_is_refused_unless_allowed(world):
     pending = world.rows["train"][1]
-    unjudged = [r for r in tool_row(pending)]
-    jd = world.judge([], complete=False, unjudged=unjudged)
-    with pytest.raises(assemble_r3.AssembleError, match="not complete"):
-        world.run(judge_dir=jd)
-    m = world.run(judge_dir=jd, allow_unjudged=True)
+    world.reuse(
+        world.rows["train"] + world.rows["validation"] + world.rows["test"], model_only=(pending,)
+    )
+    bg = world.stage()
+    unseen = reuse.read_jsonl(bg["background"][0])[0]["lineage"]["row"]
+    jd = world.judge([], skip=(f"tool_use/{pending}", f"background/{unseen}"))
+    with pytest.raises(assemble_r3.AssembleError, match="no verdict"):
+        world.run(judge_dir=jd, stage_b=bg)
+    m = world.run(judge_dir=jd, allow_unjudged=True, stage_b=bg)
     assert pending not in out_rows(world, "train")
-    assert m["round3"]["judge"]["unjudged"] == 1
+    bg_out = set()
+    for s_ in ("train", "validation", "test"):
+        bg_out |= out_rows(world, s_, "background")
+    assert unseen not in bg_out
+    assert m["round3"]["judge"]["unjudged"] == {"tool_use": 1, "background": 1}
+
+
+def test_only_model_only_rows_need_a_verdict(world):
+    # db_only rows have no verdict and stay; the fixture judge saw only the background rows
+    jd = world.judge([])
+    world.run(judge_dir=jd)
+    assert out_rows(world, "train") == set(world.rows["train"])
+
+
+def test_a_judge_run_on_other_reuse_records_is_refused(world):
+    jd = world.judge([], inputs_sha="0" * 64)
+    with pytest.raises(assemble_r3.AssembleError, match="other reuse records"):
+        world.run(judge_dir=jd)
+
+
+def test_a_partial_probe_is_refused_unless_allowed(world):
+    rows = world.rows["train"]
+    for probe in ({"run": False}, {"run": True, "limit": 200}):
+        world.reuse(rows, probe=probe)
+        with pytest.raises(assemble_r3.AssembleError, match="probe"):
+            world.run()
+        world.run(allow_partial_probe=True)
 
 
 def test_stale_prompts_refuse(world):
@@ -320,6 +385,14 @@ def test_stale_capture_manifests_refuse(world):
     f2 = capture(world.tmp / "f2" / "records.jsonl", tool_row(f2_row, "no_answer_db"), "1")
     with pytest.raises(assemble_r3.AssembleError, match="F2 capture manifest"):
         world.run(f2=f2)
+    old = cap.parent / "manifest.run-1.json"
+    old.write_text(json.dumps({"config": {"prompt_digest": "2"}}), encoding="utf-8")
+    ok_cap = capture(world.tmp / "cap2" / "records.jsonl", tool_row(cap_row))
+    (ok_cap.parent / "manifest.run-1.json").write_text(
+        json.dumps({"config": {"prompt_digest": "2"}}), encoding="utf-8"
+    )
+    with pytest.raises(assemble_r3.AssembleError, match="manifest.run-1.json"):
+        world.run(recapture=ok_cap)
     bare = write(world.tmp / "bare" / "records.jsonl", tool_row(f2_row, "no_answer_db"))
     with pytest.raises(assemble_r3.AssembleError, match="no manifest.json"):
         world.run(f2=bare)

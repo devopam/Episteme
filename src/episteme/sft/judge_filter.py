@@ -14,7 +14,8 @@ Candidates (all other records pass through unchanged):
 The judge reads the question (first user message) and the answer rendered as the harness
 renders it (``No supported answer.`` then the ``Background`` list, then the gaps).
 
-Budget and resume: the cap is a token count (default: USD 5 at ``DEFAULT_USD_PER_M_TOKENS``).
+Budget and resume: the cap is a token count (default: the settings
+``judge_filter_budget_usd`` and ``teacher_usd_per_m_tokens``).
 Each verdict is appended to ``judged.jsonl`` with its token use, so a re-run skips the
 records that have a verdict and counts the tokens of earlier runs against the cap. The step
 stops cleanly at the cap (``BudgetExceeded`` from the teacher) and writes what it judged.

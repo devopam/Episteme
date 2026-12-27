@@ -58,7 +58,7 @@ def test_format_matches_capture_and_names_system():
         assert q.seed in q.question
         label = nst.LABEL[r["source_row"]["subset"]].lower()
         full = {"hpo": "human phenotype ontology", "go": "gene ontology"}
-        assert label in q.question.lower() or full.get(r["source_row"]["subset"], "") in (
+        assert label in q.question.lower() or full.get(r["source_row"]["subset"], label) in (
             q.question.lower()
         )
         assert "\n" not in q.question

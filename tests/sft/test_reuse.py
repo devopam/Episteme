@@ -66,7 +66,7 @@ def make_row(
         ]
     final = {"statements": statements, "gaps": gaps or [], "status": status}
     args = {"text": find_text, "systems": systems or ["go"]}
-    lineage = {"row": row, "question_kind": kind, "step": "plan"}
+    lineage = {"row": row, "question_kind": kind, "step": "plan", "seed": "seed topic"}
     plan_msgs = [
         {"role": "system", "content": "OLD PLAN PROMPT"},
         {"role": "user", "content": QUESTION},
@@ -117,14 +117,19 @@ def test_no_answer_db_must_end_no_supported_answer():
 def test_old_check_retries_are_found_in_the_reasoning():
     assert reason_of(reasoning='error "tool value in background" again') == "old_check_retry"
     assert reason_of(reasoning='background 1 ("x"): value in background') == "old_check_retry"
-    assert reason_of(reasoning="statements need higher word overlap") == "old_check_retry"
+    msg = "statement 1: not supported (word overlap 0.10, needs 0.50)"
+    assert reason_of(reasoning=msg) == "old_check_retry"
+    # The bare words are the rule text, not the checker message.
+    assert reason_of(reasoning="statements need higher word overlap") is None
     # The rule text is not a retry.
     assert reason_of(reasoning="background gives no exact value in background") is None
 
 
 def test_word_overlap_counts_only_for_a_term_only_answer():
     passage = [{"text": "Metformin lowers glucose.", "cites": ["pmcid:PMC1#1"]}]
-    assert reason_of(reasoning="word overlap", statements=passage) is None
+    assert reason_of(reasoning="word overlap 0.10", statements=passage) is None
+    # An answer with no cited statement is not a term-only answer.
+    assert reason_of(reasoning="word overlap 0.10", statements=[]) is None
 
 
 def test_partial_label_id_gap_drops_the_row():
@@ -254,3 +259,20 @@ def test_cli_without_probe_needs_no_database(tmp_path, capsys):
         sft_main.main(["reuse", "--in", str(src), "--out", str(tmp_path / "o"), "--limit", "5"])
         == 2
     )
+
+
+def test_recapture_questions_have_the_row_id_of_the_capture(tmp_path):
+    from episteme.sft.examples import ToolQuestion
+    from episteme.sft.trajectories import question_id
+
+    row = question_id(ToolQuestion(question=QUESTION, kind="db_only", seed="seed topic"))
+    src = tmp_path / "in.jsonl"
+    _write(src, make_row(row, find_text="close"))
+    out = tmp_path / "out"
+    reuse.run_reuse(src, out, SETTINGS, service=FakeService({"close"}))
+    (entry,) = reuse.read_jsonl(out / "recapture.jsonl")
+    assert entry["seed"] == "seed topic"
+    (line,) = reuse.read_jsonl(out / "recapture_questions.jsonl")
+    assert line["kind"] == "tool_question"
+    assert set(line["example"]) == {"question", "kind", "seed"}  # as no_such_term writes
+    assert question_id(ToolQuestion(**line["example"])) == row

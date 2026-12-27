@@ -19,6 +19,7 @@ concepts, no model call. Without ``--dry`` each concept is checked through
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from typing import Any
 
@@ -36,8 +37,6 @@ def _service(settings: Any) -> tuple[Any, Any]:
 def _judge_filter(
     args: Any, out: Any, err: Any, teacher_factory: Any = None, settings: Any = None
 ) -> int:
-    import json
-
     from episteme.sft.teacher import Teacher, TeacherError
 
     try:
@@ -94,8 +93,6 @@ def _judge_filter(
 
 
 def _no_such_term(args: Any, out: Any, err: Any) -> int:
-    import json
-
     service = db = None
     try:
         if not args.dry:
@@ -120,8 +117,6 @@ def _no_such_term(args: Any, out: Any, err: Any) -> int:
 
 
 def _assemble_r3(args: Any, out: Any, err: Any) -> int:
-    import json
-
     stage_b: dict[str, list[str]] = {}
     try:
         for item in args.stage_b:
@@ -136,6 +131,7 @@ def _assemble_r3(args: Any, out: Any, err: Any) -> int:
             stage_b=stage_b,
             judge_dir=args.judge_dir,
             allow_unjudged=args.allow_unjudged,
+            allow_partial_probe=args.allow_partial_probe,
             recapture=args.recapture,
             f2=args.f2,
             allow_missing_stage_b=args.allow_missing_stage_b,
@@ -190,6 +186,11 @@ def main(argv: list[str] | None = None, out: Any = None, err: Any = None) -> int
     )
     a.add_argument("--judge-dir", default=None, help="output directory of judge-filter")
     a.add_argument("--allow-unjudged", action="store_true", help="leave out unjudged records")
+    a.add_argument(
+        "--allow-partial-probe",
+        action="store_true",
+        help="accept a reuse run without the full close-twin probe",
+    )
     a.add_argument("--recapture", default=None, help="re-captured tool_use records")
     a.add_argument("--f2", default=None, help="no-such-term tool_use records from the capture")
     a.add_argument(
@@ -231,8 +232,6 @@ def main(argv: list[str] | None = None, out: Any = None, err: Any = None) -> int
             service.close()
         if db is not None:
             db.close()
-    import json
-
     print(json.dumps(manifest, indent=1), file=out)
     return 0
 
