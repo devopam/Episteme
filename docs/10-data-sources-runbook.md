@@ -2467,6 +2467,15 @@ Exit 0: kept. Exit 1: not kept. Exit 2: an input cannot be read, or the benchmar
 
 **19. Report to the owner.** All four models side by side, kept or not, with the spend against USD 120. The release review (licence audit including the HPO terms of use, teacher terms, model card with a medical disclaimer, gated access) comes after round 2.
 
+#### 6.6.3 Re-verify after the harness fixes (4B only, owner 2026-12-27)
+
+The owner reviewed the round 2 traces. The work now uses the 4B only: one working model that also runs on a laptop. The 1.7B is dropped.
+
+1. Phase 0 changes the harness only (section 5.23.4, the four changes). It spends no money.
+2. The offline replay of the new checks on the round 2 traces is not possible. The traces keep the tool results as a digest only. A removed statement has its text and its cites, but not the label or the text of its cited evidence. The word overlap, the term label and the gap hay all need them. A partial replay would give a wrong estimate, so none was built.
+3. Phase 1 runs `verify --repeat` again, with the judge, for the round 2 4B and the 4B base, with the fixed harness and the judge of PR 164. The two numbers to read are `invented` and `element_ok`. Before the fixes, the 4B r2 had 80 invented values (72 were copies of the checker's own message) and the 1.7B r2 had 22 (16 copies).
+4. The keep rule r2 and the spend rules of section 6.6.1 do not change. Ask the owner before any spend above the cap.
+
 ---
 
 ## 7. Verify
@@ -3328,11 +3337,20 @@ Exit codes of `verify`: 0 when the gate passes on a complete run; 1 when it does
 - `results.json` has the keys `set`, `run_date`, `rows`, `repeat_rows` (only with `--repeat`), `summary` and `gate`.
   - Each row has the keys `id` and `kind` of the question, its scores `tools_ok`, `terms_ok`, `facts_carried`, `invented`, `unsupported_removed`, `background_removed`, `gaps_honest`, and `status`, `seconds`, `tools_used`, `terms_used`, `run` (1 or 2) and `trace` (the trace file).
   - `invented` counts the values and ids in the model's last answer, before `finalize` removes statements, that no evidence states: in removed statements (also statements with no citation) and in removed gaps. Values that the model fixed during a retry do not count.
-  - `background_removed` counts the background items that `finalize` removed. The answer has a `background` part: general medical knowledge that no tool result states. It holds no id, no quote of 4 words or more and no number that a tool result states. It is shown under the heading "Background (not sourced; model knowledge)". It never counts for `status` or `facts_carried`.
+  - `background_removed` counts the background items that `finalize` removed. The answer has a `background` part: general medical knowledge that no tool result states. It holds no id or code, no quote of 4 words or more and no number that a tool result states. A number that no tool result states is allowed: a threshold such as "more than 100 beats per minute" is valid background (owner 2026-12-27). It is shown under the heading "Background (not sourced; model knowledge)". It never counts for `status` or `facts_carried`.
   - `gaps_honest` reads only the gaps the model wrote. The tool notes that `finalize` adds to the answer do not count.
   - `summary` has `total_questions`, `completed`, `complete`, `repeat`, `finished`, `by_status`, `tools_terms_ok`, `gaps_honest`, `invented`, `unsupported_removed`, `background_removed`, `facts_carried_mean` and `seconds`.
   - `gate` has six checks and `pass`. `invented_zero`: no invented value in the model's last answer of any question. `gaps_honest_all`: every question. `tools_terms_90`: at least 90 percent of questions have `tools_ok` and `terms_ok` on the same question. `facts_carried_80`: mean of at least 0.8 over the drug-fact questions, and above 0 on each. `no_errors`: no question ends with status `error`. `repeatable_90`: at least 90 percent of questions use the same tools and terms in the second run; it is `null` without `--repeat` and then is not part of `pass`. With `--repeat`, `invented_zero` and `no_errors` cover both runs.
 - `sheet.md` shows each question, its answer and its scores, for the owner's spot check.
+
+**The answer checks after the round 2 review (2026-12-27, spec 13.3).** Four changes. The owner rule: numbers are never banned to stop invented values; codes and ids come from tool results only.
+
+1. **Term statements.** A statement that cites only `term:` evidence (a `find_terms` element) must name the label or the bare element id of a cited term. Case and runs of space do not matter. The problem text is "name the cited term by its label or id". The word-overlap support counts the words of the cited evidence, the words of the question, and the words that describe a lookup result (term, id, identifier, label, name, entry, code, stable, descriptor, element, ontology). A claim that is in neither the evidence nor the question still fails, for example a disease definition that cites only the term. A statement that also cites other evidence keeps the old overlap rule.
+2. **No number ban in background.** The background check does not reject a number, a unit, a year, a date, a count or a frequency. It rejects an id or a code (`citation in background`), a quote of 4 words or more (`quote in background`) and a number that a tool result states (`tool value in background`). The label `value in background` no longer exists. `tool value in background` is a format problem. It is not an invented value, and `score.py` does not count it.
+3. **Checker messages state their values.** The gap check reads the numbers that the checker wrote in the retry messages of the earlier attempts of the same run: "word overlap 0.38, needs 0.50". A gap that quotes them is not an invented value. A value of the model that a message quotes (`value 4242 is not stated`) does not count as stated.
+4. **A code question plans a lookup.** When the question names MeSH, MONDO, HPO, GO (upper case, whole word), Gene Ontology or Reactome, `check_plan` needs a sub-question that names `find_terms`. The retry message is "the question asks for a <system> term: name find_terms in a sub-question". Questions about LOINC or EDQM codes are not covered: no tool has them.
+
+Deferred to round 3: close twins. A `find_terms` result that is not conclusive only because of the margin could show the close candidates. The round 2 4B never saw such a result, so the change would not show in the Phase 1 numbers.
 
 Statuses: `answered`, `no_supported_answer`, `limit` (a run limit ended the run; no answer is invented) and `error` (an exception; the gate fails on it).
 

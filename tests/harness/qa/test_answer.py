@@ -573,8 +573,8 @@ def test_background_keeps_names_with_digits(store_with_faers, text):
 
 
 @pytest.mark.parametrize("text", ["The dose is 500 mg.", "It was approved in 2019."])
-def test_background_flags_values(store_with_faers, text):
-    assert background_findings(_bg(text), store_with_faers)
+def test_background_does_not_ban_numbers(store_with_faers, text):
+    assert background_findings(_bg(text), store_with_faers) == []
 
 
 @pytest.mark.parametrize(
@@ -645,27 +645,28 @@ def test_answer_without_background_field_still_parses():
         "It was approved in 2019.",
         "Seen on 2020-03-04.",
         "Reported on March 12 by a clinic.",
+        "Metformin came into use in 1957.",
+    ],
+)
+def test_numbers_in_background_are_not_banned(text):
+    assert background_findings(_bg(text), _store()) == []
+    final = finalize(_bg(text), _store(), "q", 0.5)
+    assert final.background == [text] and final.background_removed == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
         "Trial NCT01234567 tested it.",
         "Uses term:D007003 as the topic.",
         "Coded as E11.9 in billing.",
+        "Pathway R-HSA-109582 is involved.",
+        "Coded U07.1 for the disease.",
     ],
 )
-def test_value_in_background_is_invented(text):
+def test_codes_in_background_are_citations(text):
     findings = background_findings(_bg(text), _store())
-    assert findings and "value in background" in findings[0].problems
-
-
-def test_dose_in_background_is_invented():
-    a = _bg("The usual dose is 5 mg.")
-    final = finalize(a, _store(), "q", 0.5)
-    assert final.background == []
-    assert "value in background" in final.background_removed[0]["problems"]
-
-
-def test_year_in_background_is_invented():
-    final = finalize(_bg("Metformin came into use in 1957."), _store(), "q", 0.5)
-    assert final.background == []
-    assert "value in background" in final.background_removed[0]["problems"]
+    assert findings and findings[0].problems == ["citation in background"]
 
 
 def test_plain_background_passes():
@@ -727,15 +728,15 @@ def test_later_copy_with_another_valid_cite_adds_its_cite():
     assert len(s["provenance"]) == len(s["confidence_basis"]) == len(s["evidence"]) == 2
 
 
-def test_value_label_is_kept_beside_tool_value_label():
+def test_tool_value_label_alone_and_not_an_invented_label():
     from episteme.harness.qa.run import problem_labels
     from episteme.harness.qa.score import INVENTED_LABELS
 
     store = _store(_ev("faers_counts:q:1", "50 reports", provenance={"value": "50"}))
     problems = background_findings(_bg("The dose is 50 mg daily."), store)[0].problems
-    assert "tool value in background" in problems and "value in background" in problems
-    assert set(problem_labels("; ".join(problems))) >= {"value in background"}
-    assert set(problem_labels("; ".join(problems))) & INVENTED_LABELS
+    assert problems == ["tool value in background"]
+    labels = set(problem_labels("; ".join(problems)))
+    assert labels == {"tool value in background"} and not labels & INVENTED_LABELS
     assert problem_labels("tool value in background") == ["tool value in background"]
 
 
@@ -745,8 +746,6 @@ def test_value_label_is_kept_beside_tool_value_label():
         "Give 5 milligrams twice.",
         "Give 5 MG once.",
         "Give 2 International Units.",
-        "Pathway R-HSA-109582 is involved.",
-        "Coded U07.1 for the disease.",
         "The CD4 count of 200 cells is low.",
         "About 1 in 700 births.",
         "Take 10 g/day for a week.",
@@ -756,9 +755,8 @@ def test_value_label_is_kept_beside_tool_value_label():
         "Common in the 1990s.",
     ],
 )
-def test_more_values_in_background_are_flagged(text):
-    findings = background_findings(_bg(text), _store())
-    assert findings and "value in background" in findings[0].problems
+def test_more_values_in_background_are_not_flagged(text):
+    assert background_findings(_bg(text), _store()) == []
 
 
 @pytest.mark.parametrize(
@@ -799,8 +797,12 @@ def test_background_name_tokens_are_not_values(store_with_name_numbers):
         "It was approved in 2019.",
     ],
 )
-def test_background_standalone_numbers_still_flagged(store_with_name_numbers, text):
-    assert background_findings(_bg(text), store_with_name_numbers)
+def test_background_standalone_numbers_flag_only_tool_values(store_with_name_numbers, text):
+    # Only a number that a tool result of the run states is a problem.
+    found = background_findings(_bg(text), store_with_name_numbers)
+    assert [f.problems for f in found] == (
+        [["tool value in background"]] if "18" in text or "2.5" in text else []
+    )
 
 
 def test_mask_name_tokens_masks_names_but_not_ids_decimals_or_statistics():

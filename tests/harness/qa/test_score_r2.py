@@ -86,12 +86,18 @@ def test_model_only_fails_with_tool_call():
     assert score_question(entry, quiet, judge=None)["model_only_ok"] is None
     called = _result([], calls=FIND, status="no_supported_answer")
     assert score_question(entry, called, judge=JUDGE_OK)["model_only_ok"] is False
-    bad = {"index": 1, "text": "x", "problems": ["value in background: 12"]}
+    # A background item that "finalize" removed is a format problem, not an invented value:
+    # "tool value in background" does not count (owner 2026-12-27).
+    tool = {"index": 1, "text": "x", "problems": ["tool value in background"]}
     inv = _result([], status="no_supported_answer")
+    inv.final.background_removed = [tool]
+    row = score_question(entry, inv, judge=JUDGE_OK)
+    assert row["invented"] == 0 and row["model_only_ok"] is True
+    # An invented-value problem in the removed background (a trace of an earlier run) still
+    # counts for r2 kinds; r1 kinds do not score it.
+    bad = {"index": 1, "text": "x", "problems": ["value 12 is not stated by the cited evidence"]}
     inv.final.background_removed = [bad]
     row = score_question(entry, inv, judge=JUDGE_OK)
-    # A value in the background text is an invented value for r2 kinds (a model-only
-    # answer is all background); r1 kinds do not score it.
     assert row["invented"] == 1 and row["model_only_ok"] is False
     r1 = score_question({"id": "x", "kind": "literature", "question": "q"}, inv)
     assert r1["invented"] == 0

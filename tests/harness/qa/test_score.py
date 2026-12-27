@@ -595,9 +595,10 @@ def test_reader_tools_factory_makes_one_question_service(monkeypatch, tmp_path):
     assert first._service is second._service and first.store is not second.store
 
 
-def test_value_in_background_is_an_invented_label():
+def test_background_labels_are_not_invented_labels():
     from episteme.harness.qa.score import INVENTED_LABELS, UNSUPPORTED_LABELS, _labels
 
-    assert "value in background" in INVENTED_LABELS
-    assert _labels("value in background") & INVENTED_LABELS
+    assert "value in background" not in INVENTED_LABELS
+    for text in ("tool value in background", "citation in background", "quote in background"):
+        assert not _labels(text) & INVENTED_LABELS
     assert "repeated" not in INVENTED_LABELS | UNSUPPORTED_LABELS

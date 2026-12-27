@@ -102,23 +102,14 @@ PROBLEM_LABELS: tuple[tuple[str, str], ...] = (
     ("no_supported_answer must have no statements", "status"),
     ("citation in background", "citation in background"),
     ("quote in background", "quote in background"),
+    # A format problem, not an invented value (the background check no longer bans numbers).
     ("tool value in background", "tool value in background"),
-    # Also found inside "tool value in background": both are invented values.
-    ("value in background", "value in background"),
 )
 
 
 def problem_labels(text: str) -> list[str]:
-    """The ``PROBLEM_LABELS`` labels of ``text``. A label whose part is found only inside
-    the part of a longer match is dropped ("value in background" is not a hit of
-    "tool value in background" alone, but it is when the text also holds it apart)."""
-    hits = [(part, label) for part, label in PROBLEM_LABELS if part in text]
-
-    def inside(part: str) -> bool:
-        covered = sum(text.count(o) * o.count(part) for o, _ in hits if o != part and part in o)
-        return text.count(part) <= covered
-
-    return [label for part, label in hits if not inside(part)]
+    """The ``PROBLEM_LABELS`` labels of ``text``, each at most once."""
+    return [label for part, label in PROBLEM_LABELS if part in text]
 
 
 # Tool names a retry event may keep in ``ask`` mode: ours and the framework's output tool.
@@ -329,6 +320,9 @@ class _Run:
         self.retries = {"tools": budget, "output": budget}
         self._calls_seen = 0
         self.answer_rejections = 0
+        # The retry messages of the answer check so far: they state values (a gap may quote
+        # "word overlap 0.38"), so the gap check reads them (spec 13.3 item 3).
+        self.check_messages_seen: list[str] = []
 
     # -- clock -----------------------------------------------------------------------
     def check_clock(self) -> None:
@@ -452,7 +446,9 @@ def _plan_agent(r: _Run, model: Any) -> Agent:
 
     @agent.output_validator
     def _check(plan: Plan) -> Plan:
-        problems = check_plan(plan, set(ALLOWED_TOOLS), s.qa_max_subquestions, s.qa_max_hops)
+        problems = check_plan(
+            plan, set(ALLOWED_TOOLS), s.qa_max_subquestions, s.qa_max_hops, question=r.question
+        )
         r.trace.event("plan_check", passed=not problems, messages=r.redact.check_messages(problems))
         if problems:
             raise ModelRetry("\n".join(problems))
@@ -478,7 +474,14 @@ def _answer_agent(r: _Run, model: Any, tools: QATools, plan: Plan) -> Agent:
 
     @agent.output_validator
     def _check(answer: Answer) -> Answer:
-        messages = check_answer(answer, r.store, r.question, s.qa_support_min_overlap)
+        messages = check_answer(
+            answer,
+            r.store,
+            r.question,
+            s.qa_support_min_overlap,
+            earlier_messages=r.check_messages_seen,
+        )
+        r.check_messages_seen.extend(messages)
         last = r.answer_rejections >= s.qa_answer_retries
         r.trace.event(
             "answer_check",
@@ -610,7 +613,13 @@ def run_question(
             return await r.drive(answer_agent, question, "answer")
 
         answer = asyncio.run(both_steps())
-        final = finalize(answer, r.store, question, settings.qa_support_min_overlap)
+        final = finalize(
+            answer,
+            r.store,
+            question,
+            settings.qa_support_min_overlap,
+            earlier_messages=r.check_messages_seen,
+        )
         _trace_final(r, final)
         status = final.status  # type: ignore[assignment]
     except BaseException as exc:  # noqa: BLE001 - every failure becomes a status
