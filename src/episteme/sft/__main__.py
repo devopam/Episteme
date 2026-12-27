@@ -8,6 +8,9 @@ call.
 ``judge-filter`` (round 3 step 2, spec 5.3): check the own-knowledge records with the judge
 (a paid call) and drop the ones that fail; ``--count`` only counts and estimates.
 
+``assemble-r3`` (round 3 step 2, spec 5.6): merge the reused, re-captured, F2, stage B and
+optional replay records, assemble with the round 2 mix limits, write the round and its manifest.
+
 ``no-such-term`` (round 3 step 2, spec 5.4): write ``no_answer_db`` questions on made-up
 concepts, no model call. Without ``--dry`` each concept is checked through
 ``QuestionService.find_terms`` (database, reader role); an exact or conclusive result drops it.
@@ -20,7 +23,7 @@ import sys
 from typing import Any
 
 from episteme import config
-from episteme.sft import judge_filter, no_such_term, reuse
+from episteme.sft import assemble_r3, judge_filter, no_such_term, reuse
 
 
 def _service(settings: Any) -> tuple[Any, Any]:
@@ -116,6 +119,39 @@ def _no_such_term(args: Any, out: Any, err: Any) -> int:
     return 0
 
 
+def _assemble_r3(args: Any, out: Any, err: Any) -> int:
+    import json
+
+    stage_b: dict[str, list[str]] = {}
+    try:
+        for item in args.stage_b:
+            kind, sep, path = item.partition("=")
+            if not sep or not path:
+                raise assemble_r3.AssembleError(f"--stage-b needs KIND=PATH, not {item!r}")
+            stage_b.setdefault(kind, []).append(path)
+        manifest = assemble_r3.assemble_round3(
+            args.out,
+            config.get_settings(),
+            reuse_dir=args.reuse_dir,
+            stage_b=stage_b,
+            judge_dir=args.judge_dir,
+            allow_unjudged=args.allow_unjudged,
+            recapture=args.recapture,
+            f2=args.f2,
+            replay=args.replay,
+            round2_dir=args.round2_dir,
+            plan=assemble_r3.load_plan(args.plan),
+            progress=lambda m: print(m, file=err, flush=True),
+        )
+    except (assemble_r3.AssembleError, reuse.ReuseError, config.ConfigError, OSError) as exc:
+        print(f"assemble-r3: {exc}", file=err)
+        return 2
+    print(
+        json.dumps({"counts": manifest["counts"], "round3": manifest["round3"]}, indent=1), file=out
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None, out: Any = None, err: Any = None) -> int:
     out, err = out or sys.stdout, err or sys.stderr
     parser = argparse.ArgumentParser(prog="python -m episteme.sft")
@@ -143,7 +179,26 @@ def main(argv: list[str] | None = None, out: Any = None, err: Any = None) -> int
     n.add_argument("--count", type=int, default=no_such_term.DEFAULT_COUNT)
     n.add_argument("--seed", type=int, default=no_such_term.DEFAULT_SEED)
     n.add_argument("--dry", action="store_true", help="skip the find_terms check (no database)")
+    a = sub.add_parser("assemble-r3", help="assemble the round 3 training set")
+    a.add_argument("--reuse-dir", required=True, help="output directory of the reuse step")
+    a.add_argument(
+        "--stage-b",
+        action="append",
+        default=[],
+        metavar="KIND=PATH",
+        help="stage B records of one kind (grounded_qa, medquad, background, abstain); repeatable",
+    )
+    a.add_argument("--judge-dir", default=None, help="output directory of judge-filter")
+    a.add_argument("--allow-unjudged", action="store_true", help="leave out unjudged records")
+    a.add_argument("--recapture", default=None, help="re-captured tool_use records")
+    a.add_argument("--f2", default=None, help="no-such-term tool_use records from the capture")
+    a.add_argument("--replay", default=None, help="optional PubMedQA replay records")
+    a.add_argument("--round2-dir", default=None, help="round 2 round directory (test check)")
+    a.add_argument("--plan", default=None, help="plan file (default train/sft/r3-round.json)")
+    a.add_argument("--out", required=True, help="output directory")
     args = parser.parse_args(argv)
+    if args.cmd == "assemble-r3":
+        return _assemble_r3(args, out, err)
     if args.cmd == "no-such-term":
         return _no_such_term(args, out, err)
     if args.cmd == "judge-filter":

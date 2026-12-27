@@ -1,0 +1,20 @@
+{
+  "seed": 1,
+  "targets": {
+    "medquad": 2000,
+    "grounded_qa": 3000,
+    "background": 1500,
+    "abstain": 800,
+    "replay": 800,
+    "tool_use": "all"
+  },
+  "min_lookup_share": 0.3,
+  "max_share": {
+    "abstain": 0.08
+  },
+  "train_estimate": {
+    "epochs": 2,
+    "max_seq_len": 16384,
+    "tokens_per_word": 1.4
+  }
+}

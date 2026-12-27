@@ -1,0 +1,366 @@
+"""Round 3 assembly (spec 2026-12-28, section 5.6). No teacher call, no database.
+
+The round 3 set has these origins:
+
+- ``reused``: the round 2 ``tool_use`` rows that ``reuse`` kept, minus the rows that the
+  judge filter dropped (``tool_use/<row>`` ids);
+- ``re_captured``: ``tool_use`` rows captured again for the close-twin list of ``reuse``;
+- ``new_f2``: ``no_answer_db`` rows from the no-such-term capture;
+- ``stage_b``: the round 2 ``grounded_qa``, ``medquad``, ``background`` and ``abstain``
+  training records, minus the ``background`` rows that the judge filter dropped;
+- ``replay`` (optional): PubMedQA replay examples. The assembly works without them.
+
+``assemble_round3`` writes the merged inputs, calls ``dataset.assemble`` (the round 2 sampling,
+row-level split and mix limits; the plan file ``train/sft/r3-round.json`` holds the numbers)
+and adds a ``round3`` block to the round manifest: counts per origin, rows dropped per
+reason, ``prompt_digest`` and the sha256 of every input.
+
+The split is a hash of the row id (``dataset.split_of``), so a reused row stays in the split
+that it had in round 2. With ``round2_dir`` the step also checks that no row of the round 2
+test split is in the round 3 train or validation split.
+
+Stage B records and replay records get the current answer system message (their stored plan
+is kept; the rules text is replaced), as ``reuse`` does for ``tool_use`` records.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from collections import Counter
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from episteme.harness.qa.run import answer_instructions
+from episteme.sft import reuse
+from episteme.sft.dataset import SPLITS, assemble, split_key
+from episteme.sft.render import prompt_digest
+
+DEFAULT_PLAN = Path(__file__).resolve().parents[3] / "train" / "sft" / "r3-round.json"
+STAGE_B_KINDS: tuple[str, ...] = ("grounded_qa", "medquad", "background", "abstain")
+REPLAY_KIND = "replay"
+TOOL_USE = "tool_use"
+NO_ANSWER_DB = "no_answer_db"
+ORIGINS: tuple[str, ...] = ("reused", "re_captured", "new_f2", "stage_b", REPLAY_KIND)
+
+
+class AssembleError(ValueError):
+    """An input is missing, stale or inconsistent."""
+
+
+def load_plan(path: Path | str | None = None) -> dict[str, Any]:
+    """The round 3 assembly plan. ``targets.tool_use`` is ``"all"`` or a count."""
+    data = json.loads(Path(path or DEFAULT_PLAN).read_text("utf-8"))
+    try:
+        data["seed"]
+        targets = data["targets"]
+        data["train_estimate"]["tokens_per_word"]
+    except (KeyError, TypeError) as exc:
+        raise AssembleError(f"round 3 plan: missing {exc}") from None
+    for kind, value in targets.items():
+        if value == "all" and kind == TOOL_USE:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise AssembleError(f"round 3 plan: target {kind} must be a positive integer")
+    missing = [k for k in (*STAGE_B_KINDS, TOOL_USE) if k not in targets]
+    if missing:
+        raise AssembleError(f"round 3 plan: no target for {missing}")
+    if not set(data.get("max_share") or {}) <= set(targets):
+        raise AssembleError("round 3 plan: max_share names a kind without a target")
+    return data
+
+
+def _tool_rows(records: list[dict], what: str) -> dict[str, dict[str, dict]]:
+    """``{row: {plan, answer}}``; ``AssembleError`` for a bad or incomplete row."""
+    try:
+        rows = reuse.group_rows(records)
+    except reuse.ReuseError as exc:
+        raise AssembleError(f"{what}: {exc}") from None
+    for row, steps in rows.items():
+        if set(steps) != {"plan", "answer"}:
+            raise AssembleError(f"{what}: row {row} needs a plan and an answer record")
+        for rec in steps.values():
+            if rec.get("kind") != TOOL_USE:
+                raise AssembleError(f"{what}: row {row} is not a {TOOL_USE} record")
+    return rows
+
+
+def _flat(rows: dict[str, dict[str, dict]]) -> list[dict]:
+    return [rec for steps in rows.values() for rec in (steps["plan"], steps["answer"])]
+
+
+def refresh_system(rec: dict, settings: Any) -> dict:
+    """A copy of ``rec`` with the current answer system message; the plan in the stored
+    message stays. A record with no leading system message (MedQuAD) is returned as it is."""
+    msgs = rec.get("messages") or []
+    if not msgs or msgs[0].get("role") != "system":
+        return rec
+    try:
+        plan_json = reuse.stored_plan_json(rec)
+    except reuse.ReuseError as exc:
+        raise AssembleError(f"row {(rec.get('lineage') or {}).get('row')}: {exc}") from None
+    new = copy.deepcopy(rec)
+    new["messages"][0]["content"] = answer_instructions(plan_json, settings)
+    return new
+
+
+def _single_rows(records: list[dict], kind: str, what: str) -> list[dict]:
+    seen: set[str] = set()
+    for rec in records:
+        row = str((rec.get("lineage") or {}).get("row"))
+        if row in seen:
+            raise AssembleError(f"{what}: row {row} appears twice in kind {kind}")
+        seen.add(row)
+    return records
+
+
+def _read_dropped_ids(judge_dir: Path) -> tuple[set[str], dict]:
+    manifest = json.loads((judge_dir / "manifest.json").read_text("utf-8"))
+    ids = {str(r["id"]) for r in reuse.read_jsonl(judge_dir / "dropped.jsonl") if "id" in r}
+    return ids, manifest
+
+
+def _check_digest(manifest: dict, what: str) -> None:
+    if manifest.get("prompt_digest") != prompt_digest():
+        raise AssembleError(
+            f"{what}: its prompt_digest differs from the current prompts; run it again"
+        )
+
+
+def _row_split(rec: dict) -> tuple[str, str]:
+    row = str((rec.get("lineage") or {}).get("row"))
+    return rec["kind"], row
+
+
+def assemble_round3(
+    out_dir: Path | str,
+    settings: Any,
+    *,
+    reuse_dir: Path | str,
+    stage_b: dict[str, list[Path | str]],
+    judge_dir: Path | str | None = None,
+    allow_unjudged: bool = False,
+    recapture: Path | str | None = None,
+    f2: Path | str | None = None,
+    replay: Path | str | None = None,
+    round2_dir: Path | str | None = None,
+    plan: dict[str, Any] | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> dict:
+    """Merge the inputs, assemble, check, and write the round to ``out_dir``. Returns the
+    round manifest. ``AssembleError`` before any round file is written for a stale, repeated
+    or inconsistent input."""
+    say = progress or (lambda _m: None)
+    plan = plan or load_plan()
+    out = Path(out_dir)
+    reuse_dir = Path(reuse_dir)
+    unknown = sorted(set(stage_b) - set(STAGE_B_KINDS))
+    if unknown:
+        raise AssembleError(f"unknown stage B kinds {unknown}; expected {STAGE_B_KINDS}")
+    sha: dict[str, str] = {}
+
+    def track(path: Path | str) -> Path:
+        p = Path(path)
+        sha[str(p)] = reuse.file_sha256(p)
+        return p
+
+    # -- judge result -----------------------------------------------------------------
+    judge_ids: set[str] = set()
+    judge_unjudged: set[str] = set()
+    judge_info: dict[str, Any] = {"run": False}
+    if judge_dir is not None:
+        jd = Path(judge_dir)
+        track(jd / "dropped.jsonl")
+        track(jd / "manifest.json")
+        judge_ids, jman = _read_dropped_ids(jd)
+        _check_digest(jman, "the judge-filter manifest")
+        if not jman.get("complete") and not allow_unjudged:
+            raise AssembleError(
+                f"the judge filter is not complete ({jman.get('unjudged')} candidates "
+                "have no verdict); finish it or pass allow_unjudged"
+            )
+        if not jman.get("complete"):
+            track(jd / "unjudged.jsonl")
+            judge_unjudged = {
+                f"{r['kind']}/{r['lineage']['row']}"
+                for r in reuse.read_jsonl(jd / "unjudged.jsonl")
+                if r.get("kind") in ("background", TOOL_USE)
+            }
+        judge_info = {
+            "run": True,
+            "complete": bool(jman.get("complete")),
+            "dropped": len(judge_ids),
+            "unjudged": len(judge_unjudged),
+            "judge_digest": jman.get("judge_digest"),
+        }
+    excluded = judge_ids | judge_unjudged
+
+    # -- tool_use origins ---------------------------------------------------------------
+    track(reuse_dir / "manifest.json")
+    reuse_manifest = json.loads((reuse_dir / "manifest.json").read_text("utf-8"))
+    _check_digest(reuse_manifest, "the reuse manifest")
+    reused_all = _tool_rows(reuse.read_jsonl(track(reuse_dir / "records.jsonl")), "reused records")
+    reused = {r: s for r, s in reused_all.items() if f"{TOOL_USE}/{r}" not in excluded}
+    judge_dropped_tool = len(reused_all) - len(reused)
+
+    recapture_list = (
+        {r["row"] for r in reuse.read_jsonl(track(reuse_dir / "recapture.jsonl"))}
+        if (reuse_dir / "recapture.jsonl").exists()
+        else set()
+    )
+    captured: dict[str, dict[str, dict]] = {}
+    if recapture is not None:
+        captured = _tool_rows(reuse.read_jsonl(track(recapture)), "re-captured records")
+        stray = sorted(set(captured) - recapture_list)
+        if stray:
+            raise AssembleError(f"re-captured rows not on the re-capture list: {stray[:5]}")
+    f2_rows: dict[str, dict[str, dict]] = {}
+    if f2 is not None:
+        f2_rows = _tool_rows(reuse.read_jsonl(track(f2)), "F2 records")
+        bad = sorted(
+            r
+            for r, s in f2_rows.items()
+            if (s["answer"].get("lineage") or {}).get("question_kind") != NO_ANSWER_DB
+        )
+        if bad:
+            raise AssembleError(f"F2 rows are not {NO_ANSWER_DB} questions: {bad[:5]}")
+    for (a, left), (b, right) in (
+        (("reused", reused), ("re_captured", captured)),
+        (("reused", reused), ("new_f2", f2_rows)),
+        (("re_captured", captured), ("new_f2", f2_rows)),
+    ):
+        clash = sorted(set(left) & set(right))
+        if clash:
+            raise AssembleError(f"rows in both {a} and {b}: {clash[:5]}")
+    tool_origin = {
+        **dict.fromkeys(reused, "reused"),
+        **dict.fromkeys(captured, "re_captured"),
+        **dict.fromkeys(f2_rows, "new_f2"),
+    }
+    tool_records = _flat(reused) + _flat(captured) + _flat(f2_rows)
+
+    # -- stage B and replay -----------------------------------------------------------
+    kind_records: dict[str, list[dict]] = {TOOL_USE: tool_records}
+    stage_b_dropped = Counter()
+    for kind in STAGE_B_KINDS:
+        paths = stage_b.get(kind) or []
+        recs: list[dict] = []
+        for p in paths:
+            recs.extend(r for r in reuse.read_jsonl(track(p)) if r.get("kind") == kind)
+        _single_rows(recs, kind, f"stage B {kind}")
+        if kind == "background":
+            keep = [r for r in recs if f"background/{r['lineage']['row']}" not in excluded]
+            stage_b_dropped["judge"] = len(recs) - len(keep)
+            recs = keep
+        if kind in stage_b:
+            kind_records[kind] = [refresh_system(r, settings) for r in recs]
+    replay_records: list[dict] = []
+    if replay is not None:
+        for rec in reuse.read_jsonl(track(replay)):
+            new = refresh_system(rec, settings)
+            new = copy.deepcopy(new)
+            new["kind"] = REPLAY_KIND
+            replay_records.append(new)
+        _single_rows(replay_records, REPLAY_KIND, "replay")
+        kind_records[REPLAY_KIND] = replay_records
+
+    # -- merged input files, targets ----------------------------------------------------
+    inputs_dir = out / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    for kind, recs in kind_records.items():
+        paths[kind] = inputs_dir / f"{kind}.jsonl"
+        reuse.write_jsonl(paths[kind], recs)
+    targets = {k: v for k, v in plan["targets"].items() if k in paths}
+    if targets.get(TOOL_USE) == "all":
+        targets[TOOL_USE] = len(tool_origin)
+    say(f"assembling: {', '.join(f'{k}={len(v)}' for k, v in sorted(kind_records.items()))}")
+    result = assemble(
+        paths,
+        out,
+        targets={k: int(v) for k, v in targets.items()},
+        seed=int(plan["seed"]),
+        max_share=plan.get("max_share"),
+        min_share=plan.get("min_share"),
+        min_lookup_share=plan.get("min_lookup_share"),
+        train_estimate=dict(plan["train_estimate"]),
+    )
+
+    # -- checks on the written round ----------------------------------------------------
+    split_rows: dict[str, set[str]] = {}
+    chosen: dict[str, Counter] = {o: Counter() for o in ORIGINS}
+    rows_chosen: dict[str, set] = {o: set() for o in ORIGINS}
+    for split in SPLITS:
+        keys: set[str] = set()
+        for rec in reuse.read_jsonl(out / f"{split}.jsonl"):
+            kind, row = _row_split(rec)
+            keys.add(split_key(row))
+            origin = (
+                tool_origin.get(row, "?")
+                if kind == TOOL_USE
+                else (REPLAY_KIND if kind == REPLAY_KIND else "stage_b")
+            )
+            chosen[origin][f"{split}_records"] += 1
+            rows_chosen[origin].add((kind, row, split))
+        split_rows[split] = keys
+    for a, b in (("train", "validation"), ("train", "test"), ("validation", "test")):
+        clash = split_rows[a] & split_rows[b]
+        if clash:
+            raise AssembleError(f"rows in both the {a} and the {b} split: {sorted(clash)[:5]}")
+    round2_leaks = 0
+    if round2_dir is not None:
+        r2_test = {
+            split_key(str((r.get("lineage") or {}).get("row")))
+            for r in reuse.read_jsonl(track(Path(round2_dir) / "test.jsonl"))
+        }
+        leak = sorted(r2_test & (split_rows["train"] | split_rows["validation"]))
+        round2_leaks = len(leak)
+        if leak:
+            raise AssembleError(f"round 2 test rows in the round 3 train or validation: {leak[:5]}")
+
+    # -- manifest -----------------------------------------------------------------------
+    origins: dict[str, Any] = {}
+    available = {
+        "reused": len(reused),
+        "re_captured": len(captured),
+        "new_f2": len(f2_rows),
+        "stage_b": sum(len(v) for k, v in kind_records.items() if k in STAGE_B_KINDS),
+        REPLAY_KIND: len(replay_records),
+    }
+    for origin in ORIGINS:
+        by_split = {s: chosen[origin].get(f"{s}_records", 0) for s in SPLITS}
+        origins[origin] = {
+            "records_available": available[origin]
+            * (2 if origin in ("reused", "re_captured", "new_f2") else 1),
+            "rows_chosen": len(rows_chosen[origin]),
+            "records_chosen": sum(by_split.values()),
+            "records_by_split": by_split,
+        }
+    round3 = {
+        "prompt_digest": prompt_digest(),
+        "origins": origins,
+        "reuse": {
+            "rows_in": reuse_manifest.get("rows_in"),
+            "rows_kept": reuse_manifest.get("rows_kept"),
+            "dropped_by_reason": reuse_manifest.get("dropped"),
+            "recapture_listed": len(recapture_list),
+            "recapture_done": len(captured),
+            "recapture_missing": len(recapture_list - set(captured)),
+            "probe_run": bool((reuse_manifest.get("probe") or {}).get("run")),
+        },
+        "judge": {
+            **judge_info,
+            "tool_use_rows_dropped": judge_dropped_tool,
+            "background_rows_dropped": stage_b_dropped["judge"],
+        },
+        "replay_used": replay is not None,
+        "round2_test_leaks": round2_leaks,
+        "input_sha256": dict(sorted(sha.items())),
+    }
+    manifest_path = out / "manifest.json"
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    manifest["round3"] = round3
+    manifest["prompt_digest"] = round3["prompt_digest"]
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    return {**manifest, "result": result}

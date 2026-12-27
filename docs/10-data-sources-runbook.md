@@ -3413,6 +3413,30 @@ uv run python -m episteme.sft no-such-term --out D:/episteme/sft_r3/no_such_term
 3. The command drops a concept that touches the verify sets (`too_close` and a text check on `qa_verification.json` and `qa_verification_r2.json`). Without `--dry` it also calls `QuestionService.find_terms(concept, [system])` as the reader role and drops a concept when the result is conclusive: an exact match (a term with no `score`) or a conclusive vector match (`conclusive` true). A `close matches:` result (not conclusive) keeps the concept, so the model learns to say that none fits. The command then makes a new concept, so the count holds. Run it as the only heavy database job: each call can load the MedCPT query encoder when no exact match exists.
 4. The manifest counts the drops as `real_term` and shows `term_checked`. The capture still rejects a `no_answer_db` run that does not end `no_supported_answer` (`no_answer_status`).
 
+**Round 3 step 2: assembly (spec section 5.6).** No teacher call, no database. Run the round 3 step 2 commands in this order: `reuse` (with `--probe --limit` for a sample, then `--probe`), the re-capture count to the owner, `judge-filter`, `no-such-term`, the capture of the F2 questions and of the re-capture list (section 6.5), then `assemble-r3`.
+
+```bash
+uv run python -m episteme.sft assemble-r3 --out D:/episteme/sft_r3/round \
+  --reuse-dir D:/episteme/sft_r3/reuse \
+  --judge-dir D:/episteme/sft_r3/judge \
+  --recapture D:/episteme/sft_r3/recapture/records.jsonl \
+  --f2 D:/episteme/sft_r3/f2/records.jsonl \
+  --stage-b grounded_qa=D:/episteme/sft_r2/converted/grounded_qa.jsonl \
+  --stage-b medquad=D:/episteme/sft_r2/converted/medquad.jsonl \
+  --stage-b background=D:/episteme/sft_r2/converted/background.jsonl \
+  --stage-b abstain=D:/episteme/sft_r2/converted/abstain.jsonl \
+  --round2-dir D:/episteme/sft_r2/round
+# optional: --replay <PubMedQA replay records>; --allow-unjudged; --plan <plan file>
+```
+
+1. Origins: `reused` (the `records.jsonl` of `reuse`, minus the rows named `tool_use/<row>` in the judge `dropped.jsonl`), `re_captured` (`--recapture`, only rows on the `recapture.jsonl` list of `reuse`), `new_f2` (`--f2`, only `no_answer_db` rows), `stage_b` (the round 2 converted `grounded_qa`, `medquad`, `background` and `abstain` records; the `background/<row>` ids of the judge are dropped) and `replay` (`--replay`, optional; the command works without it and does not need it).
+2. The command refuses (exit 2, no round file written) when the reuse or judge manifest has another `prompt_digest` than the current prompts, when a row is in two origins or twice in a kind, when a tool_use row lacks its plan or answer record, or when the judge run is not complete (unless `--allow-unjudged`, which leaves the unjudged rows out). `assemble` refuses a record from an evaluation-only source (`pubmedqa` is one; the replay source must have another `lineage.source`).
+3. Stage B and replay records get the current answer system message (the stored plan stays). Replay records get the kind `replay` so that their target is separate; `lineage.kind` stays.
+4. Sampling, the row-level split and the mix limits are those of `dataset.assemble`. The numbers are in `train/sft/r3-round.json`: the round 2 targets (`medquad` 2000, `grounded_qa` 3000, `background` 1500, `abstain` 800), `tool_use` `"all"` (every kept row), `replay` 800 (the PQA-A default of the replay builder; check it against the owner decision), `max_share` abstain 0.08 and `min_lookup_share` 0.3 as in round 2.
+5. The split is a hash of the row id, so a reused row keeps its round 2 split. With `--round2-dir` the command also stops when a row of the round 2 `test.jsonl` is in the round 3 train or validation split.
+6. Output in `--out`: `train.jsonl`, `validation.jsonl`, `test.jsonl`, `cpt_chat.jsonl`, `inputs/<kind>.jsonl` (the merged inputs) and `manifest.json`. The manifest has the `assemble` fields and a `round3` block: `prompt_digest`, records and rows per origin and split, the reuse counts (dropped by reason, re-capture listed, done and missing), the judge counts, `round3.input_sha256` and `round2_test_leaks`.
+7. Dry run on the round 2 data (reuse without probe, no judge, no F2, no re-capture, no replay): 11,533 train, 613 validation, 546 test records; 2,696 `tool_use` rows (4,910 / 262 / 220 records), against 3,098 rows in round 2.
+
 Statuses: `answered`, `no_supported_answer`, `limit` (a run limit ended the run; no answer is invented) and `error` (an exception; the gate fails on it).
 
 Trace files hold the full question and answer. They are in `EPISTEME_QA_TRACE_DIR/<date>/`, named `verify-<id>-<time>-<random>.json`. The traces of the second run of `--repeat` are named `verify-<id>-r2-<time>-<random>.json`. The `settings` event of each trace records the model server: the `/v1/models` list and the `build_info` and `model_path` of llama-server `/props`.

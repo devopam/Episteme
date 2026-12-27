@@ -1,0 +1,348 @@
+"""Round 3 assembly: origins, judge drops, split safety, optional replay, manifest. Small
+fixtures; no database, no network."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from episteme import config
+from episteme.harness.qa.plan import Plan, SubQuestion
+from episteme.sft import __main__ as sft_main
+from episteme.sft import assemble_r3, reuse
+from episteme.sft.dataset import split_key, split_of
+from episteme.sft.render import prompt_digest
+
+SETTINGS = config.get_settings()
+PLAN_JSON = Plan(
+    subquestions=[SubQuestion(text="q", kind="literature", tools=["search_passages"])]
+).model_dump_json(indent=1)
+STALE = "OLD\nFollow this plan:\n" + PLAN_JSON + "\n\nRules:\n- old"
+ROUND_PLAN = {
+    "seed": 1,
+    "targets": {
+        "medquad": 5,
+        "grounded_qa": 5,
+        "background": 5,
+        "abstain": 5,
+        "replay": 5,
+        "tool_use": "all",
+    },
+    "train_estimate": {"epochs": 1, "max_seq_len": 16384, "tokens_per_word": 1.4},
+}
+
+
+def row_id(prefix: str, split: str, n: int) -> str:
+    i = 0
+    while True:
+        cand = f"{prefix}-{n}-{i}"
+        if split_of(split_key(cand)) == split:
+            return cand
+        i += 1
+
+
+def write(path: Path, records: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    reuse.write_jsonl(path, records)
+    return path
+
+
+def tool_row(row: str, qkind: str = "db_only", answer: str = "x") -> list[dict]:
+    final = {"statements": [], "gaps": [], "status": "no_supported_answer"}
+    lin = {"row": row, "question_kind": qkind, "step": "plan"}
+    call = {
+        "id": "c",
+        "type": "function",
+        "function": {"name": "find_terms", "arguments": json.dumps({"text": "t"})},
+    }
+    fin = {
+        "id": "f",
+        "type": "function",
+        "function": {"name": "final_result", "arguments": json.dumps(final)},
+    }
+    return [
+        {
+            "kind": "tool_use",
+            "messages": [{"role": "system", "content": "PLAN"}, {"role": "user", "content": "q"}],
+            "tools": [],
+            "lineage": lin,
+        },
+        {
+            "kind": "tool_use",
+            "messages": [
+                {"role": "system", "content": "ANS"},
+                {"role": "user", "content": answer},
+                {"role": "assistant", "content": None, "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "c", "content": "{}"},
+                {"role": "assistant", "content": None, "tool_calls": [fin]},
+            ],
+            "tools": [],
+            "lineage": {**lin, "step": "answer"},
+        },
+    ]
+
+
+def stage_rec(kind: str, row: str, source: str = "pmc") -> dict:
+    system = [{"role": "system", "content": STALE}] if kind != "medquad" else []
+    return {
+        "kind": kind,
+        "messages": [
+            *system,
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "a"},
+        ],
+        "tools": [],
+        "lineage": {"row": row, "source": source, "kind": kind},
+    }
+
+
+class World:
+    def __init__(self, tmp: Path):
+        self.tmp = tmp
+        self.reuse_dir = tmp / "reuse"
+        self.rows = {
+            s: [row_id("tq", s, n) for n in range(6)] for s in ("train", "validation", "test")
+        }
+
+    def reuse(self, rows: list[str], recapture: list[str] | None = None, digest=None) -> None:
+        recs = [r for row in rows for r in tool_row(row)]
+        write(self.reuse_dir / "records.jsonl", recs)
+        write(self.reuse_dir / "recapture.jsonl", [{"row": r} for r in recapture or []])
+        write(self.reuse_dir / "dropped.jsonl", [])
+        man = {
+            "prompt_digest": digest or prompt_digest(),
+            "rows_in": len(rows) + 3,
+            "rows_kept": len(rows),
+            "dropped": {"no_answer_status": 3},
+            "probe": {"run": True},
+        }
+        (self.reuse_dir / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+
+    def judge(self, dropped: list[str], complete: bool = True, unjudged=()) -> Path:
+        d = self.tmp / "judge"
+        write(d / "dropped.jsonl", [{"id": i, "reason": "judge_failed"} for i in dropped])
+        write(d / "unjudged.jsonl", list(unjudged))
+        man = {"prompt_digest": prompt_digest(), "complete": complete, "unjudged": len(unjudged)}
+        (d / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+        return d
+
+    def stage(self) -> dict[str, list[Path]]:
+        out: dict[str, list[Path]] = {}
+        for kind in assemble_r3.STAGE_B_KINDS:
+            recs = [
+                stage_rec(kind, f"{kind}:{row_id(kind, s, n)}")
+                for s in ("train", "validation", "test")
+                for n in range(4)
+            ]
+            out[kind] = [write(self.tmp / "stage" / f"{kind}.jsonl", recs)]
+        return out
+
+    def run(self, **kw):
+        kw.setdefault("plan", ROUND_PLAN)
+        if "stage_b" not in kw:
+            kw["stage_b"] = self.stage()
+        return assemble_r3.assemble_round3(
+            self.tmp / "out", SETTINGS, reuse_dir=self.reuse_dir, **kw
+        )
+
+
+@pytest.fixture
+def world(tmp_path):
+    w = World(tmp_path)
+    w.reuse(w.rows["train"] + w.rows["validation"] + w.rows["test"])
+    return w
+
+
+def out_rows(world: World, split: str, kind: str = "tool_use") -> set[str]:
+    path = world.tmp / "out" / f"{split}.jsonl"
+    return {r["lineage"]["row"] for r in reuse.read_jsonl(path) if r["kind"] == kind}
+
+
+def test_all_origins_merge_and_the_manifest_counts_them(world):
+    cap_row = row_id("cap", "train", 0)
+    f2_row = row_id("f2", "train", 0)
+    world.reuse(
+        world.rows["train"] + world.rows["validation"] + world.rows["test"], recapture=[cap_row]
+    )
+    cap = write(world.tmp / "cap.jsonl", tool_row(cap_row))
+    f2 = write(world.tmp / "f2.jsonl", tool_row(f2_row, "no_answer_db"))
+    replay = write(
+        world.tmp / "replay.jsonl",
+        [
+            stage_rec("grounded_qa", f"pqa:{row_id('pqa', 'train', n)}", "pubmedqa_artificial")
+            for n in range(3)
+        ],
+    )
+    m = world.run(recapture=cap, f2=f2, replay=replay)
+    r3 = m["round3"]
+    assert r3["prompt_digest"] == prompt_digest() == m["prompt_digest"]
+    org = r3["origins"]
+    assert org["reused"]["rows_chosen"] == 18
+    assert org["re_captured"]["rows_chosen"] == 1
+    assert org["new_f2"]["rows_chosen"] == 1
+    assert org["replay"]["rows_chosen"] == 3
+    assert r3["reuse"]["dropped_by_reason"] == {"no_answer_status": 3}
+    assert r3["reuse"]["recapture_missing"] == 0
+    assert r3["replay_used"] is True
+    assert set(r3["input_sha256"]) >= {str(cap), str(f2), str(replay)}
+    # every tool_use question has its plan and answer in one split
+    total = sum(len(out_rows(world, s)) for s in ("train", "validation", "test"))
+    assert total == 20
+
+
+def test_the_assembly_works_without_replay_and_without_extras(world):
+    m = world.run()
+    assert m["round3"]["replay_used"] is False
+    assert m["counts"].get("replay") is None
+    assert m["round3"]["origins"]["replay"]["rows_chosen"] == 0
+    assert m["round3"]["origins"]["re_captured"]["rows_chosen"] == 0
+
+
+def test_judge_drops_remove_the_whole_tool_use_row_and_background_rows(world):
+    bg = world.stage()
+    bg_row = bg["background"][0]
+    first_bg = reuse.read_jsonl(bg_row)[0]["lineage"]["row"]
+    gone = world.rows["train"][0]
+    jd = world.judge([f"tool_use/{gone}", f"background/{first_bg}"])
+    m = world.run(judge_dir=jd, stage_b=bg)
+    assert gone not in out_rows(world, "train")
+    assert first_bg not in out_rows(world, "train", "background") | out_rows(
+        world, "validation", "background"
+    ) | out_rows(world, "test", "background")
+    j = m["round3"]["judge"]
+    assert j["tool_use_rows_dropped"] == 1 and j["background_rows_dropped"] == 1
+    assert j["dropped"] == 2
+
+
+def test_an_incomplete_judge_run_is_refused_unless_allowed(world):
+    pending = world.rows["train"][1]
+    unjudged = [r for r in tool_row(pending)]
+    jd = world.judge([], complete=False, unjudged=unjudged)
+    with pytest.raises(assemble_r3.AssembleError, match="not complete"):
+        world.run(judge_dir=jd)
+    m = world.run(judge_dir=jd, allow_unjudged=True)
+    assert pending not in out_rows(world, "train")
+    assert m["round3"]["judge"]["unjudged"] == 1
+
+
+def test_stale_prompts_refuse(world):
+    world.reuse(world.rows["train"], digest="0" * 64)
+    with pytest.raises(assemble_r3.AssembleError, match="prompt_digest"):
+        world.run()
+
+
+def test_a_row_in_two_origins_refuses(world):
+    clash = write(world.tmp / "f2.jsonl", tool_row(world.rows["train"][0], "no_answer_db"))
+    with pytest.raises(assemble_r3.AssembleError, match="both reused and new_f2"):
+        world.run(f2=clash)
+
+
+def test_f2_rows_must_be_no_answer_db(world):
+    f2 = write(world.tmp / "f2.jsonl", tool_row(row_id("f2", "train", 0), "db_only"))
+    with pytest.raises(assemble_r3.AssembleError, match="no_answer_db"):
+        world.run(f2=f2)
+
+
+def test_recaptured_rows_must_be_on_the_list(world):
+    cap = write(world.tmp / "cap.jsonl", tool_row(row_id("cap", "train", 0)))
+    with pytest.raises(assemble_r3.AssembleError, match="re-capture list"):
+        world.run(recapture=cap)
+
+
+def test_a_repeated_stage_b_row_refuses(world):
+    st = world.stage()
+    recs = reuse.read_jsonl(st["grounded_qa"][0])
+    write(st["grounded_qa"][0], [*recs, recs[0]])
+    with pytest.raises(assemble_r3.AssembleError, match="appears twice"):
+        world.run(stage_b=st)
+
+
+def test_an_incomplete_tool_row_refuses(world):
+    write(world.tmp / "f2.jsonl", [tool_row(row_id("f2", "train", 0), "no_answer_db")[0]])
+    with pytest.raises(assemble_r3.AssembleError, match="plan and an answer"):
+        world.run(f2=world.tmp / "f2.jsonl")
+
+
+def test_reused_rows_keep_their_round_2_split_and_the_test_split_stays_test(world):
+    r2 = world.tmp / "r2"
+    write(r2 / "test.jsonl", [r for row in world.rows["test"] for r in tool_row(row)])
+    m = world.run(round2_dir=r2)
+    assert out_rows(world, "test") == set(world.rows["test"])
+    assert m["round3"]["round2_test_leaks"] == 0
+    # a round 2 test row that lands in train is a leak
+    write(r2 / "test.jsonl", tool_row(world.rows["train"][0]))
+    with pytest.raises(assemble_r3.AssembleError, match="round 2 test rows"):
+        world.run(round2_dir=r2)
+
+
+def test_stage_b_and_replay_records_get_the_current_system_message(world):
+    replay = write(
+        world.tmp / "replay.jsonl", [stage_rec("grounded_qa", "pqa:" + row_id("pqa", "train", 0))]
+    )
+    world.run(replay=replay)
+    out = world.tmp / "out"
+    seen = []
+    for split in ("train", "validation", "test"):
+        for r in reuse.read_jsonl(out / f"{split}.jsonl"):
+            if r["kind"] != "tool_use" and r["messages"][0]["role"] == "system":
+                seen.append(r["messages"][0]["content"])
+    assert seen and all("- old" not in s and PLAN_JSON in s for s in seen)
+    # MedQuAD has no system message and stays as it is
+    med = [r for r in reuse.read_jsonl(out / "train.jsonl") if r["kind"] == "medquad"]
+    assert med and all(r["messages"][0]["role"] == "user" for r in med)
+
+
+def test_eval_only_replay_source_is_refused(world):
+    replay = write(world.tmp / "replay.jsonl", [stage_rec("grounded_qa", "pqa:x", "pubmedqa")])
+    with pytest.raises(ValueError, match="evaluation-only"):
+        world.run(replay=replay)
+
+
+def test_plan_file_is_valid_and_keeps_the_round_2_limits():
+    plan = assemble_r3.load_plan()
+    assert plan["max_share"] == {"abstain": 0.08} and plan["min_lookup_share"] == 0.3
+    assert plan["targets"]["tool_use"] == "all"
+    with pytest.raises(assemble_r3.AssembleError):
+        bad = Path(__file__).parent / "_bad_plan.json"
+        bad.write_text(
+            '{"seed": 1, "targets": {"tool_use": 0}, "train_estimate": {"tokens_per_word": 1}}'
+        )
+        try:
+            assemble_r3.load_plan(bad)
+        finally:
+            bad.unlink()
+
+
+def test_the_mix_limit_still_applies(world):
+    plan = {**ROUND_PLAN, "max_share": {"abstain": 0.0001}}
+    with pytest.raises(ValueError, match="abstain share"):
+        world.run(plan=plan)
+    assert not (world.tmp / "out" / "train.jsonl").exists()
+
+
+def test_cli_assemble_r3(world, capsys):
+    st = world.stage()
+    plan_path = world.tmp / "plan.json"
+    plan_path.write_text(json.dumps(ROUND_PLAN), encoding="utf-8")
+    args = [
+        "assemble-r3",
+        "--reuse-dir",
+        str(world.reuse_dir),
+        "--out",
+        str(world.tmp / "cli_out"),
+        "--plan",
+        str(plan_path),
+    ]
+    for kind, paths in st.items():
+        args += ["--stage-b", f"{kind}={paths[0]}"]
+    assert sft_main.main(args) == 0
+    assert (world.tmp / "cli_out" / "manifest.json").exists()
+    assert (
+        sft_main.main(
+            ["assemble-r3", "--reuse-dir", str(world.tmp / "none"), "--out", str(world.tmp / "o2")]
+        )
+        == 2
+    )
+    assert "assemble-r3:" in capsys.readouterr().err
