@@ -250,7 +250,8 @@ def test_a_value_the_message_quotes_from_the_model_is_not_stated_by_it():
 # -- the run passes the question and the earlier messages --------------------------------
 def test_run_plan_check_gets_the_question():
     from pydantic_ai.messages import ModelResponse, ToolCallPart
-    from tests.harness.qa import test_run as tr
+
+    from . import test_run as tr
 
     def plan(subs):
         def turn(messages, info):
@@ -283,7 +284,7 @@ def test_run_plan_check_gets_the_question():
 def test_run_gap_may_quote_the_overlap_of_an_earlier_retry_message():
     import re
 
-    from tests.harness.qa import test_run as tr
+    from . import test_run as tr
 
     bad = {"text": "Metformin causes hair loss in cats.", "cites": ["pmcid:PMC1#2"]}
     first = tr.final(statements=[tr.GOOD, bad], gaps=[], status="answered")
@@ -369,9 +370,9 @@ def test_gap_phrase_is_stripped_only_when_an_earlier_message_holds_it():
 
 
 def test_run_finalize_gets_the_earlier_messages_of_the_last_check(monkeypatch):
-    from tests.harness.qa import test_run as tr
-
     import episteme.harness.qa.run as run_mod
+
+    from . import test_run as tr
 
     calls: dict[str, list] = {"check": [], "final": []}
     real_check, real_final = run_mod.check_answer, run_mod.finalize
@@ -418,9 +419,9 @@ def test_mesh_is_case_sensitive_so_surgical_mesh_is_no_code_question():
 
 
 def test_model_only_row_scores_a_made_up_id_but_not_a_held_id():
-    from tests.harness.qa.test_score_r2 import JUDGE_OK, _entry, _result
-
     from episteme.harness.qa.score import score_question
+
+    from .test_score_r2 import JUDGE_OK, _entry, _result
 
     text = "The term HP:0002650 means a curved spine."
     for store, expected in ((_store(), 1), (_store(_term("HP:0002650", "Scoliosis")), 0)):
