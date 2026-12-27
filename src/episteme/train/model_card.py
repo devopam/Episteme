@@ -8,7 +8,6 @@ the hashes, the teacher and the scores are in the body.
 from __future__ import annotations
 
 MEDQUAD_ATTRIBUTION = "MedQuAD, Ben Abacha and Demner-Fushman (2019), CC BY 4.0"
-DATA_REPO = "episteme-sft-r1-data"
 REQUIRED = (
     "base_model",
     "base_licence",
@@ -18,19 +17,19 @@ REQUIRED = (
     "teacher",
     "scores",
     "round",
+    "data_repo",
 )
 
 
 def default_card(base_model: str, teacher_model: str) -> dict:
-    """The fixed fields of a round 1 card; the caller adds the slice hash,
-    licence classes and scores. ``teacher_model`` comes from ``Settings.teacher_model``."""
+    """The fixed fields of a card; the caller's card file gives the round, the data
+    repository, the slice hash, licence classes and scores. ``teacher_model`` comes from
+    ``Settings.teacher_model``."""
     return {
         "base_model": base_model,
         "base_licence": "apache-2.0",
         "datasets": [MEDQUAD_ATTRIBUTION],
         "teacher": teacher_model,
-        "round": "r1",
-        "data_repo": DATA_REPO,
     }
 
 
@@ -57,7 +56,7 @@ def render(card: dict) -> str:
     without the MedQuAD attribution line raises ``ValueError``.
 
     ``scores`` maps a benchmark to a number (this model) or to
-    ``{"base": x, "tuned": y}``. Optional keys: ``data_repo``,
+    ``{"base": x, "tuned": y}``. Optional keys:
     ``round_manifest_hash``, ``init_model``.
     """
     for key in REQUIRED:
@@ -73,10 +72,9 @@ def render(card: dict) -> str:
         f"- Training slice manifest (sha256): `{card['slice_manifest_hash']}`",
         f"- Licence classes in the slice: {classes}",
     ]
-    if card.get("data_repo"):
-        provenance.append(f"- Training data: private Hub dataset `{card['data_repo']}`")
+    provenance.append(f"- Training data: private Hub dataset `{card['data_repo']}`")
     if card.get("round_manifest_hash"):
-        provenance.append(f"- Round manifest (sha256): `{card['round_manifest_hash']}`")
+        provenance.append(f"- Round manifest (config_hash): `{card['round_manifest_hash']}`")
     if card.get("init_model"):
         provenance.append(f"- Fine-tuning started from: `{card['init_model']}`")
     return f"""---

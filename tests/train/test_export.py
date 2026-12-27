@@ -112,7 +112,13 @@ def test_card_only_refreshes_the_readme_hash_in_export_json(tmp_path, monkeypatc
     gguf = {"path": "gguf/m.gguf", "sha256": "1" * 64}
     (out / "export.json").write_text(json.dumps({"files": [old, gguf]}), encoding="utf-8")
     card = tmp_path / "card.json"
-    card_data = {"slice_manifest_hash": "abc", "licence_classes": ["commercial"], "scores": {}}
+    card_data = {
+        "round": "r1",
+        "data_repo": "episteme-sft-r1-data",
+        "slice_manifest_hash": "abc",
+        "licence_classes": ["commercial"],
+        "scores": {},
+    }
     card.write_text(json.dumps(card_data), encoding="utf-8")
     export_mod.export_run(CONFIG_DIR / "r1-qwen3-4b-sft.json", card, out_dir=out, card_only=True)
     readme_sha = hashlib.sha256((out / "README.md").read_bytes()).hexdigest()

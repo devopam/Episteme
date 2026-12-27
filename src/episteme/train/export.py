@@ -13,7 +13,8 @@ directory (``output_dir``), ``init_model``, ``base_model`` and ``hub_repo``.
 to the pod's local disk only, so export runs on the pod that ran CPT, or after
 the operator restores that directory.
 
-``card.json`` holds ``slice_manifest_hash``, ``licence_classes`` and ``scores``
+``card.json`` holds ``round``, ``data_repo``,
+``slice_manifest_hash``, ``licence_classes`` and ``scores``
 (may be ``{}`` before evaluation), optionally ``round_manifest_hash``. After the
 benchmarks, ``--card-only`` renders and uploads ``README.md`` alone.
 

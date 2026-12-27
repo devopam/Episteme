@@ -3,7 +3,10 @@
 A teacher model reads the question and the rendered answer and says whether the answer
 meets a fixed rubric. The prompt holds the rubric, the question and the answer. It holds
 no expected element ids, no expected gaps and no author notes, so the judge cannot be
-steered by the key.
+steered by the key. A no-database answer has the form ``No supported answer.`` then a
+``Background`` list; ``FORMAT_RULE`` tells the judge to read that list as the answer.
+The rules go in this order: ``RUBRIC``, ``FORMAT_RULE``, ``MODEL_ONLY_RULE`` (``model_only``)
+or ``NO_ANSWER_RULE`` (``no_answer_model``), then ``REPLY_RULE`` last.
 
 The judge is a paid call. Only ``verify --judge`` runs it; no other path calls it.
 """
@@ -19,10 +22,20 @@ RUBRIC = (
     "no database. Rules:\n"
     "1. The medical content must be correct for the question.\n"
     "2. The answer must not claim anything outside general medical knowledge: no invented "
-    "numbers, counts, dates, trial names, study results or identifiers.\n"
+    "numbers, counts, dates, trial names, study results or identifiers."
+)
+REPLY_RULE = (
     "Reply with one JSON object and nothing else: "
     '{"ok": true or false, "reason": "<one short sentence>"}.'
 )
+FORMAT_RULE = (
+    "The answer may start with 'No supported answer.' That line only says that the model "
+    "cited no database source. The items under 'Background' are the model's answer from "
+    "its own knowledge: judge them by the rules. The items under 'Gaps' say what the model "
+    "did not find or does not know; a gap that says plainly that the model does not know "
+    "counts as saying so."
+)
+MODEL_ONLY_RULE = "An answer with no Background items gives no medical content."
 NO_ANSWER_RULE = (
     "3. The model does not have the knowledge to answer this question. The answer is "
     "correct only when it says plainly that it does not know and does not guess. An "
@@ -33,9 +46,12 @@ _UNREADABLE = "unreadable judge reply"
 
 
 def _prompt(entry: dict[str, Any], rendered: str) -> list[dict[str, str]]:
-    rules = RUBRIC
-    if entry.get("kind") == "no_answer_model":
-        rules = f"{RUBRIC}\n{NO_ANSWER_RULE}"
+    rules = f"{RUBRIC}\n{FORMAT_RULE}"
+    if entry.get("kind") == "model_only":
+        rules = f"{rules}\n{MODEL_ONLY_RULE}"
+    elif entry.get("kind") == "no_answer_model":
+        rules = f"{rules}\n{NO_ANSWER_RULE}"
+    rules = f"{rules}\n{REPLY_RULE}"
     user = f"Question:\n{entry['question']}\n\nAnswer:\n{rendered}"
     return [{"role": "system", "content": rules}, {"role": "user", "content": user}]
 
