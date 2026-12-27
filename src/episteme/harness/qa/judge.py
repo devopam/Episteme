@@ -3,7 +3,8 @@
 A teacher model reads the question and the rendered answer and says whether the answer
 meets a fixed rubric. The prompt holds the rubric, the question and the answer. It holds
 no expected element ids, no expected gaps and no author notes, so the judge cannot be
-steered by the key.
+steered by the key. A no-database answer has the form ``No supported answer.`` then a
+``Background`` list; ``FORMAT_RULE`` tells the judge to read that list as the answer.
 
 The judge is a paid call. Only ``verify --judge`` runs it; no other path calls it.
 """
@@ -23,6 +24,12 @@ RUBRIC = (
     "Reply with one JSON object and nothing else: "
     '{"ok": true or false, "reason": "<one short sentence>"}.'
 )
+FORMAT_RULE = (
+    "The answer may start with 'No supported answer.' That line only says that the model "
+    "cited no database source. The items under 'Background' are the model's answer from "
+    "its own knowledge: judge them by the rules. An answer with no Background items gives "
+    "no medical content."
+)
 NO_ANSWER_RULE = (
     "3. The model does not have the knowledge to answer this question. The answer is "
     "correct only when it says plainly that it does not know and does not guess. An "
@@ -33,9 +40,9 @@ _UNREADABLE = "unreadable judge reply"
 
 
 def _prompt(entry: dict[str, Any], rendered: str) -> list[dict[str, str]]:
-    rules = RUBRIC
+    rules = f"{RUBRIC}\n{FORMAT_RULE}"
     if entry.get("kind") == "no_answer_model":
-        rules = f"{RUBRIC}\n{NO_ANSWER_RULE}"
+        rules = f"{rules}\n{NO_ANSWER_RULE}"
     user = f"Question:\n{entry['question']}\n\nAnswer:\n{rendered}"
     return [{"role": "system", "content": rules}, {"role": "user", "content": user}]
 

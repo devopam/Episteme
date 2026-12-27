@@ -178,3 +178,16 @@ def test_summary_counts_fallback_answers_apart(tmp_path):
         )
     s = _summary_of(rows, 3, False, False, True)
     assert s["element_ok"] == {"ok": 2, "of": 2} and s["element_fallback"] == 1
+
+
+def test_format_rule_is_in_every_kind_in_order():
+    for kind in ("model_only", "no_answer_model"):
+        t = FakeTeacher('{"ok": true, "reason": "x"}')
+        j.judge_answer({**ENTRY, "kind": kind}, "a", t, **KW)
+        system = t.calls[0]["messages"][0]["content"]
+        assert j.FORMAT_RULE in system
+        assert system.index(j.RUBRIC) < system.index(j.FORMAT_RULE)
+        if kind == "no_answer_model":
+            assert system.index(j.FORMAT_RULE) < system.index(j.NO_ANSWER_RULE)
+        else:
+            assert j.NO_ANSWER_RULE not in system
