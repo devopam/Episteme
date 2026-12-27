@@ -326,10 +326,6 @@ class _Run:
         self.retries = {"tools": budget, "output": budget}
         self._calls_seen = 0
         self.answer_rejections = 0
-        # The retry messages of the answer check so far. Since spec 13.4 the gap check no
-        # longer reads them (a gap that copies a message is checker text); kept for the call.
-        self.check_messages_seen: list[str] = []
-        self.last_earlier_messages: list[str] = []
 
     # -- clock -----------------------------------------------------------------------
     def check_clock(self) -> None:
@@ -481,16 +477,12 @@ def _answer_agent(r: _Run, model: Any, tools: QATools, plan: Plan) -> Agent:
 
     @agent.output_validator
     def _check(answer: Answer) -> Answer:
-        # The messages of the earlier attempts only: finalize sees the same set.
-        r.last_earlier_messages = list(r.check_messages_seen)
         messages = check_answer(
             answer,
             r.store,
             r.question,
             s.qa_support_min_overlap,
-            earlier_messages=r.last_earlier_messages,
         )
-        r.check_messages_seen.extend(messages)
         last = r.answer_rejections >= s.qa_answer_retries
         r.trace.event(
             "answer_check",
@@ -627,7 +619,6 @@ def run_question(
             r.store,
             question,
             settings.qa_support_min_overlap,
-            earlier_messages=r.last_earlier_messages,
         )
         _trace_final(r, final)
         status = final.status  # type: ignore[assignment]

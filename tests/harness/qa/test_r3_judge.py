@@ -82,9 +82,8 @@ def test_a_gap_with_an_unsourced_value_still_fails_as_an_unstated_value():
 
 def test_the_old_exact_phrase_rule_is_replaced():
     # 13.3 item 3 let a gap quote an earlier message; 13.4 makes that a format problem.
-    earlier = ['statement 1 ("x"): not supported (word overlap 0.38, needs 0.50); keep']
     gap = "statement 1: not supported (word overlap 0.38, needs 0.50)"
-    (f,) = gap_findings(_answer(gap), EvidenceStore(), "q", earlier_messages=earlier)
+    (f,) = gap_findings(_answer(gap), EvidenceStore(), "q")
     assert "checker text in gap" in f.problems[0]
 
 
@@ -282,7 +281,6 @@ def test_rejudge_a_value_answer_still_fails_the_row(tmp_path):
 
 def test_rejudge_needs_out_and_teacher_and_calls_no_model(tmp_path):
     import episteme.config as cfg
-    from episteme.config import ConfigError  # noqa: F401
     from episteme.harness.qa import __main__ as cli
 
     res, _ = _results(tmp_path)
@@ -303,3 +301,71 @@ def test_rejudge_needs_out_and_teacher_and_calls_no_model(tmp_path):
         **kw,
     )
     assert code == 2 and not (tmp_path / "n2" / "results.json").exists()
+
+
+# -- fix wave (review minors) ---------------------------------------------------------------
+MIXED = (
+    "value 0.62 is not stated by the tool results or the question; "
+    "response rate 0.62 in 412 patients"
+)
+NESTED = (
+    'gap 1 ("gap 3 ("statement 1 ("Scoliosis is a spi…"): checker text in gap: drop the '
+    "checker message; say in your own words what is missing"
+)
+
+
+def _removed(text):
+    fin = finalize(_answer(text), EvidenceStore(), "q", 0.5)
+    return fin.gaps_removed
+
+
+def _invented_of(text):
+    from episteme.harness.qa.score import count_invented
+
+    return count_invented([], _removed(text), [], r2=True)
+
+
+def test_mixed_gap_is_removed_and_counts_the_models_own_values():
+    (f,) = gap_findings(_answer(MIXED), EvidenceStore(), "q")
+    assert "checker text in gap" in f.problems[0]
+    assert any("412" in p for p in f.problems[1:])
+    assert _invented_of(MIXED) >= 1
+    assert _invented_of(GAP3) == 0 and _invented_of(GAP_OVERLAP) == 0
+
+
+def test_old_trace_mixed_gap_counts_from_its_text():
+    from episteme.harness.qa.score import count_invented
+
+    old = {
+        "text": MIXED,
+        "problems": [
+            "value 0.62 is not stated by the tool results or the question; copy the tool note "
+            "as written",
+            "value 412 is not stated by the tool results or the question; copy the tool note "
+            "as written",
+        ],
+    }
+    assert count_invented([], [old], [], r2=True) == 2
+
+
+def test_a_copy_of_the_new_retry_message_is_checker_text():
+    assert _invented_of(NESTED) == 0
+    assert "checker text in gap" in _removed(NESTED)[0]["problems"][0]
+
+
+def test_an_honest_gap_that_says_a_value_is_not_stated_is_not_checker_text():
+    from episteme.harness.qa.answer import has_checker_text
+
+    gap = "the value 40 is not stated by the label"
+    assert not has_checker_text(gap)
+    (f,) = gap_findings(_answer(gap), EvidenceStore(), "q")
+    assert "checker text in gap" not in f.problems[0]
+
+
+def test_earlier_messages_plumbing_is_gone():
+    import inspect
+
+    from episteme.harness.qa import answer as ans
+
+    for fn in (ans.gap_findings, ans.check_answer, ans.finalize):
+        assert "earlier_messages" not in inspect.signature(fn).parameters

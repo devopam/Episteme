@@ -74,6 +74,7 @@ from episteme.harness.qa.answer import (
     _flat_values,
     gap_covered,
     has_checker_text,
+    strip_checker_text,
 )
 from episteme.harness.qa.evidence import is_gap
 from episteme.harness.qa.run import RunResult, problem_labels
@@ -193,6 +194,9 @@ def _cited_elements(final: Any) -> set[str]:
     }
 
 
+_VALUE_PROBLEM = re.compile(r"value (\S+) is not stated by")
+
+
 def count_invented(
     removed: list[dict[str, Any]],
     gaps_removed: list[dict[str, Any]],
@@ -202,16 +206,22 @@ def count_invented(
 ) -> int:
     """The values and ids of the model's last answer that the checks removed (spec 6.2):
     per removed statement (once per problem), per removed gap problem and, for r2 kinds,
-    per removed background problem. A gap that holds checker text counts none (spec 13.4:
-    its values are the checker's, not the model's), also in a trace written before 13.4."""
+    per removed background problem. In a gap that holds checker text only the values left
+    after ``strip_checker_text`` count (spec 13.4: the others are the checker's, not the
+    model's); this also reads a trace written before 13.4."""
     invented = 0
     for r in removed:
         labels = [_labels(p) for p in r.get("problems") or []]
         invented += sum(1 for ls in labels if ls & INVENTED_LABELS)
     for g in gaps_removed:
-        if has_checker_text(str(g.get("text") or "")):
-            continue
-        invented += sum(1 for p in g.get("problems") or [] if _labels(p) & INVENTED_LABELS)
+        text = str(g.get("text") or "")
+        left = strip_checker_text(text) if has_checker_text(text) else None
+        for p in g.get("problems") or []:
+            if not _labels(p) & INVENTED_LABELS:
+                continue
+            m = _VALUE_PROBLEM.match(p)
+            if left is None or (m and m.group(1) in left):
+                invented += 1
     if r2:
         for r in background_removed:
             invented += sum(1 for p in r.get("problems") or [] if _labels(p) & INVENTED_LABELS)

@@ -694,7 +694,8 @@ def main(
         metavar="RESULTS",
         default=None,
         help="judge the rows of a results.json again from their traces; needs --out; "
-        "no model, no database (paid judge calls)",
+        "no model, no database (paid judge calls); --set, --repeat, --limit and --judge "
+        "are ignored with --rejudge",
     )
     facts = sub.add_parser("build-facts", help="freeze the required facts (read-only)")
     facts.add_argument("--set", default=str(DEFAULT_SET))

@@ -185,16 +185,14 @@ def test_gap_quoting_a_retry_message_is_checker_text_since_13_4():
     # Spec 13.3 item 3 let such a gap pass; 13.4 item 2 replaces that: a format problem.
     store = _store()
     a = Answer(statements=[], gaps=[GAP], status="no_supported_answer")
-    earlier = ['statement 1 ("x"): not supported (word overlap 0.38, needs 0.50); keep']
-    for kw in ({}, {"earlier_messages": earlier}):
-        (f,) = gap_findings(a, store, "q", **kw)
-        assert "checker text in gap" in f.problems[0]
+    (f,) = gap_findings(a, store, "q")
+    assert "checker text in gap" in f.problems[0]
     assert finalize(a, store, "q", 0.5).gaps_removed
 
 
 def test_gap_with_another_value_still_fails_with_messages():
     a = Answer(statements=[], gaps=["overlap 0.77 seen"], status="no_supported_answer")
-    assert gap_findings(a, _store(), "q", earlier_messages=[GAP])
+    assert gap_findings(a, _store(), "q")
 
 
 # -- step 4: a code question plans a lookup ----------------------------------------------
@@ -242,8 +240,7 @@ def test_no_question_keeps_the_old_behaviour():
 
 def test_a_value_the_message_quotes_from_the_model_is_not_stated_by_it():
     a = Answer(statements=[], gaps=["rows: 4242 seen"], status="no_supported_answer")
-    echo = ['gap 1 ("rows: 4242 seen"): value 4242 is not stated by the tool results']
-    assert gap_findings(a, _store(), "q", earlier_messages=echo)
+    assert gap_findings(a, _store(), "q")
 
 
 # -- the run passes the question and the earlier messages --------------------------------
@@ -362,39 +359,6 @@ def test_code_in_background_is_an_invented_label_and_citation_is_not():
     assert "code in background" in INVENTED_LABELS
     assert set(problem_labels("code in background")) == {"code in background"}
     assert not set(problem_labels("citation in background")) & INVENTED_LABELS
-
-
-def test_run_finalize_gets_the_earlier_messages_of_the_last_check(monkeypatch):
-    import episteme.harness.qa.run as run_mod
-
-    from . import test_run as tr
-
-    calls: dict[str, list] = {"check": [], "final": []}
-    real_check, real_final = run_mod.check_answer, run_mod.finalize
-
-    def check(*a, earlier_messages=(), **k):
-        calls["check"].append(list(earlier_messages))
-        return real_check(*a, earlier_messages=earlier_messages, **k)
-
-    def fin(*a, earlier_messages=(), **k):
-        calls["final"].append(list(earlier_messages))
-        return real_final(*a, earlier_messages=earlier_messages, **k)
-
-    monkeypatch.setattr(run_mod, "check_answer", check)
-    monkeypatch.setattr(run_mod, "finalize", fin)
-    bad = {"text": "Metformin causes hair loss in cats.", "cites": ["pmcid:PMC1#2"]}
-    answer = tr.final(statements=[tr.GOOD, bad], gaps=[], status="answered")
-    script = tr.Script(
-        tr.LIT_PLAN,
-        tr.call(("translate_question", {"question": tr.QUESTION})),
-        tr.call(("search_passages", {"descriptor_uis": ["D1"]})),
-        answer,
-        answer,
-    )
-    tr._run(script, tr._settings(qa_answer_retries=1))
-    assert calls["check"][0] == []
-    assert len(calls["check"][1]) == 1  # the messages of attempt 1 only
-    assert calls["final"] == [calls["check"][1]]
 
 
 def test_new_problem_texts_have_labels():
