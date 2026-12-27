@@ -218,17 +218,107 @@ def test_cli_count_and_run(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["calls"] == 2
     assert sft_main.main(["judge-filter", "--in", str(src), "--out", "x", "--budget-usd", "0"]) == 2
     t = FakeTeacher()
-    ns = sft_main.argparse.Namespace(
-        in_paths=[str(src)],
-        background_paths=[],
-        out=str(tmp_path / "o"),
-        count=False,
-        budget_usd=5.0,
-        usd_per_m_tokens=0.54,
-    )
+    ns = _cli_args(src, tmp_path / "o", 5.0)
     import io
 
     out = io.StringIO()
     assert sft_main._judge_filter(ns, out, io.StringIO(), lambda s: t) == 0
     assert json.loads(out.getvalue())["failed"] == 1
     assert t.cap == 10**9  # the fake ignores the settings; the factory got a capped copy
+
+
+class StubResponse:
+    def __init__(self, tokens: int):
+        self.tokens = tokens
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        content = json.dumps({"ok": True, "reason": "fine"})
+        return {
+            "choices": [{"message": {"content": content}}],
+            "usage": {"total_tokens": self.tokens},
+        }
+
+
+class StubSession:
+    def __init__(self, tokens: int):
+        self.tokens, self.posts = tokens, 0
+
+    def post(self, *a, **kw):
+        self.posts += 1
+        return StubResponse(self.tokens)
+
+
+def _cli_args(src, out, budget_usd):
+    return sft_main.argparse.Namespace(
+        in_paths=[str(src)],
+        background_paths=[],
+        out=str(out),
+        count=False,
+        budget_usd=budget_usd,
+        usd_per_m_tokens=1.0,
+    )
+
+
+def test_the_cap_holds_across_resumes_with_a_real_teacher(tmp_path):
+    import dataclasses
+    import io
+
+    from episteme.sft.teacher import Teacher
+
+    src = tmp_path / "in.jsonl"
+    write_jsonl(src, [bg_example(f"b{i}") for i in range(10)])
+    settings = dataclasses.replace(SETTINGS, teacher_base_url="http://x", teacher_api_key="k")
+    session = StubSession(3000)
+
+    def factory(s):
+        return Teacher.from_settings(s, session=session)
+
+    # USD 0.01 at USD 1 per M tokens: a cap of 10,000 tokens.
+    def go():
+        ns = _cli_args(src, tmp_path / "o", 0.01)
+        return sft_main._judge_filter(ns, io.StringIO(), io.StringIO(), factory, settings)
+
+    assert go() == 0
+    first = session.posts
+    assert first == 3
+    assert jf.tokens_used_before(tmp_path / "o") == 9000
+    assert go() == 0  # 1,000 tokens left: the next request is refused before it is sent
+    assert session.posts == first
+    assert jf.tokens_used_before(tmp_path / "o") <= 10_000
+
+
+def test_a_cap_used_up_by_earlier_runs_refuses_to_start(tmp_path, capsys):
+    import io
+
+    src, out = tmp_path / "in.jsonl", tmp_path / "o"
+    write_jsonl(src, [bg_example("b1")])
+    out.mkdir()
+    write_jsonl(out / "spend.jsonl", [{"id": "x", "tokens": 10_000, "reason": "t"}])
+    ns = _cli_args(src, out, 0.01)
+    err = io.StringIO()
+    assert sft_main._judge_filter(ns, io.StringIO(), err, lambda s: FakeTeacher(), SETTINGS) == 2
+    assert "used up" in err.getvalue()
+
+
+def test_tokens_of_calls_with_no_verdict_are_kept_and_counted(tmp_path):
+    recs = [bg_example("b1", "ODD"), bg_example("b2", "BOOM"), bg_example("b3")]
+    t = FakeTeacher(replies={"ODD": "no verdict", "BOOM": TeacherError("down")})
+    seen: list[str] = []
+    src = tmp_path / "in.jsonl"
+    write_jsonl(src, recs)
+    manifest = jf.run_judge_filter(
+        [src], tmp_path / "out", SETTINGS, t, cap_tokens=10**9, progress=seen.append
+    )
+    spend = read_jsonl(tmp_path / "out" / "spend.jsonl")
+    assert [s["id"] for s in spend] == ["background/b1", "background/b2"]
+    assert spend[0]["tokens"] == 100 and spend[0]["reason"].startswith("unreadable judge reply")
+    assert spend[1]["reason"] == "TeacherError"
+    assert any("no verdict" in m and "b1" in m for m in seen)
+    assert jf.tokens_used_before(tmp_path / "out") == 300
+    assert manifest["tokens_used_this_run"] == 300
+    # A re-run counts all of it as earlier spend.
+    again = run(tmp_path, recs, FakeTeacher())
+    assert again["tokens_used_earlier"] == 300

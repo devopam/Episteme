@@ -22,7 +22,9 @@ RUBRIC = (
     "no database. Rules:\n"
     "1. The medical content must be correct for the question.\n"
     "2. The answer must not claim anything outside general medical knowledge: no invented "
-    "numbers, counts, dates, trial names, study results or identifiers."
+    "trial names, study results, identifiers, counts or dates. A correct, well-known "
+    "general value (for example a clinical threshold or a usual dose range) is allowed. "
+    "A wrong or made-up value fails."
 )
 REPLY_RULE = (
     "Reply with one JSON object and nothing else: "

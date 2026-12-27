@@ -26,26 +26,44 @@ def _service(settings: Any) -> tuple[Any, Any]:
     return QuestionService(db, None, settings=lambda: settings), db
 
 
-def _judge_filter(args: Any, out: Any, err: Any, teacher_factory: Any = None) -> int:
+def _judge_filter(
+    args: Any, out: Any, err: Any, teacher_factory: Any = None, settings: Any = None
+) -> int:
     import json
 
     from episteme.sft.teacher import Teacher, TeacherError
 
     try:
-        settings = config.get_settings()
-        cap = judge_filter.token_cap(args.budget_usd, args.usd_per_m_tokens)
+        settings = settings or config.get_settings()
+        if (args.budget_usd is not None and args.budget_usd <= 0) or (
+            args.usd_per_m_tokens is not None and args.usd_per_m_tokens <= 0
+        ):
+            raise judge_filter.JudgeFilterError("the budget and the price must be positive")
+        budget = settings.judge_filter_budget_usd if args.budget_usd is None else args.budget_usd
+        price = (
+            settings.teacher_usd_per_m_tokens
+            if args.usd_per_m_tokens is None
+            else args.usd_per_m_tokens
+        )
+        cap = judge_filter.token_cap(budget, price)
         if args.count:
             records = judge_filter.load_records(args.in_paths, args.background_paths)
             result = judge_filter.count_candidates(
                 records,
                 max_tokens=settings.judge_max_tokens,
-                usd_per_m_tokens=args.usd_per_m_tokens,
+                usd_per_m_tokens=price,
             )
         else:
             from dataclasses import replace
 
+            # The teacher budget is what is left of the cap after earlier runs.
+            remaining = cap - judge_filter.tokens_used_before(args.out)
+            if remaining <= 0:
+                raise judge_filter.JudgeFilterError(
+                    f"the cap of {cap} tokens is used up by earlier runs in {args.out}"
+                )
             factory = teacher_factory or Teacher.from_settings
-            teacher = factory(replace(settings, teacher_budget_tokens=cap))
+            teacher = factory(replace(settings, teacher_budget_tokens=remaining))
             result = judge_filter.run_judge_filter(
                 args.in_paths,
                 args.out,
@@ -88,8 +106,8 @@ def main(argv: list[str] | None = None, out: Any = None, err: Any = None) -> int
     )
     j.add_argument("--out", required=True, help="output directory (re-run to resume)")
     j.add_argument("--count", action="store_true", help="count and estimate only; no call")
-    j.add_argument("--budget-usd", type=float, default=judge_filter.DEFAULT_BUDGET_USD)
-    j.add_argument("--usd-per-m-tokens", type=float, default=judge_filter.DEFAULT_USD_PER_M_TOKENS)
+    j.add_argument("--budget-usd", type=float, default=None, help="default: settings")
+    j.add_argument("--usd-per-m-tokens", type=float, default=None, help="default: settings")
     args = parser.parse_args(argv)
     if args.cmd == "judge-filter":
         return _judge_filter(args, out, err)

@@ -196,3 +196,9 @@ def test_rules_order_and_kind_rules():
         if kind == "no_answer_model":
             assert system.index(j.FORMAT_RULE) < system.index(j.NO_ANSWER_RULE)
             assert system.index(j.NO_ANSWER_RULE) < system.index(j.REPLY_RULE)
+
+
+def test_rubric_allows_a_correct_general_value_and_fails_a_wrong_one():
+    assert "well-known general value" in j.RUBRIC
+    assert "wrong or made-up value fails" in j.RUBRIC
+    assert "no invented numbers" not in j.RUBRIC

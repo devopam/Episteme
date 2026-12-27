@@ -33,6 +33,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import requests
+
 from episteme.harness.qa import judge
 from episteme.harness.qa.answer import render
 from episteme.sft.render import prompt_digest
@@ -45,9 +47,6 @@ from episteme.sft.reuse import (
 )
 from episteme.sft.teacher import BudgetExceeded, TeacherError
 
-# Round 2 used this price as the upper bound (drift log 2026-12-21).
-DEFAULT_USD_PER_M_TOKENS = 0.54
-DEFAULT_BUDGET_USD = 5.0
 # Consecutive failed calls (no verdict) that stop the step.
 MAX_CONSECUTIVE_FAILURES = 5
 JUDGE_KIND = "model_only"
@@ -159,6 +158,18 @@ def load_records(
 
 
 # -- the step ---------------------------------------------------------------------------
+def read_spend(path: Path) -> list[dict]:
+    """The calls of earlier runs that gave no verdict (``id``, ``tokens``, ``reason``)."""
+    return read_jsonl(path) if path.exists() else []
+
+
+def tokens_used_before(out_dir: Path | str) -> int:
+    """Tokens that earlier runs in ``out_dir`` spent: verdicts and calls with no verdict."""
+    out = Path(out_dir)
+    judged = read_judged(out / "judged.jsonl").values()
+    return sum(int(r.get("tokens") or 0) for r in [*judged, *read_spend(out / "spend.jsonl")])
+
+
 def read_judged(path: Path) -> dict[str, dict]:
     """The verdicts of earlier runs by id. A line without a boolean ``ok`` is ignored."""
     done: dict[str, dict] = {}
@@ -195,7 +206,8 @@ def run_judge_filter(
     out.mkdir(parents=True, exist_ok=True)
     judged_path = out / "judged.jsonl"
     done = read_judged(judged_path)
-    earlier_tokens = sum(int(d.get("tokens") or 0) for d in done.values())
+    spend_path = out / "spend.jsonl"
+    earlier_tokens = tokens_used_before(out)
     todo = [i for i, c in cands.items() if i not in done and c["answer"] is not None]
     stopped = None
     failures = consecutive = this_run = 0
@@ -203,7 +215,22 @@ def run_judge_filter(
     if todo and earlier_tokens >= cap_tokens:
         stopped = "cap"
         todo = []
-    with judged_path.open("a", encoding="utf-8", newline="\n") as fh:
+    with (
+        judged_path.open("a", encoding="utf-8", newline="\n") as fh,
+        spend_path.open("a", encoding="utf-8", newline="\n") as spend,
+    ):
+
+        def no_verdict(cid: str, used: int, why: str) -> bool:
+            """Record a call with no verdict (its tokens count); True when to stop."""
+            nonlocal failures, consecutive
+            failures += 1
+            consecutive += 1
+            spend.write(json.dumps({"id": cid, "tokens": used, "reason": why}) + "\n")
+            spend.flush()
+            if progress:
+                progress(f"judge-filter: {cid} has no verdict: {why}")
+            return consecutive >= MAX_CONSECUTIVE_FAILURES
+
         for n, cid in enumerate(todo, start=1):
             before = getattr(teacher, "used_tokens", 0)
             try:
@@ -217,22 +244,17 @@ def run_judge_filter(
             except BudgetExceeded:
                 stopped = "cap"
                 break
-            except (TeacherError, OSError) as exc:
-                failures += 1
-                consecutive += 1
-                this_tokens += getattr(teacher, "used_tokens", 0) - before
-                if progress:
-                    progress(f"judge-filter: {cid} failed: {type(exc).__name__}")
-                if consecutive >= MAX_CONSECUTIVE_FAILURES:
+            except (TeacherError, requests.RequestException, OSError, ValueError) as exc:
+                used = getattr(teacher, "used_tokens", 0) - before
+                this_tokens += used
+                if no_verdict(cid, used, type(exc).__name__):
                     stopped = "failures"
                     break
                 continue
             used = getattr(teacher, "used_tokens", 0) - before
             this_tokens += used
             if verdict["ok"] is None:
-                failures += 1
-                consecutive += 1
-                if consecutive >= MAX_CONSECUTIVE_FAILURES:
+                if no_verdict(cid, used, verdict["reason"]):
                     stopped = "failures"
                     break
                 continue
