@@ -9,7 +9,6 @@ from episteme.harness.qa.answer import (
     Answer,
     Statement,
     background_findings,
-    check_answer,
     finalize,
     gap_findings,
     statement_findings,
@@ -182,14 +181,14 @@ def final_removed(a, store):
 GAP = "statement 1: not supported by the cited evidence (word overlap 0.38, needs 0.50)"
 
 
-def test_gap_quoting_an_earlier_retry_message_passes():
+def test_gap_quoting_a_retry_message_is_checker_text_since_13_4():
+    # Spec 13.3 item 3 let such a gap pass; 13.4 item 2 replaces that: a format problem.
     store = _store()
     a = Answer(statements=[], gaps=[GAP], status="no_supported_answer")
-    assert gap_findings(a, store, "q")  # no message: invented
     earlier = ['statement 1 ("x"): not supported (word overlap 0.38, needs 0.50); keep']
-    assert gap_findings(a, store, "q", earlier_messages=earlier) == []
-    assert check_answer(a, store, "q", 0.5, earlier_messages=earlier) == []
-    assert finalize(a, store, "q", 0.5, earlier_messages=earlier).gaps_removed == []
+    for kw in ({}, {"earlier_messages": earlier}):
+        (f,) = gap_findings(a, store, "q", **kw)
+        assert "checker text in gap" in f.problems[0]
     assert finalize(a, store, "q", 0.5).gaps_removed
 
 
@@ -281,7 +280,7 @@ def test_run_plan_check_gets_the_question():
     assert result.status == "no_supported_answer"
 
 
-def test_run_gap_may_quote_the_overlap_of_an_earlier_retry_message():
+def test_run_gap_quoting_the_overlap_of_a_retry_message_is_removed_as_checker_text():
     import re
 
     from . import test_run as tr
@@ -306,8 +305,16 @@ def test_run_gap_may_quote_the_overlap_of_an_earlier_retry_message():
         second,
     )
     result = tr._run(script, tr._settings(qa_answer_retries=1))
-    assert result.final.gaps_removed == []
-    assert any("word overlap" in g for g in result.final.model_gaps())
+    # Spec 13.4: the copy is removed as a format problem, and it is no invented value.
+    (removed,) = result.final.gaps_removed
+    assert removed["problems"] == [
+        "checker text in gap: drop the checker message; say in your own words what is missing"
+    ]
+    assert not any("word overlap" in g for g in result.final.model_gaps())
+    from episteme.harness.qa.score import score_question
+
+    entry = {"id": "x", "kind": "both", "question": "q", "expected_elements": ["HP:1"]}
+    assert score_question(entry, result)["invented"] == 0
 
 
 # -- fix wave: codes in background, store split, gap phrase, labels, MeSH case ------------
@@ -355,18 +362,6 @@ def test_code_in_background_is_an_invented_label_and_citation_is_not():
     assert "code in background" in INVENTED_LABELS
     assert set(problem_labels("code in background")) == {"code in background"}
     assert not set(problem_labels("citation in background")) & INVENTED_LABELS
-
-
-def test_gap_phrase_is_stripped_only_when_an_earlier_message_holds_it():
-    phrase = "(word overlap 0.38, needs 0.50)"
-    a = Answer(statements=[], gaps=[f"not supported {phrase}"], status="no_supported_answer")
-    held = [f'statement 1 ("x"): not supported by the cited evidence {phrase}; keep']
-    assert gap_findings(a, _store(), "q", earlier_messages=held) == []
-    assert gap_findings(a, _store(), "q")
-    other = ["statement 1: (word overlap 0.40, needs 0.50)"]
-    assert gap_findings(a, _store(), "q", earlier_messages=other)
-    bare = Answer(statements=[], gaps=["0.50 of cases"], status="no_supported_answer")
-    assert gap_findings(bare, _store(), "q", earlier_messages=held)
 
 
 def test_run_finalize_gets_the_earlier_messages_of_the_last_check(monkeypatch):

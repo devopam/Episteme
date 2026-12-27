@@ -19,6 +19,14 @@ value, no error). ``--judge`` sends the answers of ``model_only`` and ``no_answe
 questions to the teacher (a paid call; without the flag no call is made and those rows
 have no verdict). Exit 2 for ``--judge`` when the teacher settings are incomplete.
 
+``verify --rejudge RESULTS --out DIR`` reads a finished ``results.json`` and the trace of each
+row (no model call, no database), sends the final answer of each ``model_only`` and
+``no_answer_model`` row to the judge again with the current rules (a paid call), recomputes
+``invented`` from the final event of the trace (a row whose trace cannot be read keeps its
+stored values) and the judged scores, and writes a new ``results.json`` to ``DIR``. The input
+files stay as they are. Exit 2 without ``--out``, when ``DIR`` holds the input file, or when the
+teacher settings are incomplete.
+
 ``build-facts [--set PATH] [--out PATH] [--max-facts N]`` fills the required facts of the
 drug-fact questions from the database (read-only) and writes the set (default: in place).
 Exit 1 when a drug-fact question gets no fact.
@@ -74,8 +82,10 @@ from episteme.harness.qa.run import (
 from episteme.harness.qa.score import (
     JUDGED_KINDS,
     R2_KINDS,
+    count_invented,
     gate,
     gate_r2,
+    judged_scores,
     r2_set_problems,
     score_question,
 )
@@ -243,21 +253,21 @@ def _sheet_entry(entry: dict[str, Any], row: dict[str, Any], result: RunResult) 
     return "\n".join(lines)
 
 
-def _judge(
-    entry: dict[str, Any], result: RunResult, teacher: Any, err: TextIO, settings: Any
+def _judge_text(
+    entry: dict[str, Any], text: str | None, teacher: Any, err: TextIO, settings: Any
 ) -> dict[str, Any] | None:
-    """The judge result of a ``model_only`` or ``no_answer_model`` question, or None: no
-    ``--judge``, another kind, or a teacher failure (shown on ``err``; the row then has no
-    verdict and ``compare --rule r2`` does not keep it: keep=False, exit 1). A run with no
-    answer is not sent."""
+    """The judge result for the rendered answer ``text`` of a ``model_only`` or
+    ``no_answer_model`` question, or None: no teacher, another kind, or a teacher failure
+    (shown on ``err``; the row then has no verdict and ``compare --rule r2`` does not keep
+    it: keep=False, exit 1). ``text`` None (a run with no answer) is not sent."""
     if teacher is None or entry.get("kind") not in JUDGED_KINDS:
         return None
-    if result.final is None:
+    if text is None:
         return {"ok": False, "reason": "no answer"}
     try:
         return judge_answer(
             entry,
-            result.final.text,
+            text,
             teacher,
             max_tokens=settings.judge_max_tokens,
             temperature=settings.judge_temperature,
@@ -265,6 +275,124 @@ def _judge(
     except (TeacherError, BudgetExceeded, OSError) as exc:
         print(f"verify: judge of {entry.get('id')} failed: {type(exc).__name__}", file=err)
         return None
+
+
+def _judge(
+    entry: dict[str, Any], result: RunResult, teacher: Any, err: TextIO, settings: Any
+) -> dict[str, Any] | None:
+    """``_judge_text`` for the final answer of ``result``."""
+    text = result.final.text if result.final is not None else None
+    return _judge_text(entry, text, teacher, err, settings)
+
+
+def _rejudge_row(
+    row: dict[str, Any], teacher: Any, err: TextIO, settings: Any
+) -> tuple[dict[str, Any], bool]:
+    """``row`` with the judge result, ``invented`` and the judged scores recomputed from its
+    trace, and whether the trace was usable. A row whose trace cannot be read, or has no
+    question event, is returned as it is, marked ``rejudge`` ``kept: trace unreadable``."""
+    kind = row.get("kind")
+    try:
+        events = json.loads(Path(row["trace"]).read_text(encoding="utf-8"))["events"]
+        question = next(e["text"] for e in events if e.get("kind") == "question")
+    except (OSError, ValueError, KeyError, StopIteration, TypeError):
+        return {**row, "rejudge": "kept: trace unreadable"}, False
+    finals = [e for e in events if e.get("kind") == "final"]
+    final = finals[-1] if finals else None
+    new = dict(row)
+    if final is not None:
+        new["invented"] = count_invented(
+            final.get("removed") or [],
+            final.get("gaps_removed") or [],
+            final.get("background_removed") or [],
+            r2=kind in R2_KINDS,
+        )
+    new["rejudge"] = "recomputed" if final is not None else "kept: no final event"
+    if kind in JUDGED_KINDS:
+        entry = {"id": row.get("id"), "kind": kind, "question": question}
+        new["judge"] = _judge_text(
+            entry, final.get("text") if final is not None else None, teacher, err, settings
+        )
+        new.update(
+            judged_scores(
+                kind,
+                has_final=final is not None,
+                status=row.get("status"),
+                called_tools=bool(row.get("tools_used")),
+                invented=new["invented"],
+                gaps_honest=bool(row.get("gaps_honest")),
+                judge=new["judge"],
+            )
+        )
+    return new, True
+
+
+def _rejudge(
+    args: argparse.Namespace,
+    settings: Any,
+    *,
+    out: TextIO,
+    err: TextIO,
+    teacher_factory: Callable[[Any], Any],
+) -> int:
+    if not args.out:
+        print("verify: --rejudge needs --out DIR", file=err)
+        return _EXIT_REFUSED
+    source = Path(args.rejudge)
+    target = Path(args.out) / "results.json"
+    if target.exists() and target.resolve() == source.resolve():
+        print("verify: --out holds the input results file; use another directory", file=err)
+        return _EXIT_REFUSED
+    try:
+        old = json.loads(source.read_text(encoding="utf-8"))
+        old_rows = list(old["rows"])
+        old_repeat = old.get("repeat_rows")
+        old_summary = old.get("summary") or {}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"verify: cannot read the results {source}: {exc}", file=err)
+        return _EXIT_REFUSED
+    try:
+        teacher = teacher_factory(settings)
+    except TeacherError as exc:
+        print(f"verify: --rejudge needs the teacher settings: {exc}", file=err)
+        return _EXIT_REFUSED
+    kept = 0
+
+    def redo(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal kept
+        done = []
+        for row in rows:
+            new, usable = _rejudge_row(row, teacher, err, settings)
+            kept += 0 if usable else 1
+            done.append(new)
+            print(f"rejudge: {new.get('id')} {new.get('rejudge')}", file=out)
+        return done
+
+    rows = redo(old_rows)
+    repeat_rows = redo(old_repeat) if old_repeat else old_repeat
+    r2_set = any(r.get("kind") in R2_KINDS for r in rows)
+    repeat = bool(old_summary.get("repeat"))
+    results = {
+        "set": old.get("set"),
+        "run_date": old.get("run_date"),
+        "rejudged_from": str(source),
+        "rows": rows,
+        "repeat_rows": repeat_rows,
+        "summary": _summary_of(
+            rows,
+            int(old_summary.get("total_questions", len(rows))),
+            not old_summary.get("complete", True),
+            repeat,
+            bool(old_summary.get("finished", True)),
+        ),
+        "gate": (gate_r2 if r2_set else gate)(rows, repeat_rows if repeat else None),
+    }
+    Path(args.out).mkdir(parents=True, exist_ok=True)
+    _atomic_write(target, json.dumps(results, indent=2, ensure_ascii=False, default=str) + "\n")
+    g = results["gate"]
+    print(f"rejudge: {kept} row(s) kept as stored (no readable trace)", file=out)
+    print(f"rejudge: gate {g}; out={args.out}", file=out)
+    return _EXIT_OK if g["pass"] and results["summary"]["complete"] else _EXIT_NOT_ANSWERED
 
 
 def _verify(
@@ -561,6 +689,13 @@ def main(
     verify.add_argument(
         "--judge", action="store_true", help="judge model_only and no_answer_model (paid calls)"
     )
+    verify.add_argument(
+        "--rejudge",
+        metavar="RESULTS",
+        default=None,
+        help="judge the rows of a results.json again from their traces; needs --out; "
+        "no model, no database (paid judge calls)",
+    )
     facts = sub.add_parser("build-facts", help="freeze the required facts (read-only)")
     facts.add_argument("--set", default=str(DEFAULT_SET))
     facts.add_argument("--out", default=None, help="default: write the set in place")
@@ -586,6 +721,8 @@ def main(
         return _build_facts(args, resolved, db_factory=db_factory, today=run_date, out=out, err=err)
     if args.command == "tune-terms":
         return _tune_terms(args, resolved, db_factory=db_factory, out=out, err=err)
+    if args.command == "verify" and args.rejudge:
+        return _rejudge(args, resolved, out=out, err=err, teacher_factory=teacher_factory)
     if args.command == "verify":
         return _verify(
             args,

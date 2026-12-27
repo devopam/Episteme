@@ -657,14 +657,21 @@ def _missing_gaps(gaps: list[str], store: EvidenceStore) -> list[str]:
     return [n for n in store.gap_notes() if not gap_covered(n, gaps)]
 
 
-# The phrase that the checker itself puts into a retry message: the word overlap of a
-# statement and the overlap it needs (``_problems``). A gap may quote it. The other values
-# of a message (the excerpt, ``value <v>``, ``unknown id <v>``) come from the model.
-_CHECKER_PHRASE = re.compile(r"\(word overlap \d+\.\d+, needs \d+\.\d+\)")
+# Text that only the answer check writes into a retry message: the word overlap of a
+# statement and the overlap it needs (``_problems``), and an unstated value of a gap
+# (``gap_findings``). A gap that holds it copies the checker, not the tool results
+# (spec 13.4 item 2). This rule replaces the 13.3 exact-phrase rule.
+_CHECKER_TEXT = re.compile(
+    r"\(word overlap \d+(?:\.\d+)?, needs \d+(?:\.\d+)?\)|value \S+ is not stated by"
+)
+CHECKER_TEXT_IN_GAP = (
+    "checker text in gap: drop the checker message; say in your own words what is missing"
+)
 
 
-def _checker_phrases(messages: Sequence[str]) -> set[str]:
-    return {m.group(0) for msg in messages for m in _CHECKER_PHRASE.finditer(msg)}
+def has_checker_text(gap: str) -> bool:
+    """True when ``gap`` holds text that the answer check writes into a retry message."""
+    return bool(_CHECKER_TEXT.search(gap))
 
 
 def _gap_hay(store: EvidenceStore, question: str) -> str:
@@ -677,19 +684,18 @@ def _gap_hay(store: EvidenceStore, question: str) -> str:
 def gap_findings(
     answer: Answer, store: EvidenceStore, question: str, earlier_messages: Sequence[str] = ()
 ) -> list[StatementFinding]:
-    """The gaps of ``answer`` (1-based) with a number, date or id that no tool note, no
-    evidence of the store, not the question and no earlier retry message states."""
+    """The gaps of ``answer`` (1-based) with checker text (a format problem; its values are
+    not scanned) or with a number, date or id that no tool note, no evidence of the store
+    and not the question states. ``earlier_messages`` is not read since spec 13.4."""
     if not answer.gaps:
         return []
     hay = _gap_hay(store, question)
-    phrases = _checker_phrases(earlier_messages)
     out: list[StatementFinding] = []
     for i, gap in enumerate(answer.gaps, start=1):
-        # An exact phrase of an earlier retry message is the checker's own text: not scanned.
-        scanned = gap
-        for phrase in phrases:
-            scanned = scanned.replace(phrase, " ")
-        values = _unstated(scanned, hay)
+        if has_checker_text(gap):
+            out.append(StatementFinding(i, [CHECKER_TEXT_IN_GAP]))
+            continue
+        values = _unstated(gap, hay)
         if values:
             out.append(
                 StatementFinding(

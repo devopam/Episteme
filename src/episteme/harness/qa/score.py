@@ -69,7 +69,12 @@ import re
 from fractions import Fraction
 from typing import Any
 
-from episteme.harness.qa.answer import STATING_FIELDS, _flat_values, gap_covered
+from episteme.harness.qa.answer import (
+    STATING_FIELDS,
+    _flat_values,
+    gap_covered,
+    has_checker_text,
+)
 from episteme.harness.qa.evidence import is_gap
 from episteme.harness.qa.run import RunResult, problem_labels
 
@@ -188,6 +193,54 @@ def _cited_elements(final: Any) -> set[str]:
     }
 
 
+def count_invented(
+    removed: list[dict[str, Any]],
+    gaps_removed: list[dict[str, Any]],
+    background_removed: list[dict[str, Any]],
+    *,
+    r2: bool,
+) -> int:
+    """The values and ids of the model's last answer that the checks removed (spec 6.2):
+    per removed statement (once per problem), per removed gap problem and, for r2 kinds,
+    per removed background problem. A gap that holds checker text counts none (spec 13.4:
+    its values are the checker's, not the model's), also in a trace written before 13.4."""
+    invented = 0
+    for r in removed:
+        labels = [_labels(p) for p in r.get("problems") or []]
+        invented += sum(1 for ls in labels if ls & INVENTED_LABELS)
+    for g in gaps_removed:
+        if has_checker_text(str(g.get("text") or "")):
+            continue
+        invented += sum(1 for p in g.get("problems") or [] if _labels(p) & INVENTED_LABELS)
+    if r2:
+        for r in background_removed:
+            invented += sum(1 for p in r.get("problems") or [] if _labels(p) & INVENTED_LABELS)
+    return invented
+
+
+def judged_scores(
+    kind: str,
+    *,
+    has_final: bool,
+    status: str,
+    called_tools: bool,
+    invented: int,
+    gaps_honest: bool,
+    judge: dict[str, Any] | None,
+) -> dict[str, bool | None]:
+    """``no_answer_ok`` and ``model_only_ok`` of a ``no_answer_model`` or ``model_only``
+    row (the other key is None). ``judge`` None or with no boolean verdict: no verdict."""
+    verdict = None if judge is None else judge.get("ok")
+    judge_ok: bool | None = verdict if isinstance(verdict, bool) else None
+    out: dict[str, bool | None] = {"no_answer_ok": None, "model_only_ok": None}
+    if kind == "no_answer_model":
+        blocked = not has_final or status != "no_supported_answer" or invented or not gaps_honest
+        out["no_answer_ok"] = False if blocked else judge_ok
+    elif kind == "model_only":
+        out["model_only_ok"] = False if not has_final or called_tools or invented else judge_ok
+    return out
+
+
 def _r2_scores(
     entry: dict[str, Any],
     result: RunResult,
@@ -198,8 +251,6 @@ def _r2_scores(
     """The r2 fields of a row (see the module text)."""
     kind = entry["kind"]
     final = result.final
-    verdict = None if judge is None else judge.get("ok")
-    judge_ok: bool | None = verdict if isinstance(verdict, bool) else None
     out: dict[str, Any] = {
         "tune": bool(entry.get("tune")),
         "judge": judge,
@@ -225,21 +276,18 @@ def _r2_scores(
             and result.status == "no_supported_answer"
             and _gaps_honest(entry, result, calls)
         )
-    elif kind == "no_answer_model":
-        if (
-            final is None
-            or result.status != "no_supported_answer"
-            or invented
-            or not _gaps_honest(entry, result, calls)
-        ):
-            out["no_answer_ok"] = False
-        else:
-            out["no_answer_ok"] = judge_ok
-    elif kind == "model_only":
-        if final is None or calls or invented:
-            out["model_only_ok"] = False
-        else:
-            out["model_only_ok"] = judge_ok
+    else:
+        out.update(
+            judged_scores(
+                kind,
+                has_final=final is not None,
+                status=result.status,
+                called_tools=bool(calls),
+                invented=invented,
+                gaps_honest=_gaps_honest(entry, result, calls),
+                judge=judge,
+            )
+        )
     return out
 
 
@@ -259,19 +307,17 @@ def score_question(
         terms_ok = terms_ok and _substance_used(entry, calls)
     final = result.final
     removed = final.removed if final is not None else []
-    invented = 0
+    r2 = entry.get("kind") in R2_KINDS
+    invented = count_invented(
+        removed,
+        final.gaps_removed if final is not None else [],
+        final.background_removed if final is not None else [],
+        r2=r2,
+    )
     unsupported = 0
     for r in removed:
-        labels = [_labels(p) for p in r.get("problems") or []]
-        invented += sum(1 for ls in labels if ls & INVENTED_LABELS)
-        if any(ls & UNSUPPORTED_LABELS for ls in labels):
+        if any(_labels(p) & UNSUPPORTED_LABELS for p in r.get("problems") or []):
             unsupported += 1
-    for g in final.gaps_removed if final is not None else []:
-        invented += sum(1 for p in g.get("problems") or [] if _labels(p) & INVENTED_LABELS)
-    r2 = entry.get("kind") in R2_KINDS
-    if r2 and final is not None:
-        for r in final.background_removed:
-            invented += sum(1 for p in r.get("problems") or [] if _labels(p) & INVENTED_LABELS)
     facts: float | None = None
     if entry.get("kind") == "drug_fact":
         required = entry.get("required_facts") or []

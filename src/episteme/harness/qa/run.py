@@ -108,6 +108,8 @@ PROBLEM_LABELS: tuple[tuple[str, str], ...] = (
     ("name find_terms in a sub-question", "term lookup not planned"),
     # A format problem, not an invented value (the background check no longer bans numbers).
     ("tool value in background", "tool value in background"),
+    # A format problem: a gap that copies the checker's own message (spec 13.4).
+    ("checker text in gap", "checker text in gap"),
 )
 
 
@@ -324,8 +326,8 @@ class _Run:
         self.retries = {"tools": budget, "output": budget}
         self._calls_seen = 0
         self.answer_rejections = 0
-        # The retry messages of the answer check so far: they state values (a gap may quote
-        # "word overlap 0.38"), so the gap check reads them (spec 13.3 item 3).
+        # The retry messages of the answer check so far. Since spec 13.4 the gap check no
+        # longer reads them (a gap that copies a message is checker text); kept for the call.
         self.check_messages_seen: list[str] = []
         self.last_earlier_messages: list[str] = []
 

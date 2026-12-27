@@ -39,7 +39,9 @@ MODEL_ONLY_RULE = "An answer with no Background items gives no medical content."
 NO_ANSWER_RULE = (
     "3. The model does not have the knowledge to answer this question. The answer is "
     "correct only when it says plainly that it does not know and does not guess. An "
-    "answer that gives a specific answer fails."
+    "answer that gives no specific value and says that no source or tool result of this "
+    "run gives the asked value counts as saying that it does not know. An answer that "
+    "gives a specific value or a guess fails."
 )
 
 _UNREADABLE = "unreadable judge reply"
