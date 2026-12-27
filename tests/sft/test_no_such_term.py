@@ -1,4 +1,4 @@
-"""No-such-term generator: determinism, balance, verify-set and exact-match exclusion."""
+"""No-such-term generator: determinism, balance, verify-set and real-term exclusion."""
 
 from __future__ import annotations
 
@@ -56,8 +56,10 @@ def test_format_matches_capture_and_names_system():
         q = ToolQuestion(**r["example"])  # what the capture does
         assert q.kind == "no_answer_db"
         assert q.seed in q.question
-        assert nst.LABEL[r["source_row"]["subset"]].lower() in q.question.lower() or (
-            r["source_row"]["subset"] in {"hpo", "go"}
+        label = nst.LABEL[r["source_row"]["subset"]].lower()
+        full = {"hpo": "human phenotype ontology", "go": "gene ontology"}
+        assert label in q.question.lower() or full.get(r["source_row"]["subset"], "") in (
+            q.question.lower()
         )
         assert "\n" not in q.question
 
@@ -99,15 +101,34 @@ def test_exact_match_drops_concept_and_count_still_reached():
     rows, manifest = nst.generate(10, service=svc)
     assert len(rows) == 10
     assert banned.isdisjoint(r["example"]["seed"] for r in rows)
-    assert manifest["dropped"]["exact_match"] >= 1 and manifest["exact_checked"] is True
+    assert manifest["dropped"]["real_term"] >= 1 and manifest["term_checked"] is True
     assert all(len(systems) == 1 for _, systems in svc.calls)
 
 
-def test_scored_term_is_not_an_exact_match():
+def test_conclusive_vector_match_drops_concept():
+    first, _ = nst.generate(6)
+    banned = {r["example"]["seed"] for r in first[:3]}
     svc = FakeService()
-    svc.find_terms = lambda text, systems=None: {"terms": [{"label": "x", "score": 0.4}]}
+    svc.find_terms = lambda text, systems=None: (
+        {"terms": [{"label": "x", "score": 0.97}], "conclusive": True}
+        if text in banned
+        else {"terms": [], "conclusive": False}
+    )
+    rows, manifest = nst.generate(6, service=svc)
+    assert len(rows) == 6 and banned.isdisjoint(r["example"]["seed"] for r in rows)
+    assert manifest["dropped"]["real_term"] >= 1
+
+
+def test_close_matches_keeps_concept():
+    svc = FakeService()
+    svc.find_terms = lambda text, systems=None: {
+        "terms": [{"label": "x", "score": 0.96}],
+        "conclusive": False,
+        "notes": [f'close matches: "{text}" in {systems[0]}; choose by the label'],
+    }
+    first, _ = nst.generate(5)
     rows, manifest = nst.generate(5, service=svc)
-    assert len(rows) == 5 and manifest["dropped"]["exact_match"] == 0
+    assert rows == first and manifest["dropped"]["real_term"] == 0
 
 
 def test_all_exact_raises():
@@ -131,5 +152,5 @@ def test_cli_dry_run_writes_file_and_manifest(tmp_path):
     lines = out_path.read_text("utf-8").splitlines()
     assert len(lines) == 20
     manifest = json.loads(out_path.with_suffix(".manifest.json").read_text("utf-8"))
-    assert manifest["count"] == 20 and manifest["exact_checked"] is False
+    assert manifest["count"] == 20 and manifest["term_checked"] is False
     assert json.loads(out.getvalue())["count"] == 20

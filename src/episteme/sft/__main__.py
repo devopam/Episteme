@@ -9,8 +9,8 @@ call.
 (a paid call) and drop the ones that fail; ``--count`` only counts and estimates.
 
 ``no-such-term`` (round 3 step 2, spec 5.4): write ``no_answer_db`` questions on made-up
-concepts, no model call. Without ``--dry`` each concept is checked for an exact match through
-``QuestionService.find_terms`` (database, reader role); an exact hit drops the concept.
+concepts, no model call. Without ``--dry`` each concept is checked through
+``QuestionService.find_terms`` (database, reader role); an exact or conclusive result drops it.
 """
 
 from __future__ import annotations
@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None, out: Any = None, err: Any = None) -> int
     n.add_argument("--out", required=True, help="output JSONL (the manifest goes next to it)")
     n.add_argument("--count", type=int, default=no_such_term.DEFAULT_COUNT)
     n.add_argument("--seed", type=int, default=no_such_term.DEFAULT_SEED)
-    n.add_argument("--dry", action="store_true", help="skip the exact-match check (no database)")
+    n.add_argument("--dry", action="store_true", help="skip the find_terms check (no database)")
     args = parser.parse_args(argv)
     if args.cmd == "no-such-term":
         return _no_such_term(args, out, err)

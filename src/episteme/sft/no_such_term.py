@@ -8,7 +8,9 @@ round 2 ``tool_question/examples.jsonl``; the capture (``capture_trajectories``)
 
 A concept is kept when
 - it does not touch the verification sets (``too_close`` and a check of the question text), and
-- ``QuestionService.find_terms`` finds no exact match for it in its system (run time only;
+- ``QuestionService.find_terms`` is not conclusive for it in its system (no exact and no
+  conclusive vector match)
+  (a ``close matches:`` result keeps the concept; run time only;
   ``service=None`` skips this check, a dry run).
 """
 
@@ -156,9 +158,11 @@ def _touches_verification(text: str, question: ToolQuestion, verification: list[
     )
 
 
-def _has_exact_match(service: Any, text: str, system: str) -> bool:
+def _is_real_term(service: Any, text: str, system: str) -> bool:
     result = service.find_terms(text, [system])
-    return any(t.get("score") is None for t in result.get("terms") or [])
+    return bool(result.get("conclusive")) or any(
+        t.get("score") is None for t in result.get("terms") or []
+    )
 
 
 def generate(
@@ -177,7 +181,7 @@ def generate(
     rows: list[dict] = []
     seen_text: set[str] = set()
     seen_q: set[str] = set()
-    dropped = {"verification": 0, "exact_match": 0, "duplicate": 0}
+    dropped = {"verification": 0, "real_term": 0, "duplicate": 0}
     for system, quota in shares(count).items():
         rng = random.Random(f"{seed}:{system}")
         made = attempts = 0
@@ -195,8 +199,8 @@ def generate(
             if _touches_verification(text, question, verification):
                 dropped["verification"] += 1
                 continue
-            if service is not None and _has_exact_match(service, text, system):
-                dropped["exact_match"] += 1
+            if service is not None and _is_real_term(service, text, system):
+                dropped["real_term"] += 1
                 continue
             seen_text.add(key)
             seen_q.add(question.question)
@@ -226,7 +230,7 @@ def generate(
         "seed": seed,
         "per_system": shares(count),
         "dropped": dropped,
-        "exact_checked": service is not None,
+        "term_checked": service is not None,
         "verification_entries": len(verification),
     }
     return rows, manifest
