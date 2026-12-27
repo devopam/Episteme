@@ -50,6 +50,7 @@ GAP_PREFIXES: tuple[str, ...] = (
     "tool error:",
     "period not given;",
     "a statement was removed:",
+    "no conclusive match",
 )
 
 EvidenceKind = Literal["passage", "article", "claim", "term", "entity"]

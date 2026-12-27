@@ -79,8 +79,8 @@ Episteme uses a **bimodal** data strategy:
 |--------|---------------------|----------------|--------|------------------|
 | **UniProtKB Swiss-Prot** | Curated protein function, names, annotation narrative | UniProt license — generally open with attribution | `ftp.uniprot.org` | **Wired** as `uniprot` (download, serialize, load) — see docs/12 |
 | **UniProtKB TrEMBL** (selective) | Broader sequences/annotation | Same family; prefer reference proteomes post-2026 reshaping | FTP | Later / selective |
-| **Gene Ontology** (annotations + definitions) | Function vocabulary in text form | CC BY 4.0 (GO) | geneontology.org | Candidate |
-| **Reactome** (pathway summaries) | Pathway biology language | CC0 / open (confirm current) | reactome.org | Candidate |
+| **Gene Ontology** (annotations + definitions) | Function vocabulary in text form | CC BY 4.0 (GO) | geneontology.org | Text rows wired as `ontologies`; term search (round 2) in `episteme.onto_term` (`find_terms`; docs/10 section 6.6) |
+| **Reactome** (pathway summaries) | Pathway biology language | CC0 (`commercial`) | reactome.org | Wired as `reactome`; term search (round 2) in `episteme.onto_term` (`find_terms`; docs/10 section 6.6) |
 | **Open Targets** (text fields) | Target–disease evidence narratives | Open / EMBL-EBI terms | Platform download | Candidate |
 | **GUIDE TO PHARMACOLOGY (IUPHAR/BPS)** | Receptor/drug class expert summaries | Check database terms | Keep as Stream 1 or 2 per license | Candidate |
 
@@ -151,8 +151,8 @@ Notes:
 | **MeSH** | Subject headings | NLM terms | Align with PubMed extract |
 | **RxNorm** | Drug names / normal forms | **UMLS license** required | Stream 2 if license held |
 | **LOINC** | Lab/observation codes | LOINC licence: lookup only, notice kept, Group 1 names unchanged (section 2.3.1) | Wired as `refmeta`; fetched through the LOINC Download API (`LOINC_USERNAME`, `LOINC_SECRET_KEY`) |
-| **HPO** | Phenotype terms | Open | Stream 2 / KG |
-| **MONDO** | Disease ontology | Open | Stream 2 / KG |
+| **HPO** | Phenotype terms | Open; the loader records `unknown` (`open_metadata`). HPO terms of use ask for attribution and no changes to the ontology: **flagged for the release review** | Term search (round 2): labels and synonyms in `episteme.onto_term` with MedCPT vectors; `find_terms`. Docs/10 section 6.6 |
+| **MONDO** | Disease ontology | CC BY (`commercial`) | Term search (round 2), as HPO. Docs/10 section 6.6 |
 | **ICD-10 / ICD-11** | Diagnosis coding | **WHO license terms** — not “public domain dump” everywhere | Stream 2 only with rights |
 | **ATC** (WHO) | Anat. therapeutic chemical class | WHO terms | Stream 2 with rights |
 | **ORDO / rare disease** | Rare disease ontology | Check | Candidate |

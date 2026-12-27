@@ -14,7 +14,19 @@ from collections import Counter
 from episteme.harness.check import check_answer
 from episteme.harness.loop import TOOLS
 from episteme.harness.pbrer import gate, section_headings
-from episteme.harness.qa.answer import _DESCRIPTOR_UI, _TEXT_ID, _TEXT_PMC
+from episteme.harness.qa.answer import (
+    _DECIMAL,
+    _DESCRIPTOR_UI,
+    _TEXT_ID,
+    _TEXT_PMC,
+    _VALUE_CODE,
+    _VALUE_COUNT,
+    _VALUE_DATE,
+    _VALUE_FREQUENCY,
+    _VALUE_UNIT,
+    _VALUE_YEAR,
+    mask_name_tokens,
+)
 from episteme.reference.claims import LookupResult
 from episteme.reference.rules import REGIONS, Finding
 from episteme.sft.examples import (
@@ -169,8 +181,10 @@ def check_exact_values(example: Example) -> list[str]:
 
 
 def check_background(example: Background) -> list[str]:
-    """Background items carry no sourced value: no digit at all, no double quote (straight
-    or curly), no id-like token (the patterns of ``episteme.harness.qa.answer``). Each item
+    """Background items carry no exact value: no dose, count, rate, date, year, code or
+    decimal (the ``_VALUE_*`` and ``_DECIMAL`` patterns of ``episteme.harness.qa.answer``),
+    no double quote (straight or curly), no id-like token. A name that holds a digit (IL-18,
+    CYP3A4, type 2 diabetes) is allowed. Each item
     is non-empty and at most ``BACKGROUND_MAX_CHARS`` characters; there are 1 to
     ``BACKGROUND_MAX_ITEMS`` items."""
     items = example.background
@@ -183,8 +197,12 @@ def check_background(example: Background) -> list[str]:
             continue
         if len(item) > BACKGROUND_MAX_CHARS:
             problems.append(f"background {n} is over {BACKGROUND_MAX_CHARS} characters")
-        if any(c.isdigit() for c in item):
-            problems.append(f"background {n} holds a digit")
+        masked = mask_name_tokens(item)
+        if any(p.search(masked) for p in (_VALUE_COUNT, _DECIMAL)) or any(
+            p.search(item)
+            for p in (_VALUE_CODE, _VALUE_UNIT, _VALUE_FREQUENCY, _VALUE_YEAR, _VALUE_DATE)
+        ):
+            problems.append(f"background {n} holds a value")
         if any(q in item for q in _DOUBLE_QUOTES):
             problems.append(f"background {n} holds a double quote")
         if _TEXT_ID.search(item) or _TEXT_PMC.search(item) or _DESCRIPTOR_UI.search(item):

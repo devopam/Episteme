@@ -2,8 +2,9 @@
 
 The first model step returns a ``Plan``: sub-questions, each with a kind and the tools it
 needs. ``check_plan`` rejects a plan that names a tool outside the allowed set, has too
-many sub-questions or names too many tools (hops). The run gives its messages to the
-model as a retry.
+many sub-questions or names too many tools (hops). A ``model_only`` sub-question names no
+tools, alone or next to lookups (round 2: the plan prompt asks for one when a source is not
+covered). Every other kind needs tools. The run gives its messages to the model as a retry.
 """
 
 from __future__ import annotations
@@ -12,13 +13,16 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-SubQuestionKind = Literal["literature", "drug_fact", "label_change", "trial", "safety"]
+SubQuestionKind = Literal[
+    "literature", "drug_fact", "label_change", "trial", "safety", "ontology", "model_only"
+]
 
 # The tool names the model may plan and call: the public methods of ``QATools``, in the
 # order the class defines them. An explicit list: a new public method of ``QATools`` is
 # not a tool until it is named here (the tests check both sides).
 ALLOWED_TOOLS: tuple[str, ...] = (
     "translate_question",
+    "find_terms",
     "search_passages",
     "literature_by_terms",
     "literature_by_substance",
@@ -56,7 +60,10 @@ def check_plan(plan: Plan, allowed: set[str], max_sub: int, max_hops: int) -> li
     for i, sub in enumerate(plan.subquestions, start=1):
         if not sub.text.strip():
             problems.append(f"sub-question {i}: write its text")
-        if not sub.tools:
+        if sub.kind == "model_only" and sub.tools:
+            problems.append(f"sub-question {i}: model_only needs no tools")
+        elif not sub.tools and sub.kind != "model_only":
+            # A model_only sub-question needs no tools, alone or next to lookups.
             problems.append(f"sub-question {i}: name the tools it needs")
         unknown = [t for t in sub.tools if t not in allowed]
         if unknown:

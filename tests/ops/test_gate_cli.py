@@ -363,8 +363,14 @@ class _MarkerCur:
 
     def execute(self, sql, params=None):
         if "prosrc" in sql:
-            text, signature = params
+            schema, name, types, text = params
+            signature = f"{schema}.{name}({', '.join(types)})"
             self._ans = f"function_body:{signature}:{text}" in self.present
+            return
+        if "pg_proc" in sql:
+            schema, name, types = params
+            signature = f"{schema}.{name}({', '.join(types)})"
+            self._ans = f"function:{signature}" in self.present
             return
         kind = (
             "table"
@@ -373,8 +379,6 @@ class _MarkerCur:
             if "columns" in sql
             else "virtual"
             if "attgenerated = 'v'" in sql
-            else "function"
-            if "to_regprocedure" in sql
             else "index"
         )
         self._ans = f"{kind}:{'.'.join(params)}" in self.present
@@ -447,26 +451,47 @@ def test_function_marker_checks_pg_proc():
     assert gate_migrations.missing_markers(conn, ["0016_api_perf.sql"]) == {}
 
 
-def test_function_marker_query():
-    """The function marker resolves the exact signature with to_regprocedure, so an
-    overload with other argument types does not satisfy it."""
-    seen = []
+class _Rec:
+    def __init__(self, answer=True):
+        self.seen = []
+        self.answer = answer
 
-    class _Cur:
-        def execute(self, sql, params=None):
-            seen.append((sql, params))
+    def execute(self, sql, params=None):
+        self.seen.append((sql, params))
 
-        def fetchone(self):
-            return (True,)
+    def fetchone(self):
+        return (self.answer,)
 
-    assert gate_migrations._present(
-        _Cur(), "function:episteme_api_internal.year_windows(int, int, int, int)"
-    )
-    sql, params = seen[0]
-    assert "to_regprocedure" in sql
-    assert params == ("episteme_api_internal.year_windows(int, int, int, int)",)
+
+def test_function_marker_does_not_use_to_regprocedure():
+    """The app role has no USAGE on episteme_api: the lookup reads the catalogs only."""
+    cur = _Rec()
+    assert gate_migrations._present(cur, "function:episteme_api.search_passages(text[], boolean)")
+    sql, params = cur.seen[0]
+    assert "regprocedure" not in sql.lower()
+    assert "pg_catalog.pg_proc" in sql and "pg_catalog.pg_namespace" in sql
+    assert "proargtypes" in sql and "to_regtype" in sql
+    assert params == ("episteme_api", "search_passages", ["text[]", "boolean"])
     with pytest.raises(ValueError):
-        gate_migrations._present(_Cur(), "function:episteme_api_internal.year_windows")
+        gate_migrations._present(_Rec(), "function:episteme_api_internal.year_windows")
+
+
+def test_function_marker_splits_types_with_and_without_spaces():
+    cur = _Rec()
+    gate_migrations._present(
+        cur, "function:episteme_api.find_terms(text,public.halfvec,text,text[],integer)"
+    )
+    assert cur.seen[0][1] == (
+        "episteme_api",
+        "find_terms",
+        ["text", "public.halfvec", "text", "text[]", "integer"],
+    )
+    cur = _Rec()
+    gate_migrations._present(cur, "function:s.f(text, timestamp with time zone, numeric(10,2))")
+    assert cur.seen[0][1] == ("s", "f", ["text", "timestamp with time zone", "numeric(10,2)"])
+    cur = _Rec()
+    gate_migrations._present(cur, "function:s.f()")
+    assert cur.seen[0][1] == ("s", "f", [])
 
 
 _PC = (
@@ -492,30 +517,27 @@ def test_function_body_marker_tells_0022_from_0021():
     assert gate_migrations.missing_markers(conn, names) == {}
 
 
-def test_function_body_marker_query():
-    """The signature (up to its closing parenthesis) goes to to_regprocedure, the text
-    after it to strpos on pg_proc.prosrc; a missing function counts as missing."""
-    seen = []
-
-    class _Cur:
-        def execute(self, sql, params=None):
-            seen.append((sql, params))
-
-        def fetchone(self):
-            return (False,)
-
-    assert not gate_migrations._present(_Cur(), f"function_body:{_PC}:OFFSET 0) s")
-    sql, params = seen[0]
-    assert "pg_catalog.to_regprocedure" in sql and "p.prosrc" in sql
-    assert "coalesce(" in sql
-    assert params == ("OFFSET 0) s", _PC)
+def test_function_body_marker_reads_prosrc_from_catalog_row():
+    """The signature resolves through the catalogs, the text after it goes to strpos on
+    pg_proc.prosrc of the same row; a missing function counts as missing."""
+    cur = _Rec(False)
+    assert not gate_migrations._present(cur, f"function_body:{_PC}:OFFSET 0) s")
+    sql, params = cur.seen[0]
+    assert "regprocedure" not in sql.lower()
+    assert "strpos(p.prosrc" in sql and "pg_catalog.pg_proc" in sql
+    assert params == (
+        "episteme_api_internal",
+        "passage_candidates",
+        ["text", "text[]", "tsquery[]", "jsonb", "integer", "timestamp with time zone"],
+        "OFFSET 0) s",
+    )
     for bad in (
         "function_body:episteme_api_internal.passage_candidates",
         f"function_body:{_PC}",
         f"function_body:{_PC}:",
     ):
         with pytest.raises(ValueError):
-            gate_migrations._present(_Cur(), bad)
+            gate_migrations._present(_Rec(), bad)
 
 
 @pytest.mark.pg

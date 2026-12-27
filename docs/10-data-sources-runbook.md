@@ -117,6 +117,7 @@ Values are never shown in this document. Put them in `.env` (gitignored) or the 
 | `EPISTEME_API_READER_STATEMENT_TIMEOUT_S`, `EPISTEME_API_LIMIT_<FAMILY>`, `EPISTEME_FTS_LOCK_TIMEOUT_S` | Optional tunables of the SQL lookup API (section 5.19): the reader's `statement_timeout` (default 30 s, 0 = none), the row cap per function family (`<default>,<max>`), and the lock timeout of a full-text index build (default 0 = none). `api_settings sync` copies the first two into the database. |
 | `EPISTEME_QUESTION_LOG_DIR` | Optional. Directory of the search log of the `question_mcp` server (section 5.20.4). Default `<data root>/_question_log`. |
 | `EPISTEME_MEDCPT_THREADS`, `EPISTEME_MEDCPT_BATCH` | Optional tunables of the MedCPT encoders (section 5.20.3): torch threads (default 4) and texts per encoder batch (default 32). |
+| `EPISTEME_ONTO_EMBED_BATCH` | Optional: ontology elements per transaction of `embed_terms` (default 32); `--batch` overrides it for one run. |
 | `EPISTEME_PASSAGE_MIN_WORDS`, `EPISTEME_PASSAGE_MAX_WORDS`, `EPISTEME_RERANK_MAX`, `EPISTEME_RERANK_MAX_TOKENS`, `EPISTEME_RERANK_QUESTION_MAX_TOKENS`, `EPISTEME_RERANK_BUDGET_MS`, `EPISTEME_TABLE_PASSAGE_WEIGHT`, `EPISTEME_BM25_MAINTENANCE_WORK_MEM` | Optional tunables of the passage search (section 5.21.8): words per passage (20, 300), the BM25 candidates that the cross-encoder scores for each tier (10), the pair length in tokens (256), the question side of a pair (64), the re-rank budget (8000 ms), the weight of raw table passages (0.5), and the memory of a BM25 build (default `1GB`). |
 | `EPISTEME_HARNESS_MODEL`, `EPISTEME_QA_MAX_DESCRIPTORS`, `EPISTEME_QA_MIN_ARTICLES`, `EPISTEME_QA_TOOL_RESULT_CHARS`, `EPISTEME_QA_TOOL_TEXT_FLOOR_CHARS`, `EPISTEME_QA_MAX_REQUESTS`, `EPISTEME_QA_QUESTION_TIME_S`, `EPISTEME_QA_MAX_SUBQUESTIONS`, `EPISTEME_QA_MAX_HOPS`, `EPISTEME_QA_ANSWER_RETRIES`, `EPISTEME_QA_SUPPORT_MIN_OVERLAP`, `EPISTEME_QA_TRACE_DIR` | Optional tunables of the question-answering harness (section 5.23.2): model name (default `qwen3-4b`), descriptor cap, article minimum, tool result size, text floor of a capped result, request limit, wall clock, sub-question cap, hop cap, answer retries, support overlap and trace folder. |
 | `EPISTEME_QA_HMAC_KEY` | Secret key (at least 32 characters) of `python -m episteme.harness.qa ask` (section 5.23.5). No default: `ask` refuses without it. |
@@ -218,6 +219,7 @@ Migrations live in `src/episteme/data/db/migrations/`. `scripts/data/db/migrate_
 | `0021_passages_articles_first.sql` | Passage search, articles first: seeds the limit family `candidate_articles` (500, 5000); the helper `episteme_api_internal.passage_candidates` (the qualifying articles of one tier: MeSH route or text route for each descriptor, AND across descriptors, newest first, capped; PubMed in year bands); a new body of `episteme_api.search_passages` (it scores only the passages and abstracts of those articles; each row gains `basis`). `bm25_chunks` and the `passage_scan` family stay, unused by `search_passages` | Needs 0019 and `pg_textsearch`. Idempotent, one transaction. Light. Apply it alone, like 0019, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.21.10). The text indexes are operator steps: `article_body_pmc_fts_idx`, `article_body_pubmed_fts_idx` and `article_body_pubmed_year_idx` (section 5.21.10). Do not apply it while another heavy job runs |
 | `0022_passages_probe_fence.sql` | Passage search, probe fence: a new body of `episteme_api_internal.passage_candidates`. Each text-route probe of a further descriptor reads the candidate rows by primary key in a subquery fenced with `OFFSET 0`, then tests the query. The probe runs in chunks of `probe_chunk` ids, with a deadline check before each chunk. Seeds the limit family `probe_chunk` (2000, 20000). The result does not change | Needs 0021 (the file stops with `0022 needs 0021` otherwise). Idempotent, one transaction. Light. Apply it alone after 0021, as `episteme_sys_admin`, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.21.10) |
 | `0023_passage_time_budget.sql` | Passage search, relaxed go-live gate (owner decision 2026-12-02): a new body of `episteme_api.search_passages`. The deadline comes from the new limit family `passage_time_budget_ms` (45000, 45000) in place of `time_budget_ms`. `provenance.settings` gains `passage_time_budget_ms`; `time_budget_ms` there holds the same value. The other lookups keep `time_budget_ms` (20 s). The result does not change | Needs 0022 (the file stops with `0023 needs 0022` otherwise). Idempotent, one transaction. Light. Apply it alone after 0022, as `episteme_sys_admin`, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (section 5.21.10) |
+| `0024_ontology_terms.sql` | Ontology term search (SFT round 2): tables `episteme.onto_term` (one row per label or synonym of MONDO, HPO, GO and Reactome elements) and `episteme.onto_term_vec` (MedCPT vectors, `halfvec(768)`, HNSW); the function `episteme_api.find_terms` (exact match first, then the nearest vectors; no conclusive match under the thresholds); seeds the limit family `terms` (10, 50). The tables and the function are not in `schema.sql` (they need pgvector). The owner SELECT grants are in `grants/0015_api_tables.sql` | Needs 0018 and the vector extension. Idempotent, one transaction. Light. Apply it alone, as `episteme_sys_admin`, to `episteme_test`, then to `episteme`; then the roles file and `api_settings sync` (30 limits). Then load and embed the terms (section 6.6 steps 2 and 3) |
 
 Because `migrate_database.sh` dies at 0001 and never reaches 0002 to 0018, apply those seventeen directly (0004 with no load running, see the table). Apply 0019 alone, after pg_textsearch is installed (section 5.21). Apply 0020 alone (section 5.22), 0021 alone after it, 0022 alone after 0021 and 0023 alone after 0022 (section 5.21.10). All are idempotent (safe to re-run); applied this way they are **not tracked** in `episteme._migrations` (see the header of each file and docs/08 section 9). Use `episteme_sys_admin`, never `episteme_app`:
 
@@ -2069,7 +2071,7 @@ assemble(paths, Path("D:/episteme/sft_r1/round"), targets=DEFAULT_TARGETS, seed=
 
 Read `round/manifest.json`: the counts per kind and split, and the `shortfall` of each kind.
 
-**7. Push the data repository.** Build the rehearsal data first: a small slice (for example 2,000,000 words) into `D:/episteme/sft_r1_rehearsal`, and `assemble` of the same converted files with small targets (for example 50 per kind and 20 for `tool_use`, so the train split holds a `tool_use` record) into `D:/episteme/sft_r1_rehearsal/round`. Then write the two model cards into the round folder: `D:/episteme/sft_r1/card-4b.json` and `D:/episteme/sft_r1/card-1.7b.json`, each with `slice_manifest_hash` (the `config_hash` of the slice manifest), `licence_classes` and `scores: {}`. The upload puts them in `data/sft_r1/` on the pod, where step 9 reads them; the scores come after step 13. Then upload. Never upload `requests.jsonl` (the paid-request ledgers stay on the laptop as the audit record), `.env` or a key.
+**7. Push the data repository.** Build the rehearsal data first: a small slice (for example 2,000,000 words) into `D:/episteme/sft_r1_rehearsal`, and `assemble` of the same converted files with small targets (for example 50 per kind and 20 for `tool_use`, so the train split holds a `tool_use` record) into `D:/episteme/sft_r1_rehearsal/round`. Then write the two model cards into the round folder: `D:/episteme/sft_r1/card-4b.json` and `D:/episteme/sft_r1/card-1.7b.json`, each with `round` (for example `"r1"`), `data_repo` (for example `"episteme-sft-r1-data"`), `slice_manifest_hash` (the `config_hash` of the slice manifest), `licence_classes` and `scores: {}`. `export` refuses a card without `round` and `data_repo`: a missing key fails after SFT in the pod chain. The upload puts them in `data/sft_r1/` on the pod, where step 9 reads them; the scores come after step 13. Then upload. Never upload `requests.jsonl` (the paid-request ledgers stay on the laptop as the audit record), `.env` or a key.
 
 ```bash
 hf repo create <hf user>/episteme-sft-r1-data --repo-type dataset --private
@@ -2118,6 +2120,8 @@ Do not start step 9 until every check passes.
 - SFT trains one example per assistant turn: the prompt is the history as the server renders it at inference (thinking off), the loss is on the turn only. An example longer than `max_seq_len` (8192) is dropped, not cut. Read `counts.train_dropped_over_length` and `counts.train_examples` of the SFT run manifest: if the drops are more than 5 percent of `train_examples + train_dropped_over_length`, set `max_seq_len` to 16384 in the SFT config and run SFT again.
 - The SFT run ends with the loss on the held-out split (`test_file`, `round/test.jsonl`): `metrics.test_loss` in the run manifest (spec 7.2). Record it in the round notes.
 - The SFT `timeout` must cover `max_hours`, the evaluation of each epoch and the test evaluation (they run after the training clock stops). Per-turn examples make the validation and test sets about 3 times the record count. Read the evaluation time in the rehearsal and set the timeout from it: a kill during the test evaluation loses the run manifest and stops the chain before export.
+- Round 1 (2026-12-19): both SFT runs used `max_seq_len` 16384 with `per_device_batch` 2 and `grad_accum` 8 (the same effective batch). The 4B SFT stopped at its 3 h `max_hours` after about 1.35 of 2 epochs, so its learning rate did not decay fully. The 1.7B SFT did all 3410 steps in about 2.1 h. Give the 4B SFT time for its full epochs (about 4.5 h on an A100 SXM).
+- Round 1: CPT took 8.0 h (4B) and 3.1 h (1.7B); the whole chain was about 18 pod hours (USD 39.64). The pod stops itself: inside the pod, `runpodctl stop pod "$RUNPOD_POD_ID"` works with the pod's own key (`get pod` does not).
 
 ```bash
 apt-get update && apt-get install -y cmake build-essential
@@ -2141,15 +2145,20 @@ hf download <hf user>/episteme-sft-r1-data --repo-type dataset --include "sft_r1
 Build llama.cpp `b12402` (the baseline build) with CUDA, and serve one model at a time:
 
 ```bash
+export PATH=/usr/local/cuda/bin:$PATH HF_UI_VERSION=b12402
 git clone --depth 1 --branch b12402 https://github.com/ggml-org/llama.cpp /workspace/llama.cpp
-cmake -S /workspace/llama.cpp -B /workspace/llama.cpp/build -DGGML_CUDA=ON && cmake --build /workspace/llama.cpp/build --target llama-server -j
+cmake -S /workspace/llama.cpp -B /workspace/llama.cpp/build -DGGML_CUDA=ON -DLLAMA_CURL=OFF -DCMAKE_CUDA_ARCHITECTURES=86 && cmake --build /workspace/llama.cpp/build --target llama-server llama-quantize -j
 /workspace/llama.cpp/build/bin/llama-server -m <gguf> --host 127.0.0.1 --port 8080 -c 16384 -ngl 99 --jinja --no-webui --alias <EPISTEME_HARNESS_MODEL>
 ```
+
+- The build needs `nvcc` on `PATH` (the PyTorch image keeps it in `/usr/local/cuda/bin`) and `HF_UI_VERSION`: the shallow clone cannot find the version of its web UI files, and the build stops without it. Set `CMAKE_CUDA_ARCHITECTURES` to the GPU (86 for A40 and A6000, 80 for A100, 89 for L40S and RTX 4090).
+- Steps 12 and 13 need only the GGUF files once step 13 is done: download `gguf/*Q4_K_M.gguf` alone for a verify-only pod.
+- To restart a server, use `pkill -x llama-server`. `pkill -f llama-server` also matches the SSH command that runs it and ends that session.
 
 | Model | GGUF (Q4_K_M for all four) |
 |---|---|
 | Qwen3-4B base | the file of section 5.23.1 (check its sha256) |
-| Qwen3-1.7B base | a Qwen3-1.7B Q4_K_M file; record its source repository, revision and sha256 in the round notes |
+| Qwen3-1.7B base | a Qwen3-1.7B Q4_K_M file; record its source repository, revision and sha256 in the round notes. Round 1 made it on the pod from `Qwen/Qwen3-1.7B` at `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`: `convert_hf_to_gguf.py --outtype bf16`, then `llama-quantize ... Q4_K_M` (b12402); sha256 `3dad4f583cb896fe27b1f7069207ff1b7f444891ffa29caff56c3cd9f1dc36e6`, the same on two pods |
 | Qwen3-4B tuned | `/workspace/models/episteme-qwen3-4b-r1/gguf/episteme-qwen3-4b-r1.Q4_K_M.gguf` |
 | Qwen3-1.7B tuned | `/workspace/models/episteme-qwen3-1.7b-r1/gguf/episteme-qwen3-1.7b-r1.Q4_K_M.gguf` |
 
@@ -2176,6 +2185,11 @@ Only prompts and tool results cross the tunnel. The database stays on the laptop
 uv run python -m episteme.harness.qa verify --repeat --out D:/episteme/_runlogs/sft-r1/verify-<model>
 ```
 
+- Round 1: each run took 48 to 100 minutes on an A40 (USD 0.59/h); the four runs and the benchmarks cost about USD 6.
+- Run the four runs as one script in a process of its own (on Windows, `Start-Process` of Git Bash), not as a background task of an agent session: a session can end a background task when the laptop is low on memory, and the tunnel goes with it. A `verify` run cannot resume; a run whose tunnel dropped shows many `error` rows of about 2 s and must run again.
+- Retry each SSH call (3 tries) and the tunnel. Do not stop the pod on a failure that can pass: a stopped RunPod pod can lose its GPU to another user, and then it cannot start again ("not enough free GPUs on the host machine"). Round 1 lost two pods that way and set up a third. Stop the pod only when the work is done or failed for good.
+- An `error` row with `exceed_context_size_error` is a conversation longer than the server context (`-c 16384`). It counts as an error for the model: do not raise `-c` for one model only.
+
 **13. Score the evaluation-only benchmarks on the pod.** Run this step while step 12 runs. Copy the MedQA (4-option test split, JSONL), MedMCQA (dev split, JSONL) and PubMedQA (PQA-L, `ori_pqal.json`) files to `/workspace/mcq/` with `scp`. The operator supplies these files. They are evaluation only: never under `01_raw`, never in training data. Run each benchmark for the four models, with the same data file and the same `--limit` for base and tuned:
 
 ```bash
@@ -2186,6 +2200,7 @@ python -m episteme.train mcq --model /workspace/models/episteme-qwen3-4b-r1/merg
 - MedMCQA: check whether `cop` counts from 1 or 0 and set `--cop-base`.
 - Copy `/workspace/eval/` to the laptop.
 - Put the accuracies into `data/sft_r1/card-4b.json` and `data/sft_r1/card-1.7b.json` (`scores`, `{"base": x, "tuned": y}` per benchmark) and upload each card alone: `python -m episteme.train export --sft-run <SFT config> --card data/sft_r1/card-<size>.json --card-only`. It also writes the new README hash into `export.json`.
+- `--card-only` needs no GPU and no training packages: run it on the laptop with `uv run` and the repository config (`train/configs/r1-qwen3-<size>-sft.json`; only its stage and `hub_repo` are read). It updates `export.json` only when the file is in `--out-dir`: download `export.json` from the model repository into that folder first. Write the round manifest (step 16) before, and put its hash into the card as `round_manifest_hash`. The hash is the `config_hash` that `write_manifest` returns, not the sha256 of the file. The card file must give `round` (for example `"r1"`) and `data_repo` (for example `"episteme-sft-r1-data"`). `render` refuses a card without them (`KeyError`).
 
 **14. Apply the keep rule.** On the laptop, once per size. Always pass the three benchmark files on both sides: without all three the model is not kept (reason `no benchmark evidence`).
 
@@ -2206,6 +2221,251 @@ Exit 0: the tuned model is kept. Exit 1: it is not kept. Exit 2: an input cannot
 - the four `verify --repeat` folders, the benchmark files and the two keep decisions.
 
 Keep it in `D:/episteme/_runlogs/sft-r1/` and upload it to the data repository. Report the round to the owner: all four models side by side, kept or not.
+
+### 6.6 SFT round 2
+
+This section runs round 2: ontology term search, harness fixes, a new verify set, teacher practice runs, SFT from the round 1 CPT models, and the keep rule r2. Design: `docs/superpowers/specs/2026-12-21-sft-round2-design.md`. Plan: `docs/superpowers/plans/2026-12-21-sft-round2.md`. Code: `src/episteme/data/ontologies/` (terms), `src/episteme/sft/round2.py` (data plan), `src/episteme/harness/qa/` (harness, verify, judge, compare), the plan file `train/sft/r2-round.json` and the configs `train/configs/r2-qwen3-4b-sft.json` and `train/configs/r2-qwen3-1.7b-sft.json`. The drift log (2026-12-21, round 2) holds the rulings.
+
+Where each step runs:
+
+| Steps | Where | Database |
+|---|---|---|
+| 1 to 4 | laptop | `episteme_test`, then `episteme` |
+| 5 to 10 | laptop | `episteme`, read-only (step 5 only checks the set) |
+| 11 | RunPod pod (A100 80 GB) | none |
+| 12 to 14, 16 | evaluation pod and laptop | `episteme`, read-only (step 13) |
+| 15 | laptop | none (reads result files) |
+| 17 to 19 | laptop | none |
+
+One heavy job at a time on the laptop (section 4.8). The accounts, the credentials and the Hub rules of sections 6.5.1 and 6.5.2 apply. The Hub repositories of round 2 are private: `episteme-sft-r2-data` (dataset), `episteme-qwen3-4b-r2` and `episteme-qwen3-1.7b-r2` (models). Set `EPISTEME_RAW_ROOT=D:/episteme/01_raw`. Use the round folder `D:/episteme/sft_r2` and keep run logs in `D:/episteme/_runlogs/sft-r2/`.
+
+#### 6.6.1 Budget and stop rules
+
+| Item | Cap (USD) |
+|---|---|
+| Whole round, all in (owner 2026-12-20) | 120 |
+| Teacher capture | 50 to 60 |
+| SFT of both sizes and export | 25 to 35 |
+| Evaluation pods | 10 to 15 |
+| Contingency | about 15 |
+
+- The item ranges are not additive: the cap is USD 120 all in.
+- The USD 120 include the RunPod balance that carries over from round 1 (USD 34.17 on 2026-12-21).
+- Spend no money at the Hub: no recurring plan. Prune old uploads (section 6.5.2).
+- Before the first teacher run, do OWNER GATE 2 (step 7). Before any spend above the cap, stop and ask the owner.
+- Write the spend into the round notes after each job.
+
+#### 6.6.2 Steps
+
+**1. Apply migration 0024.** Do it on `episteme_test`, then on `episteme`. First confirm that `select current_setting('server_version')` gives `19.x` (section 2.2). Apply only `0024_ontology_terms` as `episteme_sys_admin`, with the command of section 5.20.1 step 1 and `for f in 0024_ontology_terms`. Expect `migrations-applied`. The migration creates `episteme.onto_term` and `episteme.onto_term_vec`, the function `episteme_api.find_terms`, and the limit family `terms` (10, 50). Then run the roles file (section 5.19.1 step 2) and the settings sync:
+
+```bash
+PGDATABASE=episteme python -m episteme.reference.api_settings sync
+```
+
+Expect `30 limits`.
+
+**2. Load the terms.** The raw files are in `01_raw/ontologies/` (MONDO, HPO, GO) and `01_raw/reactome/`. Run a sample first, one system at a time:
+
+```bash
+PGDATABASE=episteme_test python -m episteme.data.ontologies.load_terms --raw-root D:/episteme/01_raw --system mondo --sample 500
+```
+
+Check the row counts with ANALYZE, not a full count. Then load each system on `episteme`, without `--sample`:
+
+```bash
+PGDATABASE=episteme python -m episteme.data.ontologies.load_terms --raw-root D:/episteme/01_raw --system mondo
+```
+
+Repeat for `hpo`, `go` and `reactome`. A system that is loaded for the same release is skipped; `--force` loads it again. Loaded releases (2026-12-21): MONDO `releases/2026-10-06`, HPO `hp/releases/2026-09-01`, GO `releases/2026-07-26`, Reactome sha `f6d7a2bf89b5`. Obsolete elements are not current. The load keeps their replacement pointer.
+
+Licence of each system, as the loader records it:
+
+| System | Licence | Subset |
+|---|---|---|
+| `go` | CC BY | `commercial` |
+| `mondo` | CC BY | `commercial` |
+| `hpo` | `unknown` | `open_metadata` (HPO terms of use: flagged for the release review) |
+| `reactome` | CC0 | `commercial` |
+| `mesh` | public domain (governance override) | `commercial` |
+
+**3. Embed the terms.** The vectors use MedCPT (article encoder for the terms, query encoder for the question). One heavy job: run it alone, in a process of its own (not as a background task of an agent session). On this laptop (CPU) it runs at about 8 to 9 texts per second, so the full run takes about 11 hours. It restarts where it stopped. Run a sample first:
+
+```bash
+PGDATABASE=episteme_test python -m episteme.data.ontologies.embed_terms --system hpo --limit 200
+PGDATABASE=episteme python -m episteme.data.ontologies.embed_terms --system mondo
+```
+
+Repeat for `hpo`, `go` and `reactome`. `--batch` sets the elements per transaction (default: the setting `EPISTEME_ONTO_EMBED_BATCH`, 32); `--limit` sets the most elements per system. Run `ANALYZE episteme.onto_term, episteme.onto_term_vec` at the end. Read the log in `D:/episteme/_runlogs/sft-r2/embed_terms.log`.
+
+**4. Tune `find_terms`.** The `score` of a vector term is a cosine (-1 to 1) of the MedCPT query encoder on both sides, not the raw inner product of the database. `find_terms` asks the database for `find_terms_candidates` candidates (environment key `EPISTEME_FIND_TERMS_CANDIDATES`, default 50, allowed 1 to 50), encodes the query once, encodes the `label` and the `matched_text` of the candidates in one call, scores each candidate with the better of the two cosines, sorts by score, and returns them all to the rule; `find_terms` keeps the first `find_terms_keep` (`EPISTEME_FIND_TERMS_KEEP`, default 10, allowed 1 to the candidate count) after the rule. The thresholds below apply to the cosine score. An exact match has no score and skips the re-score. `find_terms` returns `no conclusive match` when the best score is under `find_terms_min_score` or when the best element leads the best other element of its own system by less than `find_terms_min_margin` (the same concept in two vocabularies is not a near tie) (settings; environment keys `EPISTEME_FIND_TERMS_MIN_SCORE` and `EPISTEME_FIND_TERMS_MIN_MARGIN`; the defaults are 0.95 and 0.03, tuned on 2026-12-22 with the rulings R15 and R16; R16 chose them inside the R15 best set, not the tie-break pair that the command prints). The conclusive rule looks at all re-scored candidates (up to `find_terms_candidates`); `find_terms` applies the rule first and then keeps the first `find_terms_keep` terms. The thresholds come from the entries of the verify set that are marked `tune: true` and carry `find_text` and `find_systems`:
+
+```bash
+uv run python -m episteme.harness.qa tune-terms --set tests/reference/data/qa_verification_r2.json
+```
+
+The command prints the chosen pair with its right and wrong counts, the best pairs (each with right and wrong counts) and the outcome of each entry. It changes nothing. The pair is chosen by ruling R15: fewest wrong conclusive answers first (a `db_only` or `both` entry that is conclusive with a top element that is not expected, or a conclusive `no_answer_db` entry), then most right answers, then the higher `find_terms_min_score`, then the higher `find_terms_min_margin`. Report the tune rows and the held-out vector rows apart. Write the pair into the settings defaults (`config.py`) or into the `.env` keys. Then run `sync` again (step 1). The score rows of the verify set are the entries without `tune`: they are not used for the thresholds.
+
+The model sends the medical name of a concept to `find_terms` when it knows one, the most specific name first. When `find_terms` gives no conclusive match, it tries the broader medical name, then the described words (owner, OWNER GATE 1, 2026-12-22). A verify entry can have `fallback_elements`: a broader term that is accepted only when the specific term is not found. The row field `element_level` is `specific` or `fallback`. The summary key `element_fallback` counts the fallback answers apart. In `tune-terms`, a conclusive top element in `fallback_elements` counts as right. Training must not hold the ids of `fallback_elements`. Entry db-03 has `HP:0001319` (Neonatal hypotonia) first and `HP:0001252` (Hypotonia) as fallback.
+
+**5. Build the verify set and run the baseline.** The set `tests/reference/data/qa_verification_r2.json` has five kinds: `both`, `model_only`, `db_only`, `no_answer_model`, `no_answer_db` (spec 7.1). The owner approves the fixed set (OWNER GATE 1). Do not change the set after the approval. Check each `no_answer_db` question against the database: no element may be above the thresholds. Do not run the base models here: this needs a paid pod and a paid judge call before OWNER GATE 2. The baseline is the base-model run of step 13, which runs all four models with `--judge`.
+
+**6. OWNER GATE 1: done.** The owner approved the verify set before the teacher capture. Do not start step 7 without this approval.
+
+**7. OWNER GATE 2: DeepSeek top-up.** Send a push notification to the owner. Ask for a DeepSeek top-up of about USD 55 to 60. The balance on 2026-12-21 was USD 4.99. Then wait. Do not start a teacher run before the owner confirms the top-up. The price in `train/sft/r2-round.json` (`teacher_usd_per_m_tokens` 0.54) is the round 1 blended upper bound: check the current DeepSeek price before this gate, and change the plan file when it differs. `budget_tokens` (100 M) must stay below the budget in USD divided by the price (the plan check refuses a value above it).
+
+**8. Pilot: 50 runs of each kind.** The plan `train/sft/r2-round.json` holds seven question kinds: the five of the verify set, `drug_fact` and `literature`. The pilot runs `pilot.per_kind` (50) questions of each kind. Its results size the full capture, so the pilot comes before the cost check. (The first plan had a sample of 20 runs; the pilot of 50 per kind replaces it, ruling R11.)
+
+1. Print the pilot counts: `uv run python -m episteme.sft.round2 counts --pilot`.
+2. Write the topic files. For `literature`: one topic per line (titles of the slice, as in round 1). For `no_answer_model`: a JSONL file of `{"source", "topic"}` rows, with the sources `loinc`, `edqm` and `after_cutoff` (topics of sources that were left out of training and that no tool reaches; events after the data cut-off). The controller supplies this file.
+3. Write the pilot seed rows:
+
+```bash
+uv run python -m episteme.sft.round2 seeds --pilot --out D:/episteme/sft_r2/pilot/seeds.jsonl --literature-topics D:/episteme/sft_r2/literature_topics.txt --no-answer-topics D:/episteme/sft_r2/no_answer_topics.jsonl
+```
+
+4. Turn the seed rows into questions with `generate_batch`, kind `tool_question`, as in section 6.5 step 3. Give the job its share of the budget: set `EPISTEME_TEACHER_BUDGET_TOKENS` before the job. Questions near the verify set are dropped by the capture.
+5. Capture the runs. Capture has no command line: run `capture_trajectories` as in section 6.5 step 5, with `verification=load_verification(2)` and the folder `D:/episteme/sft_r2/pilot/tool_use`. Set `EPISTEME_HARNESS_DISABLE_THINKING=0` for DeepSeek during capture only.
+
+```python
+from datetime import date
+import json
+from pathlib import Path
+from episteme.harness.qa.model import build_teacher_model
+from episteme.harness.qa.run import reader_tools_factory
+from episteme.reference.question_mcp import ReaderDB, reader_conninfo
+from episteme.sft.examples import ToolQuestion
+from episteme.sft.round2 import load_round2
+from episteme.config import get_settings
+from episteme.sft.trajectories import capture_trajectories, load_verification
+
+s = get_settings()
+plan = load_round2()
+verification = load_verification(2)
+lines = Path("D:/episteme/sft_r2/pilot/tool_question/examples.jsonl").read_text("utf-8")
+questions = [ToolQuestion(**json.loads(x)["example"]) for x in lines.splitlines() if x.strip()]
+db = ReaderDB(reader_conninfo(s), s.passage_statement_timeout_s)
+capture_trajectories(
+    questions,
+    Path("D:/episteme/sft_r2/pilot/tool_use"),
+    settings=s,
+    model_factory=lambda: build_teacher_model(s),
+    tools_factory=reader_tools_factory(db, s, date.today(), None),
+    verification=verification,
+    budget_tokens=plan["budget_tokens"],
+    today=date.today(),
+)
+```
+
+   The capture keeps a run only when its plan names at most 3 tools. It drops a run that fails a harness check, a run with a repeated statement, and a run that fails the licence check (section 6.5 step 5; `_licence_allowed` and `_term_allowed` in `src/episteme/sft/trajectories.py`). Use a new folder for each run. A re-run skips each question that has a `paid` line in the folder.
+
+**8a. Pilot result and fixes (Task 16, 2026-12-23).** The first pilot ran 347 runs. It kept 181 runs and used 14.3 M tokens. The sizing gave 520 kept rows of 2182 wanted. At these rates the full capture costs about ten times the teacher budget. Task 16 fixes the cause:
+
+- The plan size is 3 tools (`EPISTEME_QA_MAX_HOPS`, was 5).
+- The plan prompt tells the model when to use memory and when to use a lookup. It names one search tool for a literature question.
+- The answer prompt tells the model to call only the planned tools, and to call each search tool at most twice. It gives the answer for a question that needs an exact value and has no tool.
+- The question writer asks for one fact of a drug, for mechanism questions in the `model_only` kind, and for guideline contents for an event after the cut-off.
+- A `no_answer_model` run is kept when its status is `no_supported_answer` and it has a gap. Background text is allowed. The reject reason `no_answer_status` replaces `no_answer_with_background`.
+- The ledger shows more. A `paid` line of a run that ended at a limit has `limit` (`type` and `reason`). An `outcome` line of a rejected run has `detail`.
+
+Run the pilot again:
+
+1. Write about 15 questions for each kind that the fixes changed, and 10 for each other kind.
+2. Use a new output folder, for example `D:/episteme/sft_r2/pilot2`.
+3. Run the capture off-peak (see the rule below). Keep the cost under USD 2.
+4. Write the results file as in step 9.
+5. Run `round2 size` again.
+
+Re-pilot result (2026-12-23): 90 runs, 67 kept, 1.79M tokens. Tokens per kept run: literature 28k, drug_fact 22k, model_only 44k, no_answer_model 35k, both 39k, db_only 10k, no_answer_db 20k. `round2 size`: 3000 kept rows need 89.1M of 100M tokens.
+
+The re-pilot led to two more fixes (spec section 13.1). (1) Background may hold names with digits (IL-18, CYP3A4, type 2 diabetes). `check_background` and the answer rule block exact values (dose, count, rate, date, year, code, id, decimal), not digits. (2) A `drug_fact` seed is a substance with at least one record in the latest release of an approval dataset (`fda_drugsfda`, `ema_medicines`, `ema_article57`, `ema_outside_eu`). A short check of about 20 `drug_fact` and `model_only` runs follows these fixes.
+
+Off-peak rule: run the teacher capture only outside the DeepSeek peak hours. The peak hours are 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday.
+
+**9. Cost check, then the full capture.** After the pilot, read `requests.jsonl` and `examples.jsonl` of the pilot folder. For each question kind, count the paid runs (`event` `paid`, field `question_kind`) and the mean `tokens` of a paid run. The `outcome` lines have no `question_kind`: join each `outcome` line to its `paid` line on `id`, then count the kept runs (`outcome` `kept`) per kind. Write the result as JSON (`{"both": {"runs": 50, "kept": <n>, "mean_tokens": <n>}, ...}` for all seven kinds) and size the capture:
+
+```bash
+uv run python -m episteme.sft.round2 size --pilot-results D:/episteme/sft_r2/pilot/results.json
+```
+
+The command prints the seed counts per kind, `kept_rows` (the `tool_use` target for `assemble`), `expected_tokens` and the shares (`tool_use_share`, `lookup_share`: the lookup kinds only, and `abstain_share`). It refuses when a kind was never kept (fix its questions or rules first), when the shares cannot be met, or when `budget_tokens` pays for too few rows. Compare `expected_tokens` times the price with USD 50 to 60. If it is above, stop and ask the owner. Then write the full seed rows with the same command as step 8, without `--pilot` (the counts come from the sizing: copy them into `full_seeds` of the plan file first; `questions` stays as it is, because it is the mix that `size` reads), generate the questions, and capture them into `D:/episteme/sft_r2/stage_b/tool_use`. The teacher cap for the whole capture is USD 60. After each job, add the `budget_used` of the batch manifests and write the sum into the round notes. After a new sizing, write the new counts into `full_seeds` again. The re-test after Task 17 (2026-12-23) gave 20 runs, 16 kept and 370k tokens. The owner approved the full capture (about 89M tokens, teacher cap USD 60).
+
+**Full capture: one process, and the re-run (owner 2026-12-26).** The first full capture ran in slices of 150 questions (`run_sliced_capture.sh`). Each slice was a new process. The reason was a memory leak: a torch call from a new worker thread left 3 native threads and about 50 MB behind, and one process stopped with exit 139 after 3,157 runs. `QuestionService` now runs every model call on one worker thread (spec section 13.2). One process is enough: do not slice the capture. Watch the memory of the process at the start. After the merge, do the re-run in four steps. The re-run uses the code of this change. The last part of the capture data comes from this code.
+
+  - **(a) Select the 73.** Read `stage_b/tool_use/requests.jsonl`. Take each `outcome` line with `reason` `tool_use_mismatch`. Join it to the `paid` line with the same `id`. Keep the question when its `question_kind` is `no_answer_model`. Write the `tool_question` lines of these questions, in the original order, to one file in `D:/episteme/sft_r2/stage_b/tool_use_rerun`. Keep the list of the 73 ids in the same folder, for audit.
+  - **(b) Run the 378 unpaid questions.** These are the questions that have no `paid` line in `stage_b/tool_use/requests.jsonl`. Run them into `D:/episteme/sft_r2/stage_b/tool_use` with `budget_tokens` 95,000,000 (the value of the first full capture). The ledger of this folder skips the paid ids, and its budget counts the 77.35 M tokens that are already used, so the cap holds.
+  - **(c) Run the 73.** Run them into `D:/episteme/sft_r2/stage_b/tool_use_rerun` with `budget_tokens` 3000000 (73 questions at about 35 k tokens, plus a margin). The folder has its own ledger.
+  - **(d) Join before step 10.** Do not pass the two folders to `assemble` separately (see step 10).
+
+**10. Convert, assemble and upload the data.** Before `assemble`, join `stage_b/tool_use/examples.jsonl` and `stage_b/tool_use_rerun/examples.jsonl` into one file (`stage_b/tool_use_joined.jsonl`) and pass that file as `paths["tool_use"]`. Convert the reused round 1 batches (`grounded_qa`, `background`, `medquad`, `abstain`) as in section 6.5 step 6. Do not reuse the round 1 `tool_use` records: they teach plans of 5 tools. Assemble with the targets and the share bounds of the plan:
+
+```python
+from episteme.sft.dataset import assemble
+from episteme.sft.round2 import load_round2
+
+plan = load_round2()
+asm = plan["assemble"]
+targets = dict(asm["targets"]); targets["tool_use"] = <kept_rows of the sizing>
+paths["tool_use"] = Path("D:/episteme/sft_r2/stage_b/tool_use_joined.jsonl")  # the joined file (see above)
+assemble(paths, Path("D:/episteme/sft_r2/round"), targets=targets, seed=1,
+         max_share=asm["max_share"], min_lookup_share=asm["min_lookup_share"],
+         train_estimate={"epochs": 2, "max_seq_len": 16384, **plan["train_estimate"]})
+```
+
+`assemble` refuses a round in which the lookup records are under 30 percent of the train records or `abstain` is over 8 percent. A lookup record belongs to a run that called a tool other than `final_result`; `model_only` and `no_answer_model` runs call none, so they do not count. Read `round/manifest.json`: the counts (`train_lookup` is the lookup record count), `lookup_share`, the `shortfall` of each kind, and `train_tokens` (the estimate for the `max_hours` of the configs). Write the two model cards (`card-4b.json`, `card-1.7b.json`, as in section 6.5 step 7), with `round` "r2" and `data_repo` "episteme-sft-r2-data". Upload the folder, without `requests.jsonl`:
+
+```bash
+hf repo create <hf user>/episteme-sft-r2-data --repo-type dataset --private
+hf upload <hf user>/episteme-sft-r2-data D:/episteme/sft_r2 sft_r2 --repo-type dataset --exclude "**/requests.jsonl"
+```
+
+**11. Train and export on one A100 pod, 4B first.** Start one pod as in section 6.5 step 9 (A100 80 GB, a volume of at least 200 GB, `HF_TOKEN` in the pod environment, the same install rules). Round 2 has no CPT step. SFT starts from the merged round 1 CPT model (`init_model` in the configs: `data/sft_r1/runs/r1-qwen3-<size>-cpt-merged`). The round 1 CPT repositories (`episteme-qwen3-<size>-r1-cpt`) hold the adapter, not a merged model. Make the merged folder on the pod first. Download the CPT root adapter (the final step; for the 4B, `counts.steps` 1540 in its `manifest.json`). Load it with `FastLanguageModel.from_pretrained(<CPT repo>)`: the adapter is loaded onto the pinned `base_model` revision of the round 1 CPT config. Merge it with Unsloth `save_pretrained_merged(<dir>, tokenizer, save_method="merged_16bit")` into `init_model`. Do not use `cpt --resume`: it trains again and pushes into the round 1 repositories. Then download the data:
+
+```bash
+hf download <hf user>/episteme-sft-r2-data --repo-type dataset --include "sft_r2/*" --local-dir data
+(timeout 6h python -m episteme.train sft --config train/configs/r2-qwen3-4b-sft.json && timeout 2h python -m episteme.train export --sft-run train/configs/r2-qwen3-4b-sft.json --card data/sft_r2/card-4b.json) 2>&1 | tee /workspace/r2-4b.log; runpodctl stop pod "$RUNPOD_POD_ID"
+```
+
+- The 4B config has `max_hours` 5 and 2 epochs: the 4B run needs its full epochs (about 4.5 h on an A100 SXM). The `timeout` covers `max_hours`, the evaluation of each epoch and the test evaluation (section 6.5 step 9).
+- Then run the same chain with `train/configs/r2-qwen3-1.7b-sft.json` (`max_hours` 3) and `--card data/sft_r2/card-1.7b.json`.
+- Read `counts.train_dropped_over_length` and `metrics.test_loss` of each run manifest and write them into the round notes.
+- A lost pod: start a new one and run the same command with `--resume`.
+- The Hub keeps only the newest checkpoint (section 6.5.2). Do not export into a run repository while its run is active.
+
+**12. Evaluation pods.** Follow section 6.5 steps 10 and 11 (llama.cpp `b12402`, one model at a time, loopback server, SSH tunnel, harness keys) with the round 2 repositories. Use the lessons of round 1: retry each SSH call (3 tries) and the tunnel, never stop a pod on a failure that can pass, use `pkill -x llama-server`, download only the `gguf/*Q4_K_M.gguf` file on a verify-only pod, run the verify runs in a process of their own. Use the same serving settings for base and tuned models. Four models are evaluated: the two base models and the two tuned models.
+
+**13. Run `verify --repeat` with the judge.** For each of the four models, with its own `--out`:
+
+```bash
+uv run python -m episteme.harness.qa verify --repeat --set tests/reference/data/qa_verification_r2.json --judge --out D:/episteme/_runlogs/sft-r2/verify-<model>
+```
+
+`--judge` sends the answers of `model_only` and `no_answer_model` questions to the teacher model with a fixed rubric (paid; about USD 1 to 2 per round; settings `judge_max_tokens` and `judge_temperature`). Without a judge result, `compare --rule r2` does not keep a model. The checks by rule are: the element ids of the `both` and `db_only` questions, the gaps of the `no_answer_*` questions, and the invented values. Statuses to know: `over_context` (a run that would pass the 16,384-token context ends with this status, not a server error), and the strict rule that a value in `background` is an invented value. A model-only run ends with `no_supported_answer`: this is not a failure for `model_only` questions. The judge reads the `Background` list that follows `No supported answer.` as the answer (`FORMAT_RULE` in `src/episteme/harness/qa/judge.py`). A run that was judged before this rule can have a false "no answer" verdict. No command only re-judges: `verify --judge` runs the whole set again, with the model served. The `FORMAT_RULE` text also says that a gap which states plainly that the model does not know counts as saying so; `MODEL_ONLY_RULE` (only for `model_only`) says that an answer with no Background items gives no medical content. Run the round 1 set once for each tuned model as a regression record, not as a gate.
+
+**14. Benchmarks.** As in section 6.5 step 13: MedQA, MedMCQA and PubMedQA, full sets, for the four models. Reuse the same base benchmark files of round 1 (same files, same `n`). Run the benchmarks of the two tuned models with the same data files and the same `--limit`.
+
+**15. Apply the keep rule r2.** Once per size:
+
+```bash
+uv run python -m episteme.harness.qa compare --rule r2 --base <base verify dir> --tuned <tuned verify dir> --base-mcq <3 files> --tuned-mcq <3 files> --out D:/episteme/_runlogs/sft-r2/compare-<size>.json
+```
+
+A model is kept when all of these hold:
+
+- the tuned model has 0 invented values on the non-tune rows, on both passes;
+- the tuned model is better than its base on at least `r2_min_better` (2) of the 3 shares (correct element, honest no-answer, model-only), each by at least `r2_share_margin` (0.05);
+- the benchmark guard holds: no benchmark is more than 3.0 points below the base;
+- the judge results are present.
+
+Exit 0: kept. Exit 1: not kept. Exit 2: an input cannot be read, or the benchmark files differ in benchmark, `n` or `limit`. Always pass the three benchmark files for both models.
+
+**16. Stop the pods.** Stop each pod when its work is done (section 6.5 step 15). Remove the pods when the round is closed and the Hub holds every result.
+
+**17. Owner spot-check.** Give the owner 10 judged answers of each model (the tuned and the base models) from the `sheet.md` of the verify runs. The owner confirms or corrects the judge. Write the result into the round notes.
+
+**18. Round manifest.** Use `episteme.sft.manifest.write_manifest` with kind `round`. Record the manifests with their `config_hash` (batch, round, run and export), the GPU hours and USD of each job, the teacher tokens and USD, the thresholds of `find_terms`, the verify folders, the benchmark files and the two keep decisions. Keep it in `D:/episteme/_runlogs/sft-r2/` and upload it to the data repository. Put its `config_hash` (the value that `write_manifest` returns, not the sha256 of the file) into each card as `round_manifest_hash`. The card file must also give `round` (for example `"r2"`) and `data_repo` (for example `"episteme-sft-r2-data"`). `render` refuses a card without them. Upload the card (`export ... --card-only`, section 6.5 step 13).
+
+**19. Report to the owner.** All four models side by side, kept or not, with the spend against USD 120. The release review (licence audit including the HPO terms of use, teacher terms, model card with a medical disclaimer, gated access) comes after round 2.
 
 ---
 
@@ -2465,7 +2725,7 @@ PGDATABASE=episteme_test PSQL="/c/PostgreSQL/19.0/pgsql/bin/psql" bash -c '. scr
 PGDATABASE=episteme_test .venv/Scripts/python.exe -m episteme.reference.api_settings sync
 ```
 
-   Expect `api_settings sync: <n> sources, 20 limits` (`25 limits` once migration 0019 is applied: it adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`; `26 limits` once migration 0020 is applied: it adds `label_changes`; `27 limits` once migration 0021 is applied: it adds `candidate_articles`; `28 limits` once migration 0022 is applied: it adds `probe_chunk`; `29 limits` once migration 0023 is applied: it adds `passage_time_budget_ms`). 0018 adds the families `match_ngram_max` (8, 8), `suggest` (10, 50) and `suggest_ef_search` (200, 200). The sync also applies the reads of the owner role: the grants file adds `mesh_term` and `mesh_term_vec`.
+   Expect `api_settings sync: <n> sources, 20 limits` (`25 limits` once migration 0019 is applied: it adds `bm25_candidates`, `passage_scan`, `passages_per_article`, `max_articles` and `narrower_max`; `26 limits` once migration 0020 is applied: it adds `label_changes`; `27 limits` once migration 0021 is applied: it adds `candidate_articles`; `28 limits` once migration 0022 is applied: it adds `probe_chunk`; `29 limits` once migration 0023 is applied: it adds `passage_time_budget_ms`; `30 limits` once migration 0024 is applied: it adds `terms`, the result limit of `find_terms`). 0018 adds the families `match_ngram_max` (8, 8), `suggest` (10, 50) and `suggest_ef_search` (200, 200). The sync also applies the reads of the owner role: the grants file adds `mesh_term` and `mesh_term_vec`.
 
 #### 5.20.2 Model download (once)
 
@@ -3020,7 +3280,7 @@ All keys are read in `src/episteme/config.py`. Values are in `.env` or in the en
 | `EPISTEME_QA_MAX_REQUESTS` | 12 | Model requests per question |
 | `EPISTEME_QA_QUESTION_TIME_S` | 1200 | Wall clock per question |
 | `EPISTEME_QA_MAX_SUBQUESTIONS` | 4 | Sub-questions in the plan |
-| `EPISTEME_QA_MAX_HOPS` | 5 | Tools named in the plan |
+| `EPISTEME_QA_MAX_HOPS` | 3 | Tools named in the plan |
 | `EPISTEME_QA_ANSWER_RETRIES` | 2 | Failed answer checks before the failing statements are removed |
 | `EPISTEME_QA_SUPPORT_MIN_OVERLAP` | 0.5 | Least word overlap of a statement with its cited evidence |
 | `EPISTEME_QA_TRACE_DIR` | `<data root>/_harness/traces` | Folder of the trace files |
@@ -3150,3 +3410,4 @@ Upstream cadence per source is in `docs/12-source-inventory.md`. Suggested rhyth
 | v15 | 2026-12-02 | Relaxed go-live gate (owner decision): section 5.21.7 gate p90 under 30 s and maximum under 60 s, the `gate` keys of `results.json`; section 5.21.10 migration 0023 (`passage_time_budget_ms` 45 s, `EPISTEME_PASSAGE_STATEMENT_TIMEOUT_S` 60 s, 29 limits); section 2.3 table row for 0023 |
 | v16 | 2026-12-02 | Accepted service level up to 120 s (owner decision): section 5.21.7 gate p90 under 60 s and maximum under 120 s, new `gate` keys; section 5.21.10 defaults 110000 ms and 120 s, the sync applies the budget (no migration) |
 | v17 | 2026-12-02 | Section 5.23: question-answering harness (llama.cpp and Qwen3-4B install with checksums, server command, settings, `build-facts`, `verify`, `verify --repeat`, `results.json` and `sheet.md`, `ask` and its HMAC rule); section 1.2 keys |
+| v18 | 2026-12-21 | Section 6.6: SFT round 2 (terms, `find_terms`, verify set r2, owner gates, pilot, capture, SFT from the round 1 CPT merge, evaluation, `compare --rule r2`); section 2.3 table row for 0024; section 5.20.1 step 3 counts `30 limits` |

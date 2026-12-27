@@ -52,6 +52,7 @@ def test_api_limits_defaults(clean):
         "candidate_articles": (500, 5000),
         "probe_chunk": (2000, 20000),
         "passage_time_budget_ms": (110000, 110000),
+        "terms": (10, 50),
     }
 
 

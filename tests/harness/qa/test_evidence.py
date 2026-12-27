@@ -42,6 +42,7 @@ def test_gap_prefixes_are_the_spec_list_plus_the_harness_notes():
         "tool error:",
         "period not given;",
         "a statement was removed:",
+        "no conclusive match",
     )
 
 

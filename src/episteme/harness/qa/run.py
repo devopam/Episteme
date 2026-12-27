@@ -13,7 +13,8 @@ harness_max_tool_calls)`` for the whole question, and the wall clock ``qa_questi
 (checked before each node and at the start of each tool call; each node also runs under
 ``asyncio.wait_for`` with the time left, so a slow model request is cut off). A limit, and
 a model request that runs past ``harness_request_timeout_s``, give status ``limit`` with no
-answer; any other exception gives status ``error``. The framework retry
+answer; a model request rejected with ``exceed_context_size`` gives status ``over_context``
+(a failed question, not an error); any other exception gives status ``error``. The framework retry
 budgets are set above the request limit, so a model that keeps failing ends at the request
 limit (``limit``), never at a retry budget.
 
@@ -56,7 +57,7 @@ from episteme.harness.qa.plan import ALLOWED_TOOLS, Plan, check_plan
 from episteme.harness.qa.tools import PublicReader, QATools, ToolRefused
 from episteme.harness.qa.trace import Trace
 
-Status = Literal["answered", "no_supported_answer", "limit", "error"]
+Status = Literal["answered", "no_supported_answer", "limit", "over_context", "error"]
 Mode = Literal["ask", "verify"]
 ToolsFactory = Callable[[EvidenceStore], QATools]
 
@@ -102,7 +103,24 @@ PROBLEM_LABELS: tuple[tuple[str, str], ...] = (
     ("citation in background", "citation in background"),
     ("quote in background", "quote in background"),
     ("tool value in background", "tool value in background"),
+    # Also found inside "tool value in background": both are invented values.
+    ("value in background", "value in background"),
 )
+
+
+def problem_labels(text: str) -> list[str]:
+    """The ``PROBLEM_LABELS`` labels of ``text``. A label whose part is found only inside
+    the part of a longer match is dropped ("value in background" is not a hit of
+    "tool value in background" alone, but it is when the text also holds it apart)."""
+    hits = [(part, label) for part, label in PROBLEM_LABELS if part in text]
+
+    def inside(part: str) -> bool:
+        covered = sum(text.count(o) * o.count(part) for o, _ in hits if o != part and part in o)
+        return text.count(part) <= covered
+
+    return [label for part, label in hits if not inside(part)]
+
+
 # Tool names a retry event may keep in ``ask`` mode: ours and the framework's output tool.
 _KNOWN_TOOLS = frozenset({*ALLOWED_TOOLS, "final_result"})
 _FINDING_NO = re.compile(r"^(statement|gap|background) (\d+) ")
@@ -110,15 +128,29 @@ _FINDING_NO = re.compile(r"^(statement|gap|background) (\d+) ")
 PLAN_INSTRUCTIONS = """\
 You plan how to answer a medical question with read-only tools. Do not answer it yet.
 Return a plan of 1 to {max_sub} sub-questions. For each sub-question give its text, its
-kind (literature, drug_fact, label_change, trial or safety) and the names of the tools it
-needs. Name at most {max_hops} tools in the whole plan.
+kind and the names of the tools it needs. The kinds are literature, drug_fact,
+label_change, trial, safety, ontology and model_only. Name at most {max_hops} tools in the
+whole plan.
+Name as few tools as the question needs. One or two is usual.
+Use memory for medical language and explanation: what a finding, disease or process is,
+how a mechanism works, why something happens. Use a lookup for anything that is quoted,
+cited, exact or current: a term id, a code, a dose, a date, a count, a label text, a study
+result, an approval or a recent change. A question that asks only for explanation gets one
+sub-question of kind model_only with no tools. When the question needs an exact value from
+a source that no tool below covers, also give one sub-question of kind model_only with no
+tools: the answer then says that the value is not available.
 
 Tools:
 {tools}
 
-A literature question: translate_question, then search_passages or literature_by_terms
-with descriptor UIs that translate_question returns. A drug question: resolve_entity
-first; the other drug tools take a substance_key that resolve_entity returns."""
+A literature question: translate_question, then one search tool: search_passages, or
+literature_by_terms with descriptor UIs that translate_question returns. A drug question:
+resolve_entity first; the other drug tools take a substance_key that resolve_entity
+returns. An ontology question: find_terms with the medical name of the concept when you
+know it, the most specific name first (for example the neonatal form of a finding). When
+find_terms gives no conclusive match, call it again with the broader medical name, then
+with the described
+words."""
 
 ANSWER_INSTRUCTIONS = """\
 Answer the medical question with the tools. Follow this plan:
@@ -135,6 +167,18 @@ Rules:
 - Put general medical knowledge that no tool result states in background, without ids,
   quotes or numbers from tool results. Background is never cited and never replaces a
   cited statement.
+- Background holds descriptive medical language. Names may hold digits (for example IL-18,
+  CYP3A4, type 2 diabetes). Background gives no exact value: no dose, count, rate, date,
+  year, code or id.
+- For an ontology element, cite its term id exactly as find_terms gives it; when
+  find_terms gives no conclusive match, say so in gaps.
+- Write each statement once. Do not repeat a statement or a citation.
+- Call only the tools that the plan names. Call each search tool at most twice for one
+  sub-question; then answer with what the results give.
+- When the plan names no tools and the question needs an exact value (a code, id, dose,
+  date or count), give status no_supported_answer, no statements, a gap that says no
+  source of this run gives the value, and, if useful, background that explains the concept
+  without the value.
 - When the tool results do not answer the question, give status no_supported_answer, no
   statements, and the gaps."""
 
@@ -176,6 +220,7 @@ def _leaves(exc: BaseException) -> list[BaseException]:
 # Exceptions that end a run with status ``limit``: the usage limits, the wall clock, and
 # the timeout of one model request (``harness_request_timeout_s``: the transport timeout
 # ``ModelTimeoutError``, or a ``request_timeout`` model setting ``ModelRequestTimeout``).
+OVER_CONTEXT_MARK = "exceed_context_size"
 LIMIT_EXCEPTIONS: tuple[type[BaseException], ...] = (
     UsageLimitExceeded,
     RunOverTime,
@@ -187,6 +232,15 @@ LIMIT_EXCEPTIONS: tuple[type[BaseException], ...] = (
 def _limit_of(exc: BaseException) -> BaseException | None:
     """The limit exception (``LIMIT_EXCEPTIONS``) in ``exc``, if any."""
     return next((e for e in _leaves(exc) if isinstance(e, LIMIT_EXCEPTIONS)), None)
+
+
+def _is_over_context(exc: BaseException) -> bool:
+    """True when a model request was rejected because the context was too long: the
+    server error type ``exceed_context_size`` is in the text or the body of ``exc``."""
+    for e in _leaves(exc):
+        if OVER_CONTEXT_MARK in f"{e} {getattr(e, 'body', '')!s}":
+            return True
+    return False
 
 
 def _first_doc_line(func: Callable[..., Any]) -> str:
@@ -234,7 +288,7 @@ class _Redactor:
         out = []
         for msg in messages:
             m = _FINDING_NO.match(msg)
-            labels = [label for part, label in PROBLEM_LABELS if part in msg] or ["other"]
+            labels = problem_labels(msg) or ["other"]
             where = m.group(1) if m else "statement"
             out.append({where: int(m.group(2)) if m else None, "problems": labels})
         return out
@@ -566,6 +620,9 @@ def run_question(
         if limit is not None:
             status = "limit"
             trace.event("limit", type=type(limit).__name__, reason=_first_line(limit))
+        elif _is_over_context(exc):
+            status = "over_context"
+            trace.event("over_context", type=type(exc).__name__, reason=_first_line(exc)[:200])
         else:
             status = "error"
             message = _scrub(_first_line(exc), settings)

@@ -261,7 +261,7 @@ def test_background_input_and_messages():
     msgs = build_messages("background", row)
     assert msgs[0] == {"role": "system", "content": PROMPTS["background"]}
     assert PASSAGE in msgs[1]["content"]
-    for word in ("1 to 4", "no numbers", "quote"):
+    for word in ("1 to 4", "no values", "IL-18", "quote"):
         assert word in PROMPTS["background"]
 
 
@@ -277,6 +277,25 @@ def test_tool_question_parse():
     lit = {"id": "seed:8", "kind": "literature", "topic": "statin myopathy"}
     msgs = build_messages("tool_question", lit)
     assert json.loads(msgs[1]["content"]) == {"kind": "literature", "topic": "statin myopathy"}
+
+
+def test_tool_question_prompt_texts():
+    flat = " ".join(PROMPTS["tool_question"].split())
+    for text in (
+        "write one question about exactly one of these: the approval status, one section of "
+        "the current label (for example the indication or the boxed warning), or the clinical "
+        "trials of the topic substance. Name the substance with its common name. Ask for one "
+        "fact only.",
+        "ask a clinical or mechanism question about the topic (how it works, why it happens, "
+        "what it causes or how it presents) that general medical training answers. Do not "
+        "ask what a term means or which term, code or identifier it has, and ask for no "
+        "exact value (no code, dose, count or date).",
+        "what a new clinical practice guideline of the event recommends. For an event, ask "
+        "only about the contents of a guideline, never about approvals, label changes, "
+        "boxed warnings or safety communications.",
+        "for example what a LOINC code stands for, the EDQM standard term of a dose form",
+    ):
+        assert text in flat
 
 
 def test_tool_question_input_checks():

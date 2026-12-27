@@ -16,3 +16,6 @@ accelerate==1.16.0
 datasets==4.8.5
 huggingface_hub==1.33.0
 torch==2.14.1
+# export reads the model card fields through episteme.config, which imports dotenv
+# (Colab has it preinstalled; the RunPod image does not: round 1 export failed without it).
+python-dotenv==1.2.4

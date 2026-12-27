@@ -115,9 +115,9 @@ def test_every_function_sets_search_path_with_pg_temp_last(path):
 
 def test_owner_read_list_matches_the_migration():
     """The owner's SELECT list is every episteme relation a function body reads (the
-    API migrations 0015 to 0023; 0017 reads mesh_qualifier; the 0018 functions read
+    API migrations 0015 to 0024; 0017 reads mesh_qualifier; the 0018 functions read
     mesh_term and mesh_term_vec; 0019 reads article_passage; 0020 reads
-    label_section_release)."""
+    label_section_release; 0024 reads onto_term and onto_term_vec)."""
     code = _migration_code() + "".join(
         _code(MIGRATIONS / name)
         for name in (
@@ -129,6 +129,7 @@ def test_owner_read_list_matches_the_migration():
             "0021_passages_articles_first.sql",
             "0022_passages_probe_fence.sql",
             "0023_passage_time_budget.sql",
+            "0024_ontology_terms.sql",
         )
     )
     read = set(re.findall(r"\b(?:FROM|JOIN)\s+episteme\.([a-z_0-9]+)", code))
@@ -477,6 +478,12 @@ CALLS: dict[str, list[tuple[str, tuple]]] = {
     "match_terms": [("SELECT * FROM episteme_api.match_terms(%s)", ("liver diseases",))],
     "suggest_terms": [
         ("SELECT * FROM episteme_api.suggest_terms(%s::public.halfvec, %s)", (_VEC, _REV))
+    ],
+    "find_terms": [
+        (
+            "SELECT * FROM episteme_api.find_terms(%s, %s::public.halfvec, %s, %s::text[])",
+            ("liver diseases", _VEC, _REV, ["mesh", "go"]),
+        )
     ],
     "search_terms": [
         (

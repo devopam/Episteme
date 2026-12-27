@@ -10,6 +10,8 @@ from episteme.train.model_card import MEDQUAD_ATTRIBUTION, default_card, render
 def _card(**over) -> dict:
     card = default_card("Qwen/Qwen3-4B", "deepseek-flash")
     card.update(
+        round="r1",
+        data_repo="episteme-sft-r1-data",
         slice_manifest_hash="a" * 64,
         licence_classes=["cc0", "cc-by"],
         scores={"medqa": {"base": 0.61, "tuned": 0.63}, "pubmedqa": 0.7},
@@ -44,6 +46,7 @@ def test_card_rejects_datasets_without_medquad_line():
         "teacher",
         "scores",
         "round",
+        "data_repo",
     ],
 )
 def test_card_missing_key_raises(key):
@@ -78,6 +81,12 @@ def test_default_card_values():
     assert card["base_licence"] == "apache-2.0"
     assert card["teacher"] == "deepseek-flash"
     assert default_card("Qwen/Qwen3-1.7B", "other-model")["teacher"] == "other-model"
-    assert card["round"] == "r1"
-    assert card["data_repo"] == "episteme-sft-r1-data"
+    assert "round" not in card and "data_repo" not in card
     assert card["datasets"][0] == ("MedQuAD, Ben Abacha and Demner-Fushman (2019), CC BY 4.0")
+
+
+def test_card_without_data_repo_raises():
+    card = _card()
+    del card["data_repo"]
+    with pytest.raises(KeyError, match="data_repo"):
+        render(card)

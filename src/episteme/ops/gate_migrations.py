@@ -9,8 +9,9 @@ creates, read-only (``to_regclass``, ``information_schema.columns``,
 A marker is ``table:<schema>.<name>``, ``column:<schema>.<table>.<column>``,
 ``index:<schema>.<name>``, ``virtual:<schema>.<table>.<column>`` (the column is a
 VIRTUAL generated column, ``pg_attribute.attgenerated = 'v'``) or
-``function:<schema>.<name>(<argument types>)`` (``to_regprocedure`` finds that exact
-signature, so another overload of the name does not count) or
+``function:<schema>.<name>(<argument types>)`` (found in ``pg_proc`` by name and exact
+argument types, so another overload does not count; catalogs only, because the app role
+has no USAGE on ``episteme_api``) or
 ``function_body:<schema>.<name>(<argument types>):<text>`` (that function exists and its
 body, ``pg_proc.prosrc``, contains ``<text>``: it tells a migration that only replaces a
 function body from the one before it). Every migration
@@ -122,6 +123,11 @@ MIGRATION_MARKERS: dict[str, list[str]] = {
         "function_body:episteme_api.search_passages(text[], boolean)"
         ":limit_for('passage_time_budget_ms')",
     ],
+    "0024_ontology_terms.sql": [
+        "table:episteme.onto_term",
+        "table:episteme.onto_term_vec",
+        "function:episteme_api.find_terms(text,public.halfvec,text,text[],integer)",
+    ],
 }
 
 DEFERRED_MIGRATIONS: dict[str, str] = {
@@ -130,6 +136,43 @@ DEFERRED_MIGRATIONS: dict[str, str] = {
         "not applied in production (checked 2026-10-21)"
     ),
 }
+
+
+# Catalog lookup of a function by exact argument types. It needs no USAGE on the
+# function's schema (``to_regprocedure`` does, and ``episteme_app`` has none on
+# ``episteme_api``). A type that ``to_regtype`` cannot resolve gives a NULL element,
+# which never equals the stored ``proargtypes``.
+_FUNCTION_FROM = (
+    "SELECT 1 FROM pg_catalog.pg_proc p "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+    "WHERE n.nspname = %s AND p.proname = %s "
+    "AND p.proargtypes::pg_catalog.oid[] = ARRAY("
+    "SELECT pg_catalog.to_regtype(u.t)::pg_catalog.oid "
+    "FROM pg_catalog.unnest(%s::pg_catalog.text[]) WITH ORDINALITY AS u(t, o) ORDER BY u.o)"
+)
+
+
+def _split_signature(ref: str, marker: str) -> tuple[str, str, list[str]]:
+    """``schema.name(type, type)`` -> (schema, name, [types]). Splits the types on
+    top-level commas (a comma inside parentheses, as in ``numeric(10,2)``, stays)."""
+    head, paren, rest = ref.partition("(")
+    if not paren or not rest.endswith(")") or "." not in head:
+        raise ValueError(f"function marker needs <schema>.<name>(<argument types>): {marker}")
+    schema, _, name = head.partition(".")
+    types: list[str] = []
+    depth, start = 0, 0
+    body = rest[:-1]
+    for i, ch in enumerate(body):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            types.append(body[start:i].strip())
+            start = i + 1
+    if body.strip():
+        types.append(body[start:].strip())
+    return schema, name, types
 
 
 def _present(cur: Any, marker: str) -> bool:
@@ -160,17 +203,19 @@ def _present(cur: Any, marker: str) -> bool:
             (schema, table, column),
         )
     elif kind == "function":
-        if "(" not in ref:
-            raise ValueError(f"function marker needs argument types: {marker}")
-        cur.execute("SELECT to_regprocedure(%s) IS NOT NULL", (ref,))
+        schema, name, types = _split_signature(ref, marker)
+        cur.execute(
+            "SELECT EXISTS (" + _FUNCTION_FROM + ")",
+            (schema, name, types),
+        )
     elif kind == "function_body":
         signature, sep, text = ref.partition("):")
         if not sep or "(" not in signature or not text:
             raise ValueError(f"function_body marker needs <signature>:<text>: {marker}")
+        schema, name, types = _split_signature(signature + ")", marker)
         cur.execute(
-            "SELECT coalesce((SELECT pg_catalog.strpos(p.prosrc, %s) > 0 FROM pg_catalog.pg_proc p "
-            "WHERE p.oid = pg_catalog.to_regprocedure(%s)), false)",
-            (text, signature + ")"),
+            "SELECT EXISTS (" + _FUNCTION_FROM + " AND pg_catalog.strpos(p.prosrc, %s) > 0)",
+            (schema, name, types, text),
         )
     else:
         raise ValueError(f"unknown migration marker: {marker}")

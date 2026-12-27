@@ -375,9 +375,13 @@ def test_gate_targets():
         r["facts_carried"] = f  # mean 0.8, but one drug-fact question carries none
     assert not gate(zero, None)["facts_carried_80"]
     assert not gate(rows(n_drug=0), None)["facts_carried_80"]  # no drug-fact rows
-    # No question ends in an error; limit and no_supported_answer count.
+    # No question ends in an error; limit, over_context and no_supported_answer count.
     at = rows()
-    at[1]["status"], at[2]["status"] = "limit", "no_supported_answer"
+    at[1]["status"], at[2]["status"], at[3]["status"] = (
+        "limit",
+        "no_supported_answer",
+        "over_context",
+    )
     assert gate(at, None)["no_errors"]
     over = rows()
     over[3]["status"] = "error"
@@ -589,3 +593,11 @@ def test_reader_tools_factory_makes_one_question_service(monkeypatch, tmp_path):
     first, second = factory(EvidenceStore()), factory(EvidenceStore())
     assert len(made) == 1
     assert first._service is second._service and first.store is not second.store
+
+
+def test_value_in_background_is_an_invented_label():
+    from episteme.harness.qa.score import INVENTED_LABELS, UNSUPPORTED_LABELS, _labels
+
+    assert "value in background" in INVENTED_LABELS
+    assert _labels("value in background") & INVENTED_LABELS
+    assert "repeated" not in INVENTED_LABELS | UNSUPPORTED_LABELS

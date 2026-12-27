@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import random
 import re
 from collections.abc import Callable
@@ -38,6 +39,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from episteme.config import get_settings
+from episteme.harness.qa.capture import OUTPUT_TOOL
 from episteme.sft.examples import Abstain, Background, GroundedQA
 from episteme.sft.manifest import write_manifest
 from episteme.sft.medquad import MedQuADExample
@@ -325,6 +327,71 @@ def _cpt_count(train: list[dict], share: float, cpt_tokens: int | None) -> int:
     return max(0, min(count, len(train)))
 
 
+def estimate_train_tokens(
+    records: list[dict], *, epochs: int, max_seq_len: int, tokens_per_word: float
+) -> dict[str, Any]:
+    """The training tokens of ``records`` (a train split): whitespace words of each record
+    (``_tokens``) times ``tokens_per_word``, each record capped at ``max_seq_len`` (a longer
+    record is cut or dropped by the trainer; ``records_over_max_seq_len`` counts them).
+    ``tokens_per_epoch`` times ``epochs`` is ``tokens_total``, for a comparison with the
+    ``max_hours`` of the run config and the measured tokens per hour. An estimate: the
+    word count is not the tokenizer's, so ``tokens_per_word`` is a setting of the plan."""
+    words = per_epoch = over = 0
+    for rec in records:
+        n = _tokens(rec)
+        words += n
+        tokens = math.ceil(n * tokens_per_word)
+        if tokens > max_seq_len:
+            over += 1
+            tokens = max_seq_len
+        per_epoch += tokens
+    return {
+        "records": len(records),
+        "words": words,
+        "tokens_per_word": tokens_per_word,
+        "epochs": epochs,
+        "max_seq_len": max_seq_len,
+        "records_over_max_seq_len": over,
+        "tokens_per_epoch": per_epoch,
+        "tokens_total": per_epoch * epochs,
+    }
+
+
+def _check_shares(
+    counts: dict[str, int], min_share: dict[str, float], max_share: dict[str, float]
+) -> None:
+    """Raise ``ValueError`` when the share of a kind in the train records is outside its
+    bound. ``counts`` holds ``<kind>_train`` record counts."""
+    kinds = sorted(k[: -len("_train")] for k in counts if k.endswith("_train") and k != "train")
+    total = sum(counts[f"{k}_train"] for k in kinds)
+    problems: list[str] = []
+    for bound, limits in (("min", min_share), ("max", max_share)):
+        for kind, limit in sorted(limits.items()):
+            share = counts.get(f"{kind}_train", 0) / total if total else 0.0
+            if (bound == "min" and share < limit) or (bound == "max" and share > limit):
+                problems.append(f"{kind} share {share:.3f} is outside {bound} {limit}")
+    if problems:
+        raise ValueError("train split shares: " + "; ".join(problems))
+
+
+# The record kind whose rows can be lookup rows (spec 8: the lookup share is a share of
+# tool-use records; ``episteme.sft.trajectories.KIND``, not imported here).
+LOOKUP_RECORD_KIND = "tool_use"
+
+
+def _is_lookup(kind: str, group: list[dict]) -> bool:
+    """A ``tool_use`` row is a lookup row when one of its records has an assistant tool
+    call other than ``final_result`` (spec 8: lookup records; a model-only run calls no
+    tool). A row of another kind is never one."""
+    return kind == LOOKUP_RECORD_KIND and any(
+        (call.get("function") or {}).get("name") != OUTPUT_TOOL
+        for rec in group
+        for msg in rec.get("messages") or []
+        if msg.get("role") == "assistant"
+        for call in msg.get("tool_calls") or []
+    )
+
+
 def assemble(
     inputs: dict[str, Path],
     out_dir: Path,
@@ -333,6 +400,10 @@ def assemble(
     seed: int,
     cpt_chat_share: float = 0.05,
     cpt_tokens: int | None = None,
+    min_share: dict[str, float] | None = None,
+    max_share: dict[str, float] | None = None,
+    min_lookup_share: float | None = None,
+    train_estimate: dict[str, Any] | None = None,
 ) -> dict:
     """Assemble one training round from training records (``{kind: path}``).
 
@@ -343,8 +414,18 @@ def assemble(
     ``cpt_chat_share * len(train)`` when ``cpt_tokens`` is None, at most all of train.
 
     Returns ``{"counts": ..., "shortfall": {kind: rows short}, "config_hash": ...}``.
+    ``min_share`` and ``max_share`` (``{kind: fraction}``) bound the share of a kind in
+    the records of the ``train`` split (a ``tool_use`` row has two records).
+    ``min_lookup_share`` bounds the share of lookup records in the ``train`` split: the
+    records of ``tool_use`` rows that call a tool other than ``final_result``
+    (``_is_lookup``; spec 8).
+    ``counts["train_lookup"]`` holds that record count, and the manifest and the result
+    hold ``lookup_share`` (0.0 for an empty train split).
     Raises ``ValueError`` before writing anything for a kind without a target, a record
-    of another kind or without a row, or a record from ``EVAL_ONLY_SOURCES``."""
+    of another kind or without a row, a record from ``EVAL_ONLY_SOURCES``, or a share
+    outside its bound. ``train_estimate`` (``epochs``, ``max_seq_len``, ``tokens_per_word``)
+    adds ``estimate_train_tokens`` of the train split to the manifest (``train_tokens``) and
+    to the result."""
     no_target = sorted(set(inputs) - set(targets))
     if no_target:
         raise ValueError(f"no target for kinds {no_target}")
@@ -364,6 +445,7 @@ def assemble(
     counts: dict[str, int] = {}
     shortfall: dict[str, int] = {}
     split_groups: dict[str, list[list[dict]]] = {s: [] for s in SPLITS}
+    train_lookup = 0
     for kind in sorted(set(targets) | set(groups)):
         target = int(targets[kind])
         by_row = groups.get(kind, {})
@@ -382,7 +464,19 @@ def assemble(
             group = sorted(by_row[row], key=_record_key)
             split_groups[split].append(group)
             counts[f"{kind}_{split}"] += len(group)
+            if split == "train" and _is_lookup(kind, group):
+                train_lookup += len(group)
 
+    # Not a ``<kind>_train`` key: ``_check_shares`` sums those as the train total.
+    counts["train_lookup"] = train_lookup
+    _check_shares(counts, min_share or {}, max_share or {})
+    n_train = sum(len(g) for g in split_groups["train"])
+    lookup_share = train_lookup / n_train if n_train else 0.0
+    if min_lookup_share is not None and lookup_share < min_lookup_share:
+        raise ValueError(
+            f"train split shares: lookup share {lookup_share:.3f} is outside min "
+            f"{min_lookup_share} ({train_lookup} lookup records of {n_train})"
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
     split_records: dict[str, list[dict]] = {}
     for split in SPLITS:
@@ -410,12 +504,22 @@ def assemble(
         "token_count": "whitespace words of message texts and tool-call arguments",
         "eval_only_sources": list(EVAL_ONLY_SOURCES),
     }
+    extra: dict[str, Any] = {"shortfall": shortfall, "lookup_share": lookup_share}
+    result: dict[str, Any] = {
+        "counts": counts,
+        "shortfall": shortfall,
+        "lookup_share": lookup_share,
+    }
+    if train_estimate is not None:
+        extra["train_tokens"] = result["train_tokens"] = estimate_train_tokens(
+            train, **train_estimate
+        )
     digest = write_manifest(
         out_dir / "manifest.json",
         "round",
         inputs=manifest_inputs,
         counts=counts,
         config=config,
-        extra={"shortfall": shortfall},
+        extra=extra,
     )
-    return {"counts": counts, "shortfall": shortfall, "config_hash": digest}
+    return {**result, "config_hash": digest}
