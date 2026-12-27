@@ -191,6 +191,8 @@ class FakeService:
 
     def find_terms(self, text, systems=None):
         self.calls.append((text, systems))
+        if text == "refused":
+            raise ValueError("systems must be some of mesh, mondo, hpo, go, reactome")
         notes = [f'close matches: "{text}" in go; choose'] if text in self.close_texts else []
         return {"terms": [], "notes": notes, "conclusive": False}
 
@@ -220,6 +222,14 @@ def test_probe_limit_and_progress():
     assert len(service.calls) == 2 and recapture == []
     assert counts["calls_probed"] == 2 and counts["calls_distinct"] == 5
     assert lines and lines[-1].startswith("probe: 2/2")
+
+
+def test_probe_counts_a_refused_call_and_goes_on():
+    kept = _kept(make_row("a", find_text="refused"), make_row("b", find_text="x"))
+    service = FakeService({"x"})
+    recapture, counts = reuse.probe_close_twins(kept, service)
+    assert [r["row"] for r in recapture] == ["b"]
+    assert counts["calls_refused"] == 1 and counts["calls_close"] == 1
 
 
 # -- the step and the CLI ---------------------------------------------------------------

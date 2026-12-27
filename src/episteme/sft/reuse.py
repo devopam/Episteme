@@ -322,7 +322,9 @@ def probe_close_twins(
     """Re-run the ``find_terms`` calls of the kept rows with ``service.find_terms(text,
     systems)``. Distinct calls (by text and systems) run once, in first-seen order, at
     most ``limit`` of them. Returns the re-capture list (one entry per row with a call
-    that now has a ``close matches:`` note) and the counts."""
+    that now has a ``close matches:`` note) and the counts. A call that ``find_terms``
+    refuses (``ValueError``, for example a system outside the ontology systems) got the
+    same refusal in round 2: it is counted in ``calls_refused`` and is not a close match."""
     order: dict[tuple[str, tuple[str, ...] | None], None] = {}
     per_row: dict[str, list[tuple[str, tuple[str, ...] | None]]] = {}
     for row, steps in kept.items():
@@ -333,8 +335,13 @@ def probe_close_twins(
     distinct = list(order)
     todo = distinct if limit is None else distinct[:limit]
     close: dict[tuple[str, tuple[str, ...] | None], bool] = {}
+    refused = 0
     for n, (text, systems) in enumerate(todo, start=1):
-        result = service.find_terms(text, list(systems) if systems is not None else None)
+        try:
+            result = service.find_terms(text, list(systems) if systems is not None else None)
+        except ValueError:
+            refused += 1
+            result = None
         notes = (result or {}).get("notes") or []
         close[(text, systems)] = any(str(x).startswith(CLOSE_PREFIX) for x in notes)
         if progress and (n % 50 == 0 or n == len(todo)):
@@ -358,6 +365,7 @@ def probe_close_twins(
         "calls_distinct": len(distinct),
         "calls_probed": len(todo),
         "calls_close": sum(close.values()),
+        "calls_refused": refused,
         "rows_recapture": len(recapture),
     }
     return recapture, counts
