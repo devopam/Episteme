@@ -151,12 +151,63 @@ def test_low_score_not_conclusive_gives_gap_note():
     assert 'no conclusive match: "pyrexia" in mesh, hpo' in out["notes"]
 
 
-def test_close_second_not_conclusive():
+def test_close_second_returns_close_candidates():
+    # Best 0.9 is at least min_score; the margin 0.05 is under 0.1: both are candidates.
     db = FakeDB(vector_rows=[_row("HP:1", score=0.9), _row("HP:2", score=0.85)])
     svc, _ = _service(db, min_score=0.5, min_margin=0.1)
     out = svc.find_terms("pyrexia")
+    assert out["conclusive"] is False
+    assert [t["element_id"] for t in out["terms"]] == ["HP:1", "HP:2"]
+    assert [t["n"] for t in out["terms"]] == [1, 2]
+    assert 'close matches: "pyrexia" in mesh, mondo, hpo, go, reactome' in out["notes"][-1]
+    assert out["notes"][-1].endswith("; choose by the label or say that none fits")
+    assert not any(n.startswith("no conclusive match") for n in out["notes"])
+
+
+def test_close_twins_import_export():
+    db = FakeDB(
+        vector_rows=[
+            _row("HP:10", score=0.980, label="label import"),
+            _row("HP:11", score=0.980, label="label export"),
+            _row("HP:12", score=0.90, label="label other"),
+            _row("GO:1", system="go", score=0.99, label="label other system"),
+        ]
+    )
+    # GO:1 is the best element; its own system has no other element, so it is conclusive.
+    svc, _ = _service(db, min_score=0.95, min_margin=0.03)
+    assert svc.find_terms("trade")["conclusive"] is True
+    db = FakeDB(
+        vector_rows=[
+            _row("HP:10", score=0.995, label="label import"),
+            _row("HP:11", score=0.995, label="label export"),
+            _row("HP:12", score=0.90, label="label other"),
+            _row("GO:1", system="go", score=0.97, label="label other system"),
+        ]
+    )
+    svc, _ = _service(db, min_score=0.95, min_margin=0.03)
+    out = svc.find_terms("trade", ["hpo", "go"])
+    assert out["conclusive"] is False
+    # Candidates of the best element's system with a score at least min_score.
+    assert [t["label"] for t in out["terms"]] == ["label import", "label export"]
+    assert out["notes"][-1] == (
+        'close matches: "trade" in hpo, go; choose by the label or say that none fits'
+    )
+
+
+def test_close_candidates_keep_limit_and_one_row_per_element():
+    rows = [_row(f"HP:{i}", score=0.97) for i in range(5)] + [_row("HP:0", score=0.96)]
+    svc, _ = _service(FakeDB(vector_rows=rows), min_score=0.95, min_margin=0.03, keep=3)
+    out = svc.find_terms("x")
+    assert out["conclusive"] is False
+    assert [t["element_id"] for t in out["terms"]] == ["HP:0", "HP:1", "HP:2"]
+
+
+def test_weak_best_score_gives_no_terms_and_no_conclusive_match():
+    db = FakeDB(vector_rows=[_row("HP:1", score=0.935), _row("HP:2", score=0.935)])
+    svc, _ = _service(db, min_score=0.95, min_margin=0.03)
+    out = svc.find_terms("x")
     assert out["conclusive"] is False and out["terms"] == []
-    assert 'no conclusive match: "pyrexia" in mesh, mondo, hpo, go, reactome' in out["notes"]
+    assert out["notes"][-1].startswith("no conclusive match:")
 
 
 def test_margin_is_against_another_element_not_the_same_one():
@@ -358,7 +409,10 @@ def test_conclusive_rule_sees_same_system_competitor_beyond_keep():
     for keep in (2, 10):
         svc, _ = _service(FakeDB(vector_rows=rows), min_score=0.95, min_margin=0.03, keep=keep)
         out = svc.find_terms("x")
-        assert out["conclusive"] is False and out["terms"] == []
+        # Not conclusive on the margin; the close twins are the hpo elements only.
+        assert out["conclusive"] is False
+        assert [t["element_id"] for t in out["terms"]] == ["HP:A", "HP:B"]
+        assert out["notes"][-1].startswith("close matches:")
 
 
 def test_exact_match_skips_encoder_and_rescore():

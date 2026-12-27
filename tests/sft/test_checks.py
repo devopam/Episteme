@@ -219,9 +219,8 @@ def test_background_check_allows_digits_in_names():
 @pytest.mark.parametrize(
     "item",
     [
-        "Dose below 30 mL/min.",
-        "Give 500 mg twice daily.",
-        "Approved in 2019.",
+        "The LOINC code for HbA1c is 4548-4.",
+        "HP:0002650 is scoliosis.",
         'It says "stop".',
         "It says “stop”.",
         "See PMC123.",
@@ -234,6 +233,20 @@ def test_background_check_allows_digits_in_names():
 def test_background_check_rejects(item):
     assert check_background(_bg(item))
     assert run_checks(_bg(item))
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "Dose below 30 mL/min.",
+        "Give 500 mg twice daily.",
+        "Approved in 2019.",
+        "Tachycardia is a heart rate of more than 100 beats per minute.",
+    ],
+)
+def test_background_check_allows_general_values(item):
+    # Owner 2026-12-27: numbers are not banned in Background.
+    assert check_background(_bg(item)) == []
 
 
 def test_background_check_counts_items():
@@ -254,16 +267,12 @@ def test_background_check_name_tokens_are_not_values():
 
 @pytest.mark.parametrize(
     "item",
-    [
-        "A count of 1500 patients was seen.",
-        "The level is 2.5 here.",
-        "Take it twice daily 3 times a day.",
-    ],
+    ["A count of 1500 patients was seen.", "The level is 2.5 here."],
 )
-def test_background_check_standalone_numbers_flagged(item):
-    assert check_background(_bg(item))
+def test_background_check_standalone_numbers_allowed(item):
+    assert check_background(_bg(item)) == []
 
 
-@pytest.mark.parametrize("item", ["The risk fell (HR-0.65).", "See PMID-12345678 for it."])
-def test_check_background_flags_ids_and_statistics_that_look_like_names(item):
+@pytest.mark.parametrize("item", ["See PMID-12345678 for it.", "See PMID 12345678 for it."])
+def test_check_background_flags_ids_that_look_like_names(item):
     assert check_background(_bg(item))

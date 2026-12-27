@@ -162,11 +162,11 @@ Rules:
   statement to what its cited result says.
 - List every gap note of the tool results in gaps. A gap note starts with one of: {gaps}.
 - Put general medical knowledge that no tool result states in background, without ids,
-  quotes or numbers from tool results. Background is never cited and never replaces a
-  cited statement.
-- Background holds descriptive medical language. Names may hold digits (for example IL-18,
-  CYP3A4, type 2 diabetes). Background gives no exact value: no dose, count, rate, date,
-  year, code or id.
+  quotes from tool results. Background is never cited and never replaces a cited
+  statement.
+- Background may hold general medical values (for example a threshold). It gives no code
+  or id, and no number that a tool result of this run states: such a number is cited, not
+  put in background. Names may hold digits (for example IL-18, CYP3A4, type 2 diabetes).
 - For an ontology element, cite its term id exactly as find_terms gives it; when
   find_terms gives no conclusive match, say so in gaps.
 - Write each statement once. Do not repeat a statement or a citation.

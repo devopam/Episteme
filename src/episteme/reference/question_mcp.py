@@ -158,6 +158,28 @@ def vector_lead(terms: list[dict[str, Any]]) -> tuple[float, float | None] | Non
     return top["score"], (top["score"] - max(others) if others else None)
 
 
+def close_candidates(terms: list[dict[str, Any]], min_score: float) -> list[dict[str, Any]]:
+    """The close twins of a result that is not conclusive: when the best vector score is at
+    least ``min_score`` (the result fails only on the margin), the elements of the best
+    element's system with a score of at least ``min_score``, best first, one row per
+    element. Empty when the best score is under ``min_score`` (a weak match)."""
+    scored = [t for t in terms if t.get("score") is not None]
+    if not scored:
+        return []
+    top = max(scored, key=lambda t: t["score"])
+    if top["score"] < min_score:
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[Any] = set()
+    for t in scored:  # ``terms`` is sorted best first
+        if t.get("system") != top.get("system") or t["score"] < min_score:
+            continue
+        if t["element_id"] not in seen:
+            seen.add(t["element_id"])
+            out.append(t)
+    return out
+
+
 def _cosine(a: list[float], b: Any) -> float:
     """Cosine of two vectors (0.0 when one has no length)."""
     bf = [float(x) for x in b]
@@ -708,6 +730,11 @@ class QuestionService:
         or the best vector score is at least ``find_terms_min_score`` and leads the best
         score of another element of its own system by at least ``find_terms_min_margin``
         (no other element in that system passes the margin; ``terms_conclusive``). A result
+        that fails only on the margin, with a best vector score of at least
+        ``find_terms_min_score``, returns the close candidates (the elements of the best
+        element's system with a score of at least ``find_terms_min_score``, one row each, at
+        most ``find_terms_keep``), ``conclusive`` false, and the note ``close matches:
+        "<text>" in <systems>; choose by the label or say that none fits``. Any other result
         that is not conclusive has no terms and the note ``no conclusive match: "<text>" in
         <systems>``. ``n`` is the 1-based rank of a term in ``terms``. The SQL notes pass
         through. No question log line: the text of this call is a term, not a question."""
@@ -718,8 +745,16 @@ class QuestionService:
         )
         if not conclusive:
             searched = [s for s in ONTOLOGY_SYSTEMS if systems is None or s in systems]
-            notes.append(f'no conclusive match: "{text}" in {", ".join(searched)}')
-            terms = []
+            close = close_candidates(terms, settings.find_terms_min_score)
+            if close:
+                notes.append(
+                    f'close matches: "{text}" in {", ".join(searched)}; '
+                    "choose by the label or say that none fits"
+                )
+                terms = close[: settings.find_terms_keep]
+            else:
+                notes.append(f'no conclusive match: "{text}" in {", ".join(searched)}')
+                terms = []
         else:
             terms = terms[: settings.find_terms_keep]
         for i, t in enumerate(terms, start=1):
@@ -1268,9 +1303,10 @@ def build_server(service: QuestionService) -> MCPServer:
     async def find_terms(text: str, systems: list[str] | None = None) -> dict[str, Any]:
         """Find ontology terms for a text. systems: some of mesh, mondo, hpo, go, reactome
         (default all). Exact matches first, then MedCPT matches; the score of a MedCPT match
-        is a cosine (-1 to 1; an exact match has none). conclusive is false, with
-        no terms, when no exact match exists and the best vector match is too weak or too
-        close to another element: see notes."""
+        is a cosine (-1 to 1; an exact match has none). conclusive is false when no exact
+        match exists and the best vector match is too weak (no terms; note "no conclusive
+        match") or too close to another element (the close candidates are the terms; note
+        "close matches": choose by the label, or say that none fits)."""
         try:
             return await anyio.to_thread.run_sync(service.find_terms, text, systems)
         except ValueError as exc:

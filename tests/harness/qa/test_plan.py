@@ -161,5 +161,9 @@ def test_answer_prompt_rules():
         "explains the concept without the value.",
     ):
         assert text in flat
+    assert "Background may hold general medical values (for example a threshold)" in flat
+    assert "gives no code or id" in flat
+    assert "no number that a tool result of this run states" in flat
+    assert "no dose, count, rate, date" not in flat
     assert flat.rindex("- When the tool results do not answer") > flat.index("- Call only")
     assert "loinc" not in flat.lower() and "edqm" not in flat.lower()
