@@ -4,6 +4,9 @@
 in the current system prompts, and with ``--probe`` re-run their ``find_terms`` calls
 against the database (reader role) to list the rows that need a new capture. No teacher
 call.
+
+``judge-filter`` (round 3 step 2, spec 5.3): check the own-knowledge records with the judge
+(a paid call) and drop the ones that fail; ``--count`` only counts and estimates.
 """
 
 from __future__ import annotations
@@ -13,7 +16,7 @@ import sys
 from typing import Any
 
 from episteme import config
-from episteme.sft import reuse
+from episteme.sft import judge_filter, reuse
 
 
 def _service(settings: Any) -> tuple[Any, Any]:
@@ -21,6 +24,48 @@ def _service(settings: Any) -> tuple[Any, Any]:
 
     db = ReaderDB(reader_conninfo(settings), settings.passage_statement_timeout_s)
     return QuestionService(db, None, settings=lambda: settings), db
+
+
+def _judge_filter(args: Any, out: Any, err: Any, teacher_factory: Any = None) -> int:
+    import json
+
+    from episteme.sft.teacher import Teacher, TeacherError
+
+    try:
+        settings = config.get_settings()
+        cap = judge_filter.token_cap(args.budget_usd, args.usd_per_m_tokens)
+        if args.count:
+            records = judge_filter.load_records(args.in_paths, args.background_paths)
+            result = judge_filter.count_candidates(
+                records,
+                max_tokens=settings.judge_max_tokens,
+                usd_per_m_tokens=args.usd_per_m_tokens,
+            )
+        else:
+            from dataclasses import replace
+
+            factory = teacher_factory or Teacher.from_settings
+            teacher = factory(replace(settings, teacher_budget_tokens=cap))
+            result = judge_filter.run_judge_filter(
+                args.in_paths,
+                args.out,
+                settings,
+                teacher,
+                cap_tokens=cap,
+                background_paths=args.background_paths,
+                progress=lambda m: print(m, file=err, flush=True),
+            )
+    except (
+        reuse.ReuseError,
+        judge_filter.JudgeFilterError,
+        config.ConfigError,
+        TeacherError,
+        OSError,
+    ) as exc:
+        print(f"judge-filter: {exc}", file=err)
+        return 2
+    print(json.dumps(result, indent=1), file=out)
+    return 0
 
 
 def main(argv: list[str] | None = None, out: Any = None, err: Any = None) -> int:
@@ -32,7 +77,22 @@ def main(argv: list[str] | None = None, out: Any = None, err: Any = None) -> int
     p.add_argument("--out", required=True, help="output directory")
     p.add_argument("--probe", action="store_true", help="re-run find_terms calls (database)")
     p.add_argument("--limit", type=int, default=None, help="probe at most N distinct calls")
+    j = sub.add_parser("judge-filter", help="drop own-knowledge records that the judge fails")
+    j.add_argument("--in", dest="in_paths", action="append", required=True, help="records JSONL")
+    j.add_argument(
+        "--background-in",
+        dest="background_paths",
+        action="append",
+        default=[],
+        help="round file; only its background records are read",
+    )
+    j.add_argument("--out", required=True, help="output directory (re-run to resume)")
+    j.add_argument("--count", action="store_true", help="count and estimate only; no call")
+    j.add_argument("--budget-usd", type=float, default=judge_filter.DEFAULT_BUDGET_USD)
+    j.add_argument("--usd-per-m-tokens", type=float, default=judge_filter.DEFAULT_USD_PER_M_TOKENS)
     args = parser.parse_args(argv)
+    if args.cmd == "judge-filter":
+        return _judge_filter(args, out, err)
     if args.limit is not None and (args.limit < 1 or not args.probe):
         print("reuse: --limit needs --probe and a value of 1 or more", file=err)
         return 2

@@ -3382,6 +3382,25 @@ uv run python -m episteme.sft reuse --in D:/episteme/sft_r2/stage_b/tool_use_joi
 5. With `--probe` the command runs each distinct `find_terms` call (text and systems) of the kept rows against the database as the reader role. A row with a call that now returns a `close matches:` note goes to `recapture.jsonl` and out of `records.jsonl`. `--limit N` probes the first N distinct calls only (a sample run first). The probe prints its progress to stderr. Run it as the only heavy database job.
 6. Output files in `--out`: `records.jsonl` (kept rows), `dropped.jsonl` (row, reason, detail), `recapture.jsonl` (row, question, kind, the calls), `manifest.json` (counts per reason, probe counts, `prompt_digest`, input sha256).
 
+**Round 3 step 2: judge filter (spec section 5.3).** A paid call. The judge (`harness/qa/judge.py`, the `model_only` rule) checks the own-knowledge records. A record that the judge fails is dropped.
+
+```bash
+# 1. Count and estimate. No call.
+uv run python -m episteme.sft judge-filter --count --out D:/episteme/sft_r3/judge \
+  --in D:/episteme/sft_r3/reuse/records.jsonl \
+  --background-in D:/episteme/sft_r2/round/train.jsonl \
+  --background-in D:/episteme/sft_r2/round/validation.jsonl \
+  --background-in D:/episteme/sft_r2/round/test.jsonl
+# 2. Run. Same command without --count. To resume, start it again with the same --out.
+```
+
+1. Candidates: the `answer` record of each `model_only` `tool_use` row (from `--in`) and each `background` record (from `--in` and `--background-in`). `--background-in` reads the `background` records of a round file only, so the `tool_use` rows that the reuse step dropped do not come back. All other records pass through.
+2. The judge reads the question and the answer as the harness renders it. The `plan` record of a failed `tool_use` row is dropped with its `answer` record.
+3. The cap is a token count: `--budget-usd` (default 5) divided by `--usd-per-m-tokens` (default 0.54, the round 2 upper bound). There is no price setting in `config.py`. The step stops at the cap and writes what it judged.
+4. Each verdict is appended to `judged.jsonl` with its tokens. A re-run skips these records and counts their tokens against the cap. A record with no verdict (cap reached, failed call, reply with no JSON verdict) goes to `unjudged.jsonl`, not to `records.jsonl`. Five failed calls in a row stop the step (`stopped: failures`).
+5. Output files in `--out`: `records.jsonl` (judged ok and not candidates), `dropped.jsonl` (id, reason `judge_failed` or `unreadable_record`, the judge reason), `unjudged.jsonl`, `judged.jsonl`, `manifest.json` (counts, `complete`, `stopped`, tokens, `dropped_ids`, `prompt_digest`, `judge_digest`, input hashes).
+6. Size on the round 2 data: 320 `model_only` rows (the reuse dry run) and 1,500 `background` records (train 1,356, validation 84, test 60) make 1,820 calls. The prompts hold about 0.94 M tokens (0.51 USD). With the reply at its limit of `judge_max_tokens` for every call, the upper bound is 4.6 M tokens (2.5 USD), under the cap of 9.26 M tokens (5 USD).
+
 Statuses: `answered`, `no_supported_answer`, `limit` (a run limit ended the run; no answer is invented) and `error` (an exception; the gate fails on it).
 
 Trace files hold the full question and answer. They are in `EPISTEME_QA_TRACE_DIR/<date>/`, named `verify-<id>-<time>-<random>.json`. The traces of the second run of `--repeat` are named `verify-<id>-r2-<time>-<random>.json`. The `settings` event of each trace records the model server: the `/v1/models` list and the `build_info` and `model_path` of llama-server `/props`.
