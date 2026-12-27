@@ -159,7 +159,7 @@ def test_close_second_returns_close_candidates():
     assert out["conclusive"] is False
     assert [t["element_id"] for t in out["terms"]] == ["HP:1", "HP:2"]
     assert [t["n"] for t in out["terms"]] == [1, 2]
-    assert 'close matches: "pyrexia" in mesh, mondo, hpo, go, reactome' in out["notes"][-1]
+    assert out["notes"][-1].startswith('close matches: "pyrexia" in hpo; choose')
     assert out["notes"][-1].endswith("; choose by the label or say that none fits")
     assert not any(n.startswith("no conclusive match") for n in out["notes"])
 
@@ -190,7 +190,7 @@ def test_close_twins_import_export():
     # Candidates of the best element's system with a score at least min_score.
     assert [t["label"] for t in out["terms"]] == ["label import", "label export"]
     assert out["notes"][-1] == (
-        'close matches: "trade" in hpo, go; choose by the label or say that none fits'
+        'close matches: "trade" in hpo; choose by the label or say that none fits'
     )
 
 

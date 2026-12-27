@@ -117,7 +117,7 @@ from episteme.sft.batch import (
 )
 from episteme.sft.examples import ToolQuestion
 from episteme.sft.manifest import write_manifest
-from episteme.sft.render import RENDER_MODEL
+from episteme.sft.render import RENDER_MODEL, prompt_digest
 
 log = logging.getLogger(__name__)
 
@@ -923,6 +923,7 @@ def capture_trajectories(
             "verification_ids": sorted(str(e.get("id")) for e in verification),
             "today": today.isoformat(),
             "answer_policy": "checked_answer",
+            "prompt_digest": prompt_digest(),
             "max_plan_tools": max_plan_tools,
             "term_licence_subsets": {k: list(v) for k, v in sorted(TERM_LICENCE_SUBSETS.items())},
         }

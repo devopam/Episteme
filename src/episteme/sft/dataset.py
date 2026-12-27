@@ -43,7 +43,7 @@ from episteme.harness.qa.capture import OUTPUT_TOOL
 from episteme.sft.examples import Abstain, Background, GroundedQA
 from episteme.sft.manifest import write_manifest
 from episteme.sft.medquad import MedQuADExample
-from episteme.sft.render import reply_object, to_training_record
+from episteme.sft.render import prompt_digest, reply_object, to_training_record
 
 log = logging.getLogger(__name__)
 
@@ -265,7 +265,12 @@ def convert(
         "batch",
         inputs=inputs,
         counts=counts,
-        config={"step": "convert", "kinds": sorted(inputs_raw), "max_uis": MAX_UIS},
+        config={
+            "step": "convert",
+            "kinds": sorted(inputs_raw),
+            "max_uis": MAX_UIS,
+            "prompt_digest": prompt_digest(teacher=True),
+        },
     )
     return paths
 

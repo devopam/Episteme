@@ -146,8 +146,8 @@ resolve_entity first; the other drug tools take a substance_key that resolve_ent
 returns. An ontology question: find_terms with the medical name of the concept when you
 know it, the most specific name first (for example the neonatal form of a finding). When
 find_terms gives no conclusive match, call it again with the broader medical name, then
-with the described
-words."""
+with the described words. When find_terms gives close matches, do not call it again:
+choose the term whose label fits the question."""
 
 ANSWER_INSTRUCTIONS = """\
 Answer the medical question with the tools. Follow this plan:
@@ -167,8 +167,10 @@ Rules:
 - Background may hold general medical values (for example a threshold). It gives no code
   or id, and no number that a tool result of this run states: such a number is cited, not
   put in background. Names may hold digits (for example IL-18, CYP3A4, type 2 diabetes).
-- For an ontology element, cite its term id exactly as find_terms gives it; when
-  find_terms gives no conclusive match, say so in gaps.
+- For an ontology element, cite its term id exactly as find_terms gives it. When
+  find_terms gives close matches, choose the term whose label fits the question and
+  cite it, or give no_supported_answer when none fits. When find_terms gives no
+  conclusive match, say so in gaps. List a close matches note in gaps either way.
 - Write each statement once. Do not repeat a statement or a citation.
 - Call only the tools that the plan names. Call each search tool at most twice for one
   sub-question; then answer with what the results give.

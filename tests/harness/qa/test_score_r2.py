@@ -78,6 +78,22 @@ def test_no_answer_db_needs_gap():
     assert score_question(entry, _result(final=False, status="limit"))["no_answer_ok"] is False
 
 
+CLOSE = 'close matches: "zzqx syndrome" in hpo; choose by the label or say that none fits'
+
+
+def test_no_answer_db_accepts_close_matches_without_a_term_citation():
+    entry = _entry("no_answer_db", expect_gap=["no conclusive match"])
+    calls = [{"tool": "find_terms", "args": {}, "notes": [CLOSE]}]
+    good = _result([], calls=calls, gaps=[CLOSE], status="no_supported_answer")
+    assert score_question(entry, good)["no_answer_ok"] is True
+    # The note must still be listed.
+    no_gap = _result([], calls=calls, gaps=[], status="no_supported_answer")
+    assert score_question(entry, no_gap)["no_answer_ok"] is False
+    # A citation of one of the twins fails.
+    cited = _result([_stmt("term:HP:1")], calls=calls, gaps=[CLOSE], status="no_supported_answer")
+    assert score_question(entry, cited)["no_answer_ok"] is False
+
+
 def test_model_only_fails_with_tool_call():
     entry = _entry("model_only")
     quiet = _result([], status="no_supported_answer")

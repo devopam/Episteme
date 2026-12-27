@@ -99,7 +99,8 @@ def test_plan_instructions_name_find_terms_and_model_only():
         "An ontology question: find_terms with the medical name of the concept when you know "
         "it, the most specific name first (for example the neonatal form of a finding). When "
         "find_terms gives no conclusive match, call it again with the broader medical name, "
-        "then with the described words." in flat
+        "then with the described words. When find_terms gives close matches, do not call it "
+        "again: choose the term whose label fits the question." in flat
     )
     assert "Name as few tools as the question needs" in PLAN_INSTRUCTIONS
     assert "{max_hops}" in PLAN_INSTRUCTIONS
@@ -161,6 +162,12 @@ def test_answer_prompt_rules():
         "explains the concept without the value.",
     ):
         assert text in flat
+    assert (
+        "- For an ontology element, cite its term id exactly as find_terms gives it. When "
+        "find_terms gives close matches, choose the term whose label fits the question and "
+        "cite it, or give no_supported_answer when none fits. When find_terms gives no "
+        "conclusive match, say so in gaps. List a close matches note in gaps either way." in flat
+    )
     assert "Background may hold general medical values (for example a threshold)" in flat
     assert "gives no code or id" in flat
     assert "no number that a tool result of this run states" in flat
