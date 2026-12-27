@@ -1,0 +1,67 @@
+"""``python -m episteme.sft``: SFT data steps that have no module of their own.
+
+``reuse`` (round 3 step 2): filter the round 2 teacher records with the round 3 rules, put
+in the current system prompts, and with ``--probe`` re-run their ``find_terms`` calls
+against the database (reader role) to list the rows that need a new capture. No teacher
+call.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from typing import Any
+
+from episteme import config
+from episteme.sft import reuse
+
+
+def _service(settings: Any) -> tuple[Any, Any]:
+    from episteme.reference.question_mcp import QuestionService, ReaderDB, reader_conninfo
+
+    db = ReaderDB(reader_conninfo(settings), settings.passage_statement_timeout_s)
+    return QuestionService(db, None, settings=lambda: settings), db
+
+
+def main(argv: list[str] | None = None, out: Any = None, err: Any = None) -> int:
+    out, err = out or sys.stdout, err or sys.stderr
+    parser = argparse.ArgumentParser(prog="python -m episteme.sft")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("reuse", help="reuse round 2 teacher records under the round 3 rules")
+    p.add_argument("--in", dest="in_path", required=True, help="tool_use_joined.jsonl")
+    p.add_argument("--out", required=True, help="output directory")
+    p.add_argument("--probe", action="store_true", help="re-run find_terms calls (database)")
+    p.add_argument("--limit", type=int, default=None, help="probe at most N distinct calls")
+    args = parser.parse_args(argv)
+    if args.limit is not None and (args.limit < 1 or not args.probe):
+        print("reuse: --limit needs --probe and a value of 1 or more", file=err)
+        return 2
+    db = service = None
+    try:
+        settings = config.get_settings()
+        if args.probe:
+            service, db = _service(settings)
+        manifest = reuse.run_reuse(
+            args.in_path,
+            args.out,
+            settings,
+            service=service,
+            limit=args.limit,
+            progress=lambda m: print(m, file=err, flush=True),
+        )
+    except (reuse.ReuseError, config.ConfigError, OSError) as exc:
+        print(f"reuse: {exc}", file=err)
+        return 2
+    finally:
+        if service is not None:
+            service.close()
+        if db is not None:
+            db.close()
+    import json
+
+    print(json.dumps(manifest, indent=1), file=out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
