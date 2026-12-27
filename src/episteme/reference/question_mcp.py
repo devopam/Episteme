@@ -734,11 +734,11 @@ class QuestionService:
         ``find_terms_min_score``, returns the close candidates (the elements of the best
         element's system with a score of at least ``find_terms_min_score``, one row each, at
         most ``find_terms_keep``), ``conclusive`` false, and the note ``close matches:
-        "<text>" in <system of the candidates>; choose by the label or say that none fits``. Any
-        other result
-        that is not conclusive has no terms and the note ``no conclusive match: "<text>" in
-        <systems>``. ``n`` is the 1-based rank of a term in ``terms``. The SQL notes pass
-        through. No question log line: the text of this call is a term, not a question."""
+        "<text>" in <system of the candidates>; choose by the label or say that none fits``.
+        Any other result that is not conclusive has no terms and the note ``no conclusive
+        match: "<text>" in <systems>``. ``n`` is the 1-based rank of a term in ``terms``. The
+        SQL notes pass through. No question log line: the text of this call is a term, not a
+        question."""
         terms, notes = self.find_terms_raw(text, systems)
         settings = self._settings()
         conclusive = terms_conclusive(

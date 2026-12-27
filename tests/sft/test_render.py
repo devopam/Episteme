@@ -314,6 +314,9 @@ def test_prompt_digest_changes_with_the_text(monkeypatch):
     monkeypatch.setattr(render, "ANSWER_INSTRUCTIONS", run.ANSWER_INSTRUCTIONS + " x")
     assert render.prompt_digest() != base
     monkeypatch.undo()
+    monkeypatch.setattr(render, "PLAN_INSTRUCTIONS", run.PLAN_INSTRUCTIONS + " x")
+    assert render.prompt_digest() != base and render.prompt_digest(teacher=True) != teacher
+    monkeypatch.undo()
     monkeypatch.setattr(render, "GAP_PREFIXES", (*render.GAP_PREFIXES, "new:"))
     assert render.prompt_digest() != base
     monkeypatch.undo()
