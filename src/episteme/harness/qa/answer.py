@@ -207,6 +207,18 @@ _VALUE_CODE = re.compile(
 )
 # An ontology id written as ``PREFIX:digits`` (HP:0000256, MONDO:0009061, GO:0006606).
 _ONTOLOGY_ID = re.compile(r"(?<![\w:/.#-])[A-Z][A-Za-z]{1,9}:\d{3,}(?!\w)")
+# An ATC code (A10BA02).
+_ATC = re.compile(r"(?<![\w.])[A-Z]\d{2}[A-Z]{2}\d{2}(?!\w)")
+# A code-system word: a code that follows it within a few words is a code, not a number.
+# The plain words "code" and "concept" need a mixed letter-digit token or 5 digits.
+_CODE_SYSTEM_WORD = re.compile(
+    r"\b(?:LOINC|SNOMED|RxNorm|ATC|ICD(?:-?\d+)?|UMLS|CUI|NDC|UNII|EDQM)\b", re.IGNORECASE
+)
+_CODE_PLAIN_WORD = re.compile(r"\b(?:code|concept)\b", re.IGNORECASE)
+_TWO_DIGITS = re.compile(r"(?:\D*\d){2}")
+_MIXED_CODE = re.compile(r"(?=.*[A-Za-z])(?=.*\d)|(?=.*\d)(?=.*[.-])|\d{5,}")
+_CODE_WINDOW_SYSTEM = 5
+_CODE_WINDOW_PLAIN = 3
 _QUOTED = re.compile(r"\"([^\"]*)\"|“([^”]*)”")
 _QUOTE_MIN_WORDS = 4
 _NEGATION = re.compile(r"\b(?:no|not|nor|without|never|none|cannot)\b|n't\b")
@@ -645,29 +657,21 @@ def _missing_gaps(gaps: list[str], store: EvidenceStore) -> list[str]:
     return [n for n in store.gap_notes() if not gap_covered(n, gaps)]
 
 
-# The numbers that the checker itself puts into a retry message: the word overlap of a
-# statement and the overlap it needs (``_problems``). The other values of a message (the
-# excerpt, ``value <v>``, ``unknown id <v>``) come from the model, so they state nothing.
-_CHECKER_VALUES = re.compile(r"\(word overlap \d+\.\d+, needs \d+\.\d+\)")
+# The phrase that the checker itself puts into a retry message: the word overlap of a
+# statement and the overlap it needs (``_problems``). A gap may quote it. The other values
+# of a message (the excerpt, ``value <v>``, ``unknown id <v>``) come from the model.
+_CHECKER_PHRASE = re.compile(r"\(word overlap \d+\.\d+, needs \d+\.\d+\)")
 
 
-def _checker_values(messages: Sequence[str]) -> list[str]:
-    return [m.group(0) for msg in messages for m in _CHECKER_VALUES.finditer(msg)]
+def _checker_phrases(messages: Sequence[str]) -> set[str]:
+    return {m.group(0) for msg in messages for m in _CHECKER_PHRASE.finditer(msg)}
 
 
-def _gap_hay(store: EvidenceStore, question: str, earlier_messages: Sequence[str] = ()) -> str:
-    """What states values for a gap the model wrote: the question, every tool note, every
-    evidence item of the store (its id, text and ``STATING_FIELDS``) and the values that the
-    checker stated in the retry messages of the earlier attempts of the run (the word
-    overlap and the overlap it needs; not the values of the model that a message quotes)."""
+def _gap_hay(store: EvidenceStore, question: str) -> str:
+    """What states values for a gap the model wrote: the question, every tool note and
+    every evidence item of the store (its id, text and ``STATING_FIELDS``)."""
     evidence = [e for i in sorted(store.ids()) if (e := store.get(i)) is not None]
-    return "\n".join(
-        [
-            _hay(evidence, question),
-            *(note for _, note in store.notes()),
-            *_checker_values(earlier_messages),
-        ]
-    )
+    return "\n".join([_hay(evidence, question), *(note for _, note in store.notes())])
 
 
 def gap_findings(
@@ -677,10 +681,15 @@ def gap_findings(
     evidence of the store, not the question and no earlier retry message states."""
     if not answer.gaps:
         return []
-    hay = _gap_hay(store, question, earlier_messages)
+    hay = _gap_hay(store, question)
+    phrases = _checker_phrases(earlier_messages)
     out: list[StatementFinding] = []
     for i, gap in enumerate(answer.gaps, start=1):
-        values = _unstated(gap, hay)
+        # An exact phrase of an earlier retry message is the checker's own text: not scanned.
+        scanned = gap
+        for phrase in phrases:
+            scanned = scanned.replace(phrase, " ")
+        values = _unstated(scanned, hay)
         if values:
             out.append(
                 StatementFinding(
@@ -727,22 +736,57 @@ def mask_name_tokens(text: str) -> str:
     return _NAME_TOKEN.sub("NAME", text)
 
 
+def _code_context_tokens(text: str) -> list[str]:
+    """The tokens that follow a code-system word (LOINC, SNOMED, RxNorm, ATC, ICD, UMLS,
+    CUI, NDC, UNII, EDQM: within 5 words; "code", "concept": within 3 words) and look
+    like a code. A bare number such as "type 2" or "in 2027" is not one."""
+    out: list[str] = []
+    for pattern, window, strict in (
+        (_CODE_SYSTEM_WORD, _CODE_WINDOW_SYSTEM, False),
+        (_CODE_PLAIN_WORD, _CODE_WINDOW_PLAIN, True),
+    ):
+        for m in pattern.finditer(text):
+            words = re.findall(r"[\w.-]+", text[m.end() :])[:window]
+            for w in words:
+                w = w.strip(".-")
+                if len(w) < 3 or not _TWO_DIGITS.match(w):
+                    continue
+                if strict and not _MIXED_CODE.match(w):
+                    continue
+                out.append(w)
+    return out
+
+
+def _id_tokens(text: str) -> list[str]:
+    """Every id or code written in a background ``text``."""
+    out = [
+        m.group(0)
+        for p in (_TEXT_ID, _TEXT_PMC, _DESCRIPTOR_UI, _ONTOLOGY_ID)
+        for m in p.finditer(text)
+    ]
+    out += [m.group(0) for p in (_VALUE_CODE, _ATC) for m in p.finditer(text)]
+    return out + _code_context_tokens(text)
+
+
 def _background_problems(text: str, store: EvidenceStore, numbers: set[str]) -> list[str]:
     problems: list[str] = []
     original = text
     text = mask_name_tokens(text)
     lowered = original.lower()
-    if (
-        _TEXT_ID.search(original)
-        or _TEXT_PMC.search(original)
-        or _DESCRIPTOR_UI.search(original)
-        or _ONTOLOGY_ID.search(original)
-        or _VALUE_CODE.search(original)
-        or any(i.lower() in lowered for i in store.ids())
-    ):
+    # An id of this run's store is a format problem (a citation); an id or code that the
+    # store does not hold is made up (an invented value): codes come from tool results only.
+    held = [i.lower() for i in store.ids()]
+    held += [_ORD.sub("", i)[len(TERM_EVIDENCE_PREFIX) :] for i in held if i.startswith("term:")]
+    tokens = _id_tokens(original)
+    unheld = [t for t in tokens if not any(t.lower() in h for h in held)]
+    if unheld:
+        problems.append("code in background")
+    if any(i in lowered for i in held) or len(unheld) < len(tokens):
         problems.append("citation in background")
     if any(len((a or b).split()) >= _QUOTE_MIN_WORDS for a, b in _QUOTED.findall(text)):
         problems.append("quote in background")
+    for token in sorted(tokens, key=len, reverse=True):
+        text = text.replace(token, " ")  # the digits of an id are not a tool value
     written = {n.replace(",", "") for n in _INTEGER.findall(text)} | set(_DECIMAL.findall(text))
     if written & numbers:
         problems.append("tool value in background")

@@ -102,6 +102,10 @@ PROBLEM_LABELS: tuple[tuple[str, str], ...] = (
     ("no_supported_answer must have no statements", "status"),
     ("citation in background", "citation in background"),
     ("quote in background", "quote in background"),
+    # An id or code that the evidence store does not hold: an invented value.
+    ("code in background", "code in background"),
+    ("name the cited term by its label or id", "term not named"),
+    ("name find_terms in a sub-question", "term lookup not planned"),
     # A format problem, not an invented value (the background check no longer bans numbers).
     ("tool value in background", "tool value in background"),
 )
@@ -323,6 +327,7 @@ class _Run:
         # The retry messages of the answer check so far: they state values (a gap may quote
         # "word overlap 0.38"), so the gap check reads them (spec 13.3 item 3).
         self.check_messages_seen: list[str] = []
+        self.last_earlier_messages: list[str] = []
 
     # -- clock -----------------------------------------------------------------------
     def check_clock(self) -> None:
@@ -474,12 +479,14 @@ def _answer_agent(r: _Run, model: Any, tools: QATools, plan: Plan) -> Agent:
 
     @agent.output_validator
     def _check(answer: Answer) -> Answer:
+        # The messages of the earlier attempts only: finalize sees the same set.
+        r.last_earlier_messages = list(r.check_messages_seen)
         messages = check_answer(
             answer,
             r.store,
             r.question,
             s.qa_support_min_overlap,
-            earlier_messages=r.check_messages_seen,
+            earlier_messages=r.last_earlier_messages,
         )
         r.check_messages_seen.extend(messages)
         last = r.answer_rejections >= s.qa_answer_retries
@@ -618,7 +625,7 @@ def run_question(
             r.store,
             question,
             settings.qa_support_min_overlap,
-            earlier_messages=r.check_messages_seen,
+            earlier_messages=r.last_earlier_messages,
         )
         _trace_final(r, final)
         status = final.status  # type: ignore[assignment]

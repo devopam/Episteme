@@ -86,16 +86,16 @@ def test_model_only_fails_with_tool_call():
     assert score_question(entry, quiet, judge=None)["model_only_ok"] is None
     called = _result([], calls=FIND, status="no_supported_answer")
     assert score_question(entry, called, judge=JUDGE_OK)["model_only_ok"] is False
-    # A background item that "finalize" removed is a format problem, not an invented value:
-    # "tool value in background" does not count (owner 2026-12-27).
-    tool = {"index": 1, "text": "x", "problems": ["tool value in background"]}
+    # A removed background item with a format problem is not an invented value (owner
+    # 2026-12-27): an id that the store holds, a quote, a tool value.
     inv = _result([], status="no_supported_answer")
-    inv.final.background_removed = [tool]
-    row = score_question(entry, inv, judge=JUDGE_OK)
-    assert row["invented"] == 0 and row["model_only_ok"] is True
-    # An invented-value problem in the removed background (a trace of an earlier run) still
-    # counts for r2 kinds; r1 kinds do not score it.
-    bad = {"index": 1, "text": "x", "problems": ["value 12 is not stated by the cited evidence"]}
+    for problem in ("citation in background", "quote in background", "tool value in background"):
+        inv.final.background_removed = [{"index": 1, "text": "x", "problems": [problem]}]
+        row = score_question(entry, inv, judge=JUDGE_OK)
+        assert row["invented"] == 0 and row["model_only_ok"] is True, problem
+    # An id or code that the store does not hold is an invented value for r2 kinds; r1
+    # kinds do not score it.
+    bad = {"index": 1, "text": "x", "problems": ["code in background"]}
     inv.final.background_removed = [bad]
     row = score_question(entry, inv, judge=JUDGE_OK)
     assert row["invented"] == 1 and row["model_only_ok"] is False

@@ -159,9 +159,9 @@ def test_background_numbers_are_not_banned(text):
         "Pathway R-HSA-109582 is involved.",
     ],
 )
-def test_background_codes_fail_as_citation(text):
+def test_background_codes_fail_as_code(text):
     f = background_findings(_answer("x", [], background=[text]), _store())
-    assert f and f[0].problems == ["citation in background"]
+    assert f and f[0].problems == ["code in background"]
 
 
 def test_tool_value_in_background_is_removed_but_not_invented():
@@ -307,3 +307,125 @@ def test_run_gap_may_quote_the_overlap_of_an_earlier_retry_message():
     result = tr._run(script, tr._settings(qa_answer_retries=1))
     assert result.final.gaps_removed == []
     assert any("word overlap" in g for g in result.final.model_gaps())
+
+
+# -- fix wave: codes in background, store split, gap phrase, labels, MeSH case ------------
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The LOINC code for HbA1c is 4548-4.",
+        "SNOMED CT concept 44054006 is type 2 diabetes.",
+        "RxNorm 6809 is metformin.",
+        "The ATC code is A10BA02.",
+        "ATC A10BA02 is metformin.",
+        "ICD-10 E11.9 is type 2 diabetes.",
+    ],
+)
+def test_background_code_systems_are_rejected_as_code(text):
+    f = background_findings(_answer("x", [], background=[text]), _store())
+    assert f and "code in background" in f[0].problems
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Tachycardia is a heart rate of more than 100 beats per minute.",
+        "Type 2 diabetes is a chronic metabolic disease.",
+        "The exact content of any revision in 2027 is not available.",
+        "The concept of type 2 diabetes is old.",
+        "The genetic code was solved in 1966.",
+    ],
+)
+def test_background_plain_numbers_still_pass(text):
+    assert background_findings(_answer("x", [], background=[text]), _store()) == []
+
+
+def test_background_id_split_by_store_membership():
+    held = _store(_term("HP:0002650", "Scoliosis"))
+    text = "The term HP:0002650 means a curved spine."
+    assert background_findings(_answer("x", [], background=[text]), held)[0].problems == [
+        "citation in background"
+    ]
+    made_up = background_findings(_answer("x", [], background=[text]), _store())
+    assert made_up[0].problems == ["code in background"]
+
+
+def test_code_in_background_is_an_invented_label_and_citation_is_not():
+    assert "code in background" in INVENTED_LABELS
+    assert set(problem_labels("code in background")) == {"code in background"}
+    assert not set(problem_labels("citation in background")) & INVENTED_LABELS
+
+
+def test_gap_phrase_is_stripped_only_when_an_earlier_message_holds_it():
+    phrase = "(word overlap 0.38, needs 0.50)"
+    a = Answer(statements=[], gaps=[f"not supported {phrase}"], status="no_supported_answer")
+    held = [f'statement 1 ("x"): not supported by the cited evidence {phrase}; keep']
+    assert gap_findings(a, _store(), "q", earlier_messages=held) == []
+    assert gap_findings(a, _store(), "q")
+    other = ["statement 1: (word overlap 0.40, needs 0.50)"]
+    assert gap_findings(a, _store(), "q", earlier_messages=other)
+    bare = Answer(statements=[], gaps=["0.50 of cases"], status="no_supported_answer")
+    assert gap_findings(bare, _store(), "q", earlier_messages=held)
+
+
+def test_run_finalize_gets_the_earlier_messages_of_the_last_check(monkeypatch):
+    from tests.harness.qa import test_run as tr
+
+    import episteme.harness.qa.run as run_mod
+
+    calls: dict[str, list] = {"check": [], "final": []}
+    real_check, real_final = run_mod.check_answer, run_mod.finalize
+
+    def check(*a, earlier_messages=(), **k):
+        calls["check"].append(list(earlier_messages))
+        return real_check(*a, earlier_messages=earlier_messages, **k)
+
+    def fin(*a, earlier_messages=(), **k):
+        calls["final"].append(list(earlier_messages))
+        return real_final(*a, earlier_messages=earlier_messages, **k)
+
+    monkeypatch.setattr(run_mod, "check_answer", check)
+    monkeypatch.setattr(run_mod, "finalize", fin)
+    bad = {"text": "Metformin causes hair loss in cats.", "cites": ["pmcid:PMC1#2"]}
+    answer = tr.final(statements=[tr.GOOD, bad], gaps=[], status="answered")
+    script = tr.Script(
+        tr.LIT_PLAN,
+        tr.call(("translate_question", {"question": tr.QUESTION})),
+        tr.call(("search_passages", {"descriptor_uis": ["D1"]})),
+        answer,
+        answer,
+    )
+    tr._run(script, tr._settings(qa_answer_retries=1))
+    assert calls["check"][0] == []
+    assert len(calls["check"][1]) == 1  # the messages of attempt 1 only
+    assert calls["final"] == [calls["check"][1]]
+
+
+def test_new_problem_texts_have_labels():
+    from episteme.harness.qa.score import UNSUPPORTED_LABELS
+
+    assert problem_labels("name the cited term by its label or id") == ["term not named"]
+    assert "term not named" in UNSUPPORTED_LABELS
+    msg = "the question asks for a MeSH term: name find_terms in a sub-question"
+    assert problem_labels(msg) == ["term lookup not planned"]
+
+
+def test_mesh_is_case_sensitive_so_surgical_mesh_is_no_code_question():
+    q = "Is surgical mesh safe for hernia repair?"
+    assert check_plan(_plan(("x", "model_only", [])), ALLOWED, 4, 5, question=q) == []
+    q2 = "Which MESH descriptor is gout?"
+    assert check_plan(_plan(("x", "model_only", [])), ALLOWED, 4, 5, question=q2)
+
+
+def test_model_only_row_scores_a_made_up_id_but_not_a_held_id():
+    from tests.harness.qa.test_score_r2 import JUDGE_OK, _entry, _result
+
+    from episteme.harness.qa.score import score_question
+
+    text = "The term HP:0002650 means a curved spine."
+    for store, expected in ((_store(), 1), (_store(_term("HP:0002650", "Scoliosis")), 0)):
+        final = finalize(_answer("x", [], background=[text]), store, "q", 0.5)
+        res = _result([], status="no_supported_answer")
+        res.final.background_removed = final.background_removed
+        row = score_question(_entry("model_only"), res, judge=JUDGE_OK)
+        assert row["invented"] == expected

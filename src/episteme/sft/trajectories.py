@@ -21,7 +21,8 @@ Rejection reasons, in the order they are checked:
   run planned or called a tool (a ``no_answer_model`` run may look up); a ``both``,
   ``db_only`` or ``no_answer_db`` run called none.
 - ``no_answer_status``: a ``no_answer_model`` run did not give ``no_supported_answer``.
-  Background is allowed there (``finalize`` removes values from it); the run still needs
+  Background is allowed there (``finalize`` removes an id, a code, a quote of 4 words or more
+  or a tool value from it, not a plain number); the run still needs
   a model gap (``no_supported_answer_without_gap``).
 - ``statements_removed``: ``finalize`` removed statements and none is left.
 - ``gaps_missing``: ``finalize`` added a tool gap note the model left out (``gaps_added``
@@ -44,7 +45,7 @@ Rejection reasons, in the order they are checked:
 - ``no_supported_answer_without_gap``: status ``no_supported_answer`` and no gap of the
   model's own (``FinalAnswer.model_gaps``). Exception: a ``model_only`` run that called no
   tool and kept background items (a model-only answer; ``finalize`` already removed any
-  background value it could not check).
+  background item with an id or code it could not check).
 - ``answer_mismatch``: the last assistant turn of the ``answer`` step does not hold
   exactly one ``final_result`` call, or its items are not the items ``finalize`` checked
   (see Checked answer). A capture bug or an odd teacher turn, not answer quality.

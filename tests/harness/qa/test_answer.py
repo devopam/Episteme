@@ -580,8 +580,8 @@ def test_background_does_not_ban_numbers(store_with_faers, text):
 @pytest.mark.parametrize(
     "text,label",
     [
-        ("See pmcid:PMC123#4 for details.", "citation in background"),
-        ("Risk is described in D007003 papers.", "citation in background"),
+        ("See pmcid:PMC123#4 for details.", "code in background"),
+        ("Risk is described in D007003 papers.", "code in background"),
         ("The report faers_counts:q:1 is relevant.", "citation in background"),
         ('The label says "use with caution in renal impairment" for this.', "quote in background"),
         ("The label says “use with caution in renal impairment” here.", "quote in background"),
@@ -664,9 +664,9 @@ def test_numbers_in_background_are_not_banned(text):
         "Coded U07.1 for the disease.",
     ],
 )
-def test_codes_in_background_are_citations(text):
+def test_codes_in_background_are_codes(text):
     findings = background_findings(_bg(text), _store())
-    assert findings and findings[0].problems == ["citation in background"]
+    assert findings and findings[0].problems == ["code in background"]
 
 
 def test_plain_background_passes():

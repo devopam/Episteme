@@ -43,7 +43,7 @@ ALLOWED_TOOLS: tuple[str, ...] = (
 # The ontology systems of ``find_terms`` that a question can name. "GO" counts only as the
 # upper-case word ("go" is a verb); the other names ignore case.
 _CODE_SYSTEMS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("MeSH", re.compile(r"\bMeSH\b", re.IGNORECASE)),
+    ("MeSH", re.compile(r"\bMeSH\b|\bMESH\b")),  # "mesh" is also a material
     ("MONDO", re.compile(r"\bMONDO\b", re.IGNORECASE)),
     ("HPO", re.compile(r"\bHPO\b", re.IGNORECASE)),
     ("GO", re.compile(r"\bGO\b|\b[Gg]ene [Oo]ntology\b")),

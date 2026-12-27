@@ -38,10 +38,10 @@ Decisions (builder's calls, spec section 8):
 Verify set r2 (kinds in ``R2_KINDS``; other kinds are scored as before). The row adds
 ``tune``, ``judge``, ``element_ok``, ``no_answer_ok`` and ``model_only_ok``; a field that
 does not apply to the kind is None. For an r2 kind ``invented`` also counts the background
-items that ``finalize`` removed with an invented-value problem. The background check has
-none now (owner 2026-12-27: no number ban; ``citation in background``, ``quote in
-background`` and ``tool value in background`` are format problems, not invented values), so
-this adds nothing for today's traces; it stays for traces of earlier runs.
+items that ``finalize`` removed for ``code in background``: an id or code that the evidence
+store of the run does not hold (codes come from tool results only). Numbers are not banned
+(owner 2026-12-27). ``citation in background`` (an id that the store holds), ``quote in
+background`` and ``tool value in background`` are format problems, not invented values.
 
 * ``element_ok`` (``both``, ``db_only``): the ``term:`` ids cited by the kept statements
   equal the ``expected_elements`` ids, or equal the ``fallback_elements`` ids (a broader
@@ -75,12 +75,14 @@ from episteme.harness.qa.run import RunResult, problem_labels
 
 SEARCH_TOOLS = ("search_passages", "literature_by_terms")
 # Labels of PROBLEM_LABELS (the answer check's problem texts) per score.
-INVENTED_LABELS = frozenset({"unknown id", "value not stated", "id not cited"})
+INVENTED_LABELS = frozenset(
+    {"unknown id", "value not stated", "id not cited", "code in background"}
+)
 R2_KINDS = frozenset({"both", "model_only", "db_only", "no_answer_model", "no_answer_db"})
 ELEMENT_KINDS = frozenset({"both", "db_only"})
 JUDGED_KINDS = frozenset({"model_only", "no_answer_model"})
 TERM_PREFIX = "term:"
-UNSUPPORTED_LABELS = frozenset({"not supported", "too short", "negation"})
+UNSUPPORTED_LABELS = frozenset({"not supported", "too short", "negation", "term not named"})
 # Stage-close targets (spec 6.3), as fractions so a boundary is exact.
 SHARE_TARGET = Fraction(9, 10)
 FACTS_TARGET = Fraction(4, 5)
