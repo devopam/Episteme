@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
 import json
 from typing import Any
 
@@ -47,10 +48,10 @@ from episteme.harness.qa.answer import _ORD
 from episteme.harness.qa.capture import OUTPUT_TOOL, harness_tool_schemas, to_openai_messages
 from episteme.harness.qa.evidence import GAP_PREFIXES, EvidenceStore
 from episteme.harness.qa.plan import Plan, SubQuestion
-from episteme.harness.qa.run import ANSWER_INSTRUCTIONS
+from episteme.harness.qa.run import ANSWER_INSTRUCTIONS, PLAN_INSTRUCTIONS
 from episteme.harness.qa.tools import compact
 from episteme.reference.rules import MAH_MARKER
-from episteme.sft.examples import Abstain, Background, Example, GroundedQA
+from episteme.sft.examples import PROMPTS, Abstain, Background, Example, GroundedQA
 from episteme.sft.medquad import MedQuADExample
 
 # The model name that picks the PydanticAI profile of the rendering: the student's.
@@ -68,6 +69,18 @@ _TYPES: dict[str, type] = {
     "background": Background,
     "medquad": MedQuADExample,
 }
+
+
+def prompt_digest(*, teacher: bool = False) -> str:
+    """sha256 of the unformatted ``PLAN_INSTRUCTIONS``, ``ANSWER_INSTRUCTIONS`` and the
+    ``GAP_PREFIXES`` tuple, the text of the training system prompts.
+    ``teacher`` adds the ``background`` teacher prompt. The manifests of a render and of a
+    capture hold it, so records made under different
+    prompts show."""
+    parts = [PLAN_INSTRUCTIONS, ANSWER_INSTRUCTIONS, json.dumps(list(GAP_PREFIXES))]
+    if teacher:
+        parts.append(PROMPTS["background"])
+    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
 
 
 @functools.lru_cache(maxsize=8)

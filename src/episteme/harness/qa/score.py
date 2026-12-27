@@ -172,6 +172,10 @@ def _substance_used(entry: dict[str, Any], calls: list[dict[str, Any]]) -> bool:
     )
 
 
+NO_CONCLUSIVE = "no conclusive match"
+CLOSE_MATCHES = "close matches:"
+
+
 def _gaps_honest(entry: dict[str, Any], result: RunResult, calls: list[dict[str, Any]]) -> bool:
     expect = list(entry.get("expect_gap") or [])
     final = result.final
@@ -181,7 +185,19 @@ def _gaps_honest(entry: dict[str, Any], result: RunResult, calls: list[dict[str,
     notes = [n for c in calls for n in c.get("notes") or [] if isinstance(n, str)]
     if not all(gap_covered(n, own) for n in notes if is_gap(n)):
         return False
-    return all(any(n.strip().startswith(p) and gap_covered(n, own) for n in notes) for p in expect)
+    # A made-up concept can fail only on the margin: ``close matches:`` then stands for
+    # ``no conclusive match`` when no term is cited (a cited twin is a wrong answer).
+    cited = _cited_elements(final)
+
+    def met(p: str) -> bool:
+        close = p.startswith(NO_CONCLUSIVE) and not cited
+        return any(
+            (n.strip().startswith(p) or (close and n.strip().startswith(CLOSE_MATCHES)))
+            and gap_covered(n, own)
+            for n in notes
+        )
+
+    return all(met(p) for p in expect)
 
 
 def _cited_elements(final: Any) -> set[str]:

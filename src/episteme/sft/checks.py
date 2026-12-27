@@ -15,17 +15,7 @@ from episteme.harness.check import check_answer
 from episteme.harness.loop import TOOLS
 from episteme.harness.pbrer import gate, section_headings
 from episteme.harness.qa.answer import (
-    _DECIMAL,
-    _DESCRIPTOR_UI,
-    _TEXT_ID,
-    _TEXT_PMC,
-    _VALUE_CODE,
-    _VALUE_COUNT,
-    _VALUE_DATE,
-    _VALUE_FREQUENCY,
-    _VALUE_UNIT,
-    _VALUE_YEAR,
-    mask_name_tokens,
+    _id_tokens,
 )
 from episteme.reference.claims import LookupResult
 from episteme.reference.rules import REGIONS, Finding
@@ -44,6 +34,8 @@ from episteme.sft.examples import (
 
 _TOOL_NAMES = frozenset(t["function"]["name"] for t in TOOLS)
 _QUOTED = re.compile(r'"([^"]*)"|“([^”]*)”')
+# A PubMed id written with a dash or space (PMID-123, PMID 123); the colon form is an id.
+_PMID_TEXT = re.compile(r"\bPMID[-\s]?\d+", re.IGNORECASE)
 _DOUBLE_QUOTES = ('"', "“", "”")
 BACKGROUND_MAX_ITEMS = 4
 BACKGROUND_MAX_CHARS = 400
@@ -181,12 +173,14 @@ def check_exact_values(example: Example) -> list[str]:
 
 
 def check_background(example: Background) -> list[str]:
-    """Background items carry no exact value: no dose, count, rate, date, year, code or
-    decimal (the ``_VALUE_*`` and ``_DECIMAL`` patterns of ``episteme.harness.qa.answer``),
-    no double quote (straight or curly), no id-like token. A name that holds a digit (IL-18,
-    CYP3A4, type 2 diabetes) is allowed. Each item
-    is non-empty and at most ``BACKGROUND_MAX_CHARS`` characters; there are 1 to
-    ``BACKGROUND_MAX_ITEMS`` items."""
+    """Background items carry no id or code and no double quote (straight or curly). An id
+    or code is any token of ``episteme.harness.qa.answer._id_tokens``: a ``word:key`` id,
+    a PMC id, a descriptor UI, an ontology id, a trial, ICD-like, dbSNP, DOI, Reactome or
+    ATC code, or a code after a code-system word (LOINC, SNOMED). Numbers are not banned
+    (owner 2026-12-27): a general threshold or well-known value is allowed; the runtime
+    check refuses a number that a tool result of the run states. Each item is non-empty
+    and at most ``BACKGROUND_MAX_CHARS`` characters; there are 1 to ``BACKGROUND_MAX_ITEMS``
+    items."""
     items = example.background
     problems: list[str] = []
     if not 1 <= len(items) <= BACKGROUND_MAX_ITEMS:
@@ -197,15 +191,9 @@ def check_background(example: Background) -> list[str]:
             continue
         if len(item) > BACKGROUND_MAX_CHARS:
             problems.append(f"background {n} is over {BACKGROUND_MAX_CHARS} characters")
-        masked = mask_name_tokens(item)
-        if any(p.search(masked) for p in (_VALUE_COUNT, _DECIMAL)) or any(
-            p.search(item)
-            for p in (_VALUE_CODE, _VALUE_UNIT, _VALUE_FREQUENCY, _VALUE_YEAR, _VALUE_DATE)
-        ):
-            problems.append(f"background {n} holds a value")
         if any(q in item for q in _DOUBLE_QUOTES):
             problems.append(f"background {n} holds a double quote")
-        if _TEXT_ID.search(item) or _TEXT_PMC.search(item) or _DESCRIPTOR_UI.search(item):
+        if _id_tokens(item) or _PMID_TEXT.search(item):
             problems.append(f"background {n} holds an id")
     return problems
 

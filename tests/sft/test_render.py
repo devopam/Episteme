@@ -302,3 +302,24 @@ def test_search_reply_over_the_tool_cap_is_refused(monkeypatch):
     ex = GroundedQA(QUESTION, long_passage, REF, f'"{long_passage[:40]}" [{REF}]')
     with pytest.raises(ValueError, match="qa_tool_result_chars"):
         to_training_record(ex, kind="grounded_qa", lineage={}, terms=TERMS)
+
+
+def test_prompt_digest_changes_with_the_text(monkeypatch):
+    from episteme.harness.qa import run
+    from episteme.sft import examples, render
+
+    base, teacher = render.prompt_digest(), render.prompt_digest(teacher=True)
+    assert len(base) == 64 and base != teacher
+    assert render.prompt_digest() == base
+    monkeypatch.setattr(render, "ANSWER_INSTRUCTIONS", run.ANSWER_INSTRUCTIONS + " x")
+    assert render.prompt_digest() != base
+    monkeypatch.undo()
+    monkeypatch.setattr(render, "PLAN_INSTRUCTIONS", run.PLAN_INSTRUCTIONS + " x")
+    assert render.prompt_digest() != base and render.prompt_digest(teacher=True) != teacher
+    monkeypatch.undo()
+    monkeypatch.setattr(render, "GAP_PREFIXES", (*render.GAP_PREFIXES, "new:"))
+    assert render.prompt_digest() != base
+    monkeypatch.undo()
+    monkeypatch.setitem(examples.PROMPTS, "background", "other")
+    assert render.prompt_digest() == base  # the answer prompts only
+    assert render.prompt_digest(teacher=True) != teacher

@@ -70,6 +70,16 @@ def test_not_conclusive_stores_nothing_and_note_is_a_gap():
     assert is_gap(note) and note in store.gap_notes()
 
 
+def test_close_matches_store_term_evidence_and_note_is_a_gap():
+    note = 'close matches: "import" in hpo; choose by the label or say that none fits'
+    twin = {**TERM, "element_id": "HP:0001946", "label": "Twin", "n": 2}
+    tools, store, _ = _tools({"terms": [TERM, twin], "notes": [note], "conclusive": False})
+    out = tools.find_terms("import")
+    assert out["conclusive"] is False and len(out["terms"]) == 2
+    assert store.get("term:HP:0001945") is not None and store.get("term:HP:0001946") is not None
+    assert is_gap(note) and note in store.gap_notes()
+
+
 @pytest.mark.parametrize("systems", [[], ["omim"], ["hpo", "omim"], "hpo"])
 def test_unknown_system_refused_without_service_call(systems):
     tools, _, service = _tools({"terms": [], "notes": [], "conclusive": False})

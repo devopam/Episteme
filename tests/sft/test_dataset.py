@@ -20,6 +20,7 @@ from episteme.sft.dataset import (
     split_key,
     split_of,
 )
+from episteme.sft.render import prompt_digest
 
 TERMS_REPLY = {
     "tool": "translate_question",
@@ -419,6 +420,7 @@ def test_convert_counts_no_terms_and_feeds_assemble(tmp_path):
     assert len(recs) == 1 and recs[0]["kind"] == "grounded_qa"
     manifest = json.loads((out / "convert_manifest.json").read_text(encoding="utf-8"))
     assert manifest["counts"]["grounded_qa_kept"] == 1
+    assert manifest["config"]["prompt_digest"] == prompt_digest(teacher=True)
     assert manifest["counts"]["grounded_qa_no_terms"] == 1
     assert manifest["counts"]["grounded_qa_invalid"] == 0
     result = assemble(paths, tmp_path / "round", targets={"grounded_qa": 1}, seed=0)

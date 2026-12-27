@@ -127,9 +127,9 @@ _UNIT_DIGIT = re.compile(
 _N_DIGIT = re.compile(r"\bn\s*=\s*(\d)(?![\d.])", re.IGNORECASE)
 _HAY_DIGIT = re.compile(r"(?<![\d.])\d(?!\d|\.\d)")
 _INTEGER = re.compile(r"(?<![\w.])(?:\d{1,3}(?:,\d{3})+|\d{2,})(?!\w|\.\d)")
-# The ``_VALUE_*`` patterns below are not used by the background check of the harness any
-# more (owner 2026-12-27: no number ban); the Stage B check ``sft.checks.check_background``
-# still reads them for the teacher data.
+# The ``_VALUE_*`` unit, count, frequency, year and date patterns below are not used by any
+# background check any more (owner 2026-12-27: no number ban); ``_VALUE_CODE`` is still part
+# of ``_id_tokens``, which both the harness and ``sft.checks.check_background`` read.
 # Dose and unit words. A number that one of these follows is an exact value, also in
 # ``background`` (a bare number such as "type 2" or "chromosome 21" is not).
 DOSE_UNITS: tuple[str, ...] = (

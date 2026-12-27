@@ -20,10 +20,14 @@ Rejection reasons, in the order they are checked:
 - ``tool_use_mismatch`` (round 2 question kinds): a ``model_only``
   run planned or called a tool (a ``no_answer_model`` run may look up); a ``both``,
   ``db_only`` or ``no_answer_db`` run called none.
-- ``no_answer_status``: a ``no_answer_model`` run did not give ``no_supported_answer``.
+- ``no_answer_status``: a ``no_answer_model`` or ``no_answer_db`` run did not give
+  ``no_supported_answer``.
   Background is allowed there (``finalize`` removes an id, a code, a quote of 4 words or more
   or a tool value from it, not a plain number); the run still needs
   a model gap (``no_supported_answer_without_gap``).
+- ``checker_text_in_gap`` (round 3): a gap of the last answer, kept or removed, holds
+  checker text (``answer.has_checker_text``); the record would teach the model to copy
+  the checker.
 - ``statements_removed``: ``finalize`` removed statements and none is left.
 - ``gaps_missing``: ``finalize`` added a tool gap note the model left out (``gaps_added``
   without ``REMOVED_GAP``). The captured answer holds the model's answer without it, so it
@@ -97,7 +101,7 @@ from episteme.config import (
     TERM_LICENCE_SUBSETS,
 )
 from episteme.data.article_schema import subset_from_license
-from episteme.harness.qa.answer import _DESCRIPTOR_UI, REMOVED_GAP, FinalAnswer
+from episteme.harness.qa.answer import _DESCRIPTOR_UI, REMOVED_GAP, FinalAnswer, has_checker_text
 from episteme.harness.qa.capture import OUTPUT_TOOL, harness_tool_schemas
 from episteme.harness.qa.evidence import EvidenceStore
 from episteme.harness.qa.run import RunResult, ToolsFactory, run_question
@@ -113,7 +117,7 @@ from episteme.sft.batch import (
 )
 from episteme.sft.examples import ToolQuestion
 from episteme.sft.manifest import write_manifest
-from episteme.sft.render import RENDER_MODEL
+from episteme.sft.render import RENDER_MODEL, prompt_digest
 
 log = logging.getLogger(__name__)
 
@@ -128,6 +132,7 @@ REJECT_REASONS: tuple[str, ...] = (
     "plan_too_big",
     "tool_use_mismatch",
     "no_answer_status",
+    "checker_text_in_gap",
     "statements_removed",
     "gaps_missing",
     "licence",
@@ -254,6 +259,8 @@ ONTO_TOOL_KINDS: tuple[str, ...] = ("both", "db_only", "no_answer_db")
 # Kinds whose run must call no tool, and kinds whose run must call one.
 NO_TOOL_KINDS = frozenset({"model_only"})
 TOOL_KINDS = frozenset(ONTO_TOOL_KINDS)
+# Kinds whose run must end ``no_supported_answer`` (round 3: a made-up concept too).
+NO_ANSWER_KINDS = frozenset({"no_answer_model", "no_answer_db"})
 
 
 def verification_elements(verification: list[dict]) -> set[str]:
@@ -619,8 +626,11 @@ def _reject_reason(
         return "tool_use_mismatch", f"a {question_kind} run planned or called a tool"
     if question_kind in TOOL_KINDS and not called:
         return "tool_use_mismatch", f"a {question_kind} run called no tool"
-    if question_kind == "no_answer_model" and final.status != "no_supported_answer":
-        return "no_answer_status", "a no_answer_model run did not give no_supported_answer"
+    if question_kind in NO_ANSWER_KINDS and final.status != "no_supported_answer":
+        return "no_answer_status", f"a {question_kind} run did not give no_supported_answer"
+    gaps = [*final.gaps, *(str(g.get("text", "")) for g in final.gaps_removed)]
+    if any(has_checker_text(g) for g in gaps):
+        return "checker_text_in_gap", "a gap holds checker text"
     if final.removed and not final.statements:
         return "statements_removed", "finalize removed every statement"
     missing = [g for g in final.gaps_added if g != REMOVED_GAP]
@@ -913,6 +923,7 @@ def capture_trajectories(
             "verification_ids": sorted(str(e.get("id")) for e in verification),
             "today": today.isoformat(),
             "answer_policy": "checked_answer",
+            "prompt_digest": prompt_digest(),
             "max_plan_tools": max_plan_tools,
             "term_licence_subsets": {k: list(v) for k, v in sorted(TERM_LICENCE_SUBSETS.items())},
         }

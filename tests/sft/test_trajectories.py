@@ -17,7 +17,7 @@ from episteme.harness.qa.answer import REMOVED_GAP, FinalAnswer
 from episteme.harness.qa.capture import harness_tool_schemas
 from episteme.harness.qa.tools import QATools
 from episteme.sft.examples import ToolQuestion
-from episteme.sft.render import RENDER_MODEL
+from episteme.sft.render import RENDER_MODEL, prompt_digest
 from episteme.sft.trajectories import (
     capture_trajectories,
     checked_answer_messages,
@@ -285,6 +285,7 @@ def test_capture_keeps_clean_run(tmp_path):
     assert manifest["kind"] == "batch" and manifest["teacher"] == "teacher-x"
     assert manifest["budget_used"] == paid[0]["tokens"] > 0
     assert manifest["counts"]["kept"] == 1
+    assert manifest["config"]["prompt_digest"] == prompt_digest()
 
 
 def test_capture_builds_a_model_per_run(tmp_path):
