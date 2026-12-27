@@ -74,7 +74,7 @@ def render(card: dict) -> str:
     ]
     provenance.append(f"- Training data: private Hub dataset `{card['data_repo']}`")
     if card.get("round_manifest_hash"):
-        provenance.append(f"- Round manifest (sha256): `{card['round_manifest_hash']}`")
+        provenance.append(f"- Round manifest (config_hash): `{card['round_manifest_hash']}`")
     if card.get("init_model"):
         provenance.append(f"- Fine-tuning started from: `{card['init_model']}`")
     return f"""---

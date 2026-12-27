@@ -180,14 +180,19 @@ def test_summary_counts_fallback_answers_apart(tmp_path):
     assert s["element_ok"] == {"ok": 2, "of": 2} and s["element_fallback"] == 1
 
 
-def test_format_rule_is_in_every_kind_in_order():
-    for kind in ("model_only", "no_answer_model"):
+def test_rules_order_and_kind_rules():
+    for kind in ("model_only", "no_answer_model", "both"):
         t = FakeTeacher('{"ok": true, "reason": "x"}')
         j.judge_answer({**ENTRY, "kind": kind}, "a", t, **KW)
         system = t.calls[0]["messages"][0]["content"]
-        assert j.FORMAT_RULE in system
         assert system.index(j.RUBRIC) < system.index(j.FORMAT_RULE)
+        assert system.endswith(j.REPLY_RULE)
+        assert j.REPLY_RULE not in j.RUBRIC
+        assert (j.MODEL_ONLY_RULE in system) == (kind == "model_only")
+        assert (j.NO_ANSWER_RULE in system) == (kind == "no_answer_model")
+        if kind == "model_only":
+            assert system.index(j.FORMAT_RULE) < system.index(j.MODEL_ONLY_RULE)
+            assert system.index(j.MODEL_ONLY_RULE) < system.index(j.REPLY_RULE)
         if kind == "no_answer_model":
             assert system.index(j.FORMAT_RULE) < system.index(j.NO_ANSWER_RULE)
-        else:
-            assert j.NO_ANSWER_RULE not in system
+            assert system.index(j.NO_ANSWER_RULE) < system.index(j.REPLY_RULE)
