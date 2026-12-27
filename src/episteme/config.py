@@ -282,6 +282,11 @@ DEFAULT_R2_SHARE_MARGIN = 0.05
 DEFAULT_R2_MIN_BETTER = 2
 DEFAULT_JUDGE_MAX_TOKENS = 2000
 DEFAULT_JUDGE_TEMPERATURE = 0.0
+# Teacher price in USD per million tokens (EPISTEME_TEACHER_USD_PER_M_TOKENS): the round 2
+# upper bound (drift log 2026-12-21). The judge filter turns its USD budget into a token cap.
+DEFAULT_TEACHER_USD_PER_M_TOKENS = 0.54
+# USD cap of the round 3 judge filter (EPISTEME_JUDGE_FILTER_BUDGET_USD).
+DEFAULT_JUDGE_FILTER_BUDGET_USD = 5.0
 DEFAULT_HARNESS_DISABLE_THINKING = True
 DEFAULT_BENCH_TENANT = "bench"
 DEFAULT_BENCH_CALLER = "bench-runner"
@@ -967,6 +972,8 @@ class Settings:
     r2_min_better: int = DEFAULT_R2_MIN_BETTER
     judge_max_tokens: int = DEFAULT_JUDGE_MAX_TOKENS
     judge_temperature: float = DEFAULT_JUDGE_TEMPERATURE
+    teacher_usd_per_m_tokens: float = DEFAULT_TEACHER_USD_PER_M_TOKENS
+    judge_filter_budget_usd: float = DEFAULT_JUDGE_FILTER_BUDGET_USD
     harness_disable_thinking: bool = DEFAULT_HARNESS_DISABLE_THINKING
     bench_tenant: str = DEFAULT_BENCH_TENANT
     bench_caller: str = DEFAULT_BENCH_CALLER
@@ -1389,6 +1396,12 @@ def get_settings() -> Settings:
         ),
         judge_temperature=_get_non_negative_float_or_default(
             "EPISTEME_JUDGE_TEMPERATURE", DEFAULT_JUDGE_TEMPERATURE
+        ),
+        teacher_usd_per_m_tokens=_get_positive_float_or_default(
+            "EPISTEME_TEACHER_USD_PER_M_TOKENS", DEFAULT_TEACHER_USD_PER_M_TOKENS
+        ),
+        judge_filter_budget_usd=_get_positive_float_or_default(
+            "EPISTEME_JUDGE_FILTER_BUDGET_USD", DEFAULT_JUDGE_FILTER_BUDGET_USD
         ),
         harness_request_timeout_s=_get_positive_int_or_default(
             "EPISTEME_HARNESS_REQUEST_TIMEOUT_S", DEFAULT_HARNESS_REQUEST_TIMEOUT_S

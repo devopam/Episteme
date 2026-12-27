@@ -438,14 +438,29 @@ class _Run:
                 self.flush_calls()
 
 
-def _plan_agent(r: _Run, model: Any) -> Agent:
-    s = r.settings
+def plan_instructions(settings: Any) -> str:
+    """The system message of the plan step, as ``_plan_agent`` sends it."""
     tool_lines = "\n".join(
         f"- {name}: {_first_doc_line(getattr(QATools, name))}" for name in ALLOWED_TOOLS
     )
-    instructions = PLAN_INSTRUCTIONS.format(
-        max_sub=s.qa_max_subquestions, max_hops=s.qa_max_hops, tools=tool_lines
+    return PLAN_INSTRUCTIONS.format(
+        max_sub=settings.qa_max_subquestions, max_hops=settings.qa_max_hops, tools=tool_lines
     )
+
+
+def answer_instructions(plan_json: str, settings: Any) -> str:
+    """The system message of the answer step for ``plan_json`` (the plan as
+    ``Plan.model_dump_json(indent=1)``), as ``_answer_agent`` sends it."""
+    return ANSWER_INSTRUCTIONS.format(
+        plan=plan_json,
+        max_descriptors=settings.qa_max_descriptors,
+        gaps=", ".join(GAP_PREFIXES),
+    )
+
+
+def _plan_agent(r: _Run, model: Any) -> Agent:
+    s = r.settings
+    instructions = plan_instructions(s)
     r.instructions["plan"] = instructions
     agent: Agent = Agent(model, output_type=Plan, instructions=instructions)
 
@@ -464,11 +479,7 @@ def _plan_agent(r: _Run, model: Any) -> Agent:
 
 def _answer_agent(r: _Run, model: Any, tools: QATools, plan: Plan) -> Agent:
     s = r.settings
-    instructions = ANSWER_INSTRUCTIONS.format(
-        plan=plan.model_dump_json(indent=1),
-        max_descriptors=s.qa_max_descriptors,
-        gaps=", ".join(GAP_PREFIXES),
-    )
+    instructions = answer_instructions(plan.model_dump_json(indent=1), s)
     r.instructions["answer"] = instructions
     agent: Agent = Agent(
         model,

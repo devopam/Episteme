@@ -3369,6 +3369,109 @@ Exit codes of `verify`: 0 when the gate passes on a complete run; 1 when it does
 3. **Made-up concepts.** A `no_answer_db` run that does not end `no_supported_answer` is rejected with reason `no_answer_status`, as for `no_answer_model`.
 4. **Close twins.** `find_terms` returns the close candidates when a vector result fails only on the margin and its best score is at least `find_terms_min_score`. The candidates are the elements of the best element's system with a score of at least `find_terms_min_score` (one row each, at most `find_terms_keep`). `conclusive` is false. The note is `close matches: "<text>" in <system of the candidates>; choose by the label or say that none fits`. `close matches:` is a gap prefix: every answer lists the note, whatever its status. The answer cites the term whose label fits the question, or gives `no_supported_answer` when none fits. A made-up concept can yield `close matches`: the score of a `no_answer_db` row (`expect_gap` `no conclusive match`) accepts the `close matches:` note in its place when the answer is no-supported and cites no `term:` evidence; a cited twin fails the row. The candidates are `term:` evidence, so the term-statement rule applies (name the label or id). The plan text and `ANSWER_INSTRUCTIONS` say so; the retry with the broader name stays for `no conclusive match` only. The manifest of `convert` and the capture manifest hold `prompt_digest` (sha256 of the unformatted `ANSWER_INSTRUCTIONS` and `GAP_PREFIXES`; `convert` adds the `background` teacher prompt), so records made under different prompts show. A best score under `find_terms_min_score` still gives no terms and `no conclusive match`.
 
+**Round 3 step 2: reuse the round 2 records (spec section 5.1 and 5.2).** No teacher call. Run from the repository root.
+
+```bash
+uv run python -m episteme.sft reuse --in D:/episteme/sft_r2/stage_b/tool_use_joined.jsonl --out D:/episteme/sft_r3/reuse
+```
+
+1. The command works per question row (the plan record and the answer record). It drops a row for the first reason that applies: `checker_text_in_gap`, `no_answer_status`, `old_check_retry`, `partial_term`, `term_not_named`, or `unreadable_record` (a row that lacks a record or a final answer).
+2. The records do not keep the retry messages of the checker. `old_check_retry` therefore reads the teacher reasoning (`reasoning_content`) of the row. It drops the row when the reasoning names the message `tool value in background` or `value in background`, or names the checker message `word overlap <number>` (as in `(word overlap 0.10, needs 0.50)`; the bare words are rule text) for an answer that cites at least one statement, all of them `term:` items. This is a heuristic. A retry that the reasoning does not mention stays undetected.
+3. `partial_term` drops a row that has a `partial:` gap with the word label, id or identifier, when the tool replies hold `term:` items. `term_not_named` drops a row with a statement that cites only `term:` items of the tool replies and names neither label nor id.
+4. The kept records get the current plan and answer system messages (`run.plan_instructions`, `run.answer_instructions`). The training file takes the stored system messages of a `tool_use` record as they are, so the command replaces them. Assistant and tool messages stay the same.
+5. With `--probe` the command runs each distinct `find_terms` call (text and systems) of the kept rows against the database as the reader role. A row with a call that now returns a `close matches:` note goes to `recapture.jsonl` and out of `records.jsonl`. `--limit N` probes the first N distinct calls only (a sample run first). The probe prints its progress to stderr. Run it as the only heavy database job.
+6. Output files in `--out`: `records.jsonl` (kept rows), `dropped.jsonl` (row, reason, detail), `recapture.jsonl` (row, question, kind, seed, the calls), `recapture_questions.jsonl` (the same questions in the `tool_question` capture format, input of the re-capture), `manifest.json` (counts per reason, probe counts, `prompt_digest`, input sha256).
+
+**Round 3 step 2: judge filter (spec section 5.3).** A paid call. The judge (`harness/qa/judge.py`, the `model_only` rule) checks the own-knowledge records. A record that the judge fails is dropped.
+
+```bash
+# 1. Count and estimate. No call.
+uv run python -m episteme.sft judge-filter --count --out D:/episteme/sft_r3/judge \
+  --in D:/episteme/sft_r3/reuse/records.jsonl \
+  --background-in D:/episteme/sft_r2/converted/background.jsonl
+# 2. Run. Same command without --count. To resume, start it again with the same --out.
+```
+
+1. Candidates: the `answer` record of each `model_only` `tool_use` row (from `--in`) and each `background` record (from `--in` and `--background-in`). Use the converted file of all 2,200 `background` records, not the round files (1,500 records): the assembly may sample any of them, and `assemble-r3` refuses a `background` record that has no verdict. `--background-in` reads the `background` records of a file only, so the `tool_use` rows that the reuse step dropped do not come back. All other records pass through.
+2. The judge reads the question and the answer as the harness renders it. The `plan` record of a failed `tool_use` row is dropped with its `answer` record.
+3. The cap is a token count: `--budget-usd` (default: setting `judge_filter_budget_usd`, env `EPISTEME_JUDGE_FILTER_BUDGET_USD`, 5.0) divided by `--usd-per-m-tokens` (default: setting `teacher_usd_per_m_tokens`, env `EPISTEME_TEACHER_USD_PER_M_TOKENS`, 0.54, the round 2 upper bound). The cap holds across resumes: the teacher budget of a run is the cap minus the tokens that earlier runs in `--out` spent, and the command refuses to start when nothing is left. The step stops at the cap and writes what it judged.
+4. Each verdict is appended to `judged.jsonl` with its tokens. A re-run skips these records and counts their tokens against the cap. A call with no verdict (failed call, reply with no JSON verdict) appends its tokens and reason to `spend.jsonl`; these tokens count against the cap too. A record with no verdict (cap reached, failed call, reply with no JSON verdict) goes to `unjudged.jsonl`, not to `records.jsonl`. Five failed calls in a row stop the step (`stopped: failures`).
+5. Output files in `--out`: `records.jsonl` (judged ok and not candidates), `dropped.jsonl` (id, reason `judge_failed` or `unreadable_record`, the judge reason), `unjudged.jsonl`, `judged.jsonl`, `manifest.json` (counts, `complete`, `stopped`, tokens, `dropped_ids`, `prompt_digest`, `judge_digest`, input hashes).
+6. Size on the round 2 data: 320 `model_only` rows (the reuse dry run) and 2,200 `background` records make 2,520 calls. The prompts hold about 1.3 M tokens (0.70 USD). With the reply at its limit of `judge_max_tokens` for every call, the upper bound is about 6.4 M tokens (3.4 USD), under the cap of 9.26 M tokens (5 USD).
+
+**Round 3 step 2: no-such-term questions (spec section 5.4).** No teacher call. Round 2 asked the teacher for these questions; round 3 builds them from templates with a seed.
+
+```bash
+uv run python -m episteme.sft no-such-term --out D:/episteme/sft_r3/no_such_term/examples.jsonl
+# dry sample, no database: add --dry --count 20
+```
+
+1. The command writes 300 questions (`--count`, a CLI default; `--seed`, default 3) of kind `no_answer_db`, split evenly over `mesh`, `mondo`, `hpo`, `go` and `reactome`. Each concept holds an invented word (drug-like name, surname pair or syllable word). The question styles follow the `nodb-*` rows of the round 2 verify set.
+2. The file has the format of the round 2 `tool_question/examples.jsonl`. The capture reads the `example` object of each line (`ToolQuestion(**example)`), as in section 6.5 step 5. The manifest goes next to the file (`examples.manifest.json`).
+3. The command drops a concept that touches the verify sets (`too_close` and a text check on `qa_verification.json` and `qa_verification_r2.json`). Without `--dry` it also calls `QuestionService.find_terms(concept, [system])` as the reader role and drops a concept when the result is conclusive: an exact match (a term with no `score`) or a conclusive vector match (`conclusive` true). A `close matches:` result (not conclusive) keeps the concept, so the model learns to say that none fits. The command then makes a new concept, so the count holds. Run it as the only heavy database job: each call can load the MedCPT query encoder when no exact match exists.
+4. The manifest counts the drops as `real_term` and shows `term_checked`. The capture still rejects a `no_answer_db` run that does not end `no_supported_answer` (`no_answer_status`).
+
+**Round 3 step 2: capture of the F2 and re-capture questions.** The capture has no command line. Run the snippet once for each input, with a separate output folder for each (not the folder of the questions). Set `EPISTEME_HARNESS_DISABLE_THINKING=0` for DeepSeek during capture only, as in round 2.
+
+```python
+import json
+from datetime import date
+from pathlib import Path
+
+from episteme.config import get_settings
+from episteme.harness.qa.model import build_teacher_model
+from episteme.harness.qa.run import reader_tools_factory
+from episteme.reference.question_mcp import ReaderDB, reader_conninfo
+from episteme.sft.examples import ToolQuestion
+from episteme.sft.trajectories import capture_trajectories, load_verification
+
+s = get_settings()
+# F2: questions = D:/episteme/sft_r3/no_such_term/examples.jsonl, out = D:/episteme/sft_r3/f2
+# re-capture: questions = D:/episteme/sft_r3/reuse/recapture_questions.jsonl, out = D:/episteme/sft_r3/recapture
+questions_file = Path("D:/episteme/sft_r3/no_such_term/examples.jsonl")
+out = Path("D:/episteme/sft_r3/f2")
+lines = questions_file.read_text("utf-8").splitlines()
+questions = [ToolQuestion(**json.loads(x)["example"]) for x in lines if x.strip()]
+db = ReaderDB(reader_conninfo(s), s.passage_statement_timeout_s)
+capture_trajectories(
+    questions,
+    out,
+    settings=s,
+    model_factory=lambda: build_teacher_model(s),
+    tools_factory=reader_tools_factory(db, s, date.today(), None),
+    verification=load_verification(2),
+    budget_tokens=11_100_000,  # F2: USD 6 at teacher_usd_per_m_tokens 0.54
+    today=date.today(),
+)
+```
+
+1. F2 budget: USD 6 at 0.54 USD per million tokens is about 11.1 M tokens (`budget_tokens=11_100_000`). The re-capture budget is not set yet: the owner decides it after the re-capture count (`manifest.json` `recapture`).
+2. Each run writes `<out>/examples.jsonl` and `<out>/manifest.json`. `assemble-r3` reads both: `--f2 D:/episteme/sft_r3/f2/examples.jsonl`, `--recapture D:/episteme/sft_r3/recapture/examples.jsonl`. It refuses when the `manifest.json` (or an earlier `manifest.run-<k>.json`) next to the file has another `config.prompt_digest` than the current prompts.
+
+**Round 3 step 2: assembly (spec section 5.6).** No teacher call, no database. Run the round 3 step 2 commands in this order: `reuse` (with `--probe --limit` for a sample, then `--probe`), the re-capture count to the owner, `judge-filter`, `no-such-term`, the two captures (below), then `assemble-r3`.
+
+```bash
+uv run python -m episteme.sft assemble-r3 --out D:/episteme/sft_r3/round \
+  --reuse-dir D:/episteme/sft_r3/reuse \
+  --judge-dir D:/episteme/sft_r3/judge \
+  --recapture D:/episteme/sft_r3/recapture/examples.jsonl \
+  --f2 D:/episteme/sft_r3/f2/examples.jsonl \
+  --stage-b grounded_qa=D:/episteme/sft_r2/converted/grounded_qa.jsonl \
+  --stage-b medquad=D:/episteme/sft_r2/converted/medquad.jsonl \
+  --stage-b background=D:/episteme/sft_r2/converted/background.jsonl \
+  --stage-b abstain=D:/episteme/sft_r2/converted/abstain.jsonl \
+  --round2-dir D:/episteme/sft_r2/round
+# optional: --allow-unjudged; --allow-partial-probe; --allow-missing-stage-b; --plan <plan file>
+```
+
+1. Origins: `reused` (the `records.jsonl` of `reuse`, minus the `model_only` rows that the judge failed or did not judge), `re_captured` (`--recapture`, only rows on the `recapture.jsonl` list of `reuse`), `new_f2` (`--f2`, only `no_answer_db` rows), and `stage_b` (the round 2 converted `grounded_qa`, `medquad`, `background` and `abstain` records; only `background` records with a passing judge verdict stay). There is no replay origin: PubMedQA stays evaluation only (owner 2026-12-28).
+2. The command refuses (exit 2, no round file written) when the reuse or judge manifest has another `prompt_digest` than the current prompts, when a row is in two origins or twice in a kind, when a tool_use row lacks its plan or answer record, when the manifest next to `--recapture` or `--f2` (`manifest.json`, `config.prompt_digest`) is missing or stale, when a stage B kind with a target has no `--stage-b` (unless `--allow-missing-stage-b`), when the reuse probe did not run on every call (`probe.run` false or `probe.limit` set; `--allow-partial-probe` accepts it), when the judge manifest `inputs[].sha256` does not hold the sha256 of the current reuse `records.jsonl`, or when a judge candidate (a reused `model_only` row or a `background` record) has no passing verdict in `judged.jsonl` (`--allow-unjudged` leaves those records out and counts them). `assemble` refuses a record from an evaluation-only source (`pubmedqa` is one).
+3. Stage B records get the current answer system message (the stored plan stays).
+4. Sampling, the row-level split and the mix limits are those of `dataset.assemble`. The numbers are in `train/sft/r3-round.json`: the round 2 targets (`medquad` 2000, `grounded_qa` 3000, `background` 1500, `abstain` 800), `tool_use` `"all"` (every kept row), `max_share` abstain 0.08 and `min_lookup_share` 0.3 as in round 2.
+5. The split is a hash of the row id, so a reused row keeps its round 2 split. With `--round2-dir` the command also stops when a row of the round 2 `test.jsonl` is in the round 3 train or validation split.
+6. Output in `--out`: `train.jsonl`, `validation.jsonl`, `test.jsonl`, `cpt_chat.jsonl`, `inputs/<kind>.jsonl` (the merged inputs) and `manifest.json`. The manifest has the `assemble` fields and a `round3` block: `prompt_digest`, records and rows per origin and split, the reuse counts (dropped by reason, re-capture listed, done and missing), the judge counts, `round3.input_sha256` and `round2_test_leaks`.
+7. Dry run on the round 2 data (reuse without probe and `--allow-partial-probe`, no judge, no F2, no re-capture): 11,701 train, 627 validation, 568 test records; 2,798 `tool_use` rows (5,078 / 276 / 242 records), against 3,098 rows in round 2.
+
 Statuses: `answered`, `no_supported_answer`, `limit` (a run limit ended the run; no answer is invented) and `error` (an exception; the gate fails on it).
 
 Trace files hold the full question and answer. They are in `EPISTEME_QA_TRACE_DIR/<date>/`, named `verify-<id>-<time>-<random>.json`. The traces of the second run of `--repeat` are named `verify-<id>-r2-<time>-<random>.json`. The `settings` event of each trace records the model server: the `/v1/models` list and the `build_info` and `model_path` of llama-server `/props`.
