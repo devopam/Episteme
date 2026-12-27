@@ -25,8 +25,8 @@ Checks per statement:
 4. each cited evidence item has a provenance and a ``confidence_basis``.
 
 Checks of the whole answer: every number, date and id of a gap the model wrote is stated
-by the question, a tool note, any evidence of the store or a retry message of an earlier
-attempt of the same run (the same scan); every gap note
+by the question, a tool note or any evidence of the store (the same scan); a gap that holds
+checker text is the format problem ``checker text in gap``; every gap note
 of the store is covered by the model's gaps that pass; the status ``no_supported_answer``
 has no statements.
 
@@ -44,7 +44,6 @@ under ``BACKGROUND_HEADING``.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -657,14 +656,32 @@ def _missing_gaps(gaps: list[str], store: EvidenceStore) -> list[str]:
     return [n for n in store.gap_notes() if not gap_covered(n, gaps)]
 
 
-# The phrase that the checker itself puts into a retry message: the word overlap of a
-# statement and the overlap it needs (``_problems``). A gap may quote it. The other values
-# of a message (the excerpt, ``value <v>``, ``unknown id <v>``) come from the model.
-_CHECKER_PHRASE = re.compile(r"\(word overlap \d+\.\d+, needs \d+\.\d+\)")
+# Text that only the answer check writes into a retry message (spec 13.4 item 2): the word
+# overlap of a statement, an unstated value of a gap with the tail of its message, the tail
+# of the overlap message and the message of this rule itself. A gap that holds it copies the
+# checker, not the tool results. The quoted excerpt that a message puts after
+# ``statement N`` / ``gap N`` / ``background N`` goes with it.
+CHECKER_TEXT_IN_GAP = (
+    "checker text in gap: drop the checker message; say in your own words what is missing"
+)
+_CHECKER_TEXT = re.compile(
+    r"\(word overlap \d+(?:\.\d+)?, needs \d+(?:\.\d+)?\)"
+    r"|value \S+ is not stated by the tool results or the question"
+    r"|copy the tool note as written"
+    r"|keep to what the cited result says"
+    r"|checker text in gap(?:: drop the checker message; say in your own words what is missing)?"
+)
+_QUOTED_EXCERPT = re.compile(r'(?:statement|gap|background) \d+ \(".*?"\)')
 
 
-def _checker_phrases(messages: Sequence[str]) -> set[str]:
-    return {m.group(0) for msg in messages for m in _CHECKER_PHRASE.finditer(msg)}
+def has_checker_text(gap: str) -> bool:
+    """True when ``gap`` holds text that the answer check writes into a retry message."""
+    return bool(_CHECKER_TEXT.search(gap))
+
+
+def strip_checker_text(gap: str) -> str:
+    """``gap`` without its checker text and the excerpts it quotes: what the model added."""
+    return _CHECKER_TEXT.sub(" ", _QUOTED_EXCERPT.sub(" ", gap))
 
 
 def _gap_hay(store: EvidenceStore, question: str) -> str:
@@ -674,33 +691,25 @@ def _gap_hay(store: EvidenceStore, question: str) -> str:
     return "\n".join([_hay(evidence, question), *(note for _, note in store.notes())])
 
 
-def gap_findings(
-    answer: Answer, store: EvidenceStore, question: str, earlier_messages: Sequence[str] = ()
-) -> list[StatementFinding]:
-    """The gaps of ``answer`` (1-based) with a number, date or id that no tool note, no
-    evidence of the store, not the question and no earlier retry message states."""
+def gap_findings(answer: Answer, store: EvidenceStore, question: str) -> list[StatementFinding]:
+    """The gaps of ``answer`` (1-based) with checker text (a format problem, listed first;
+    only the text left after ``strip_checker_text`` is scanned) or with a number, date or id
+    that no tool note, no evidence of the store and not the question states."""
     if not answer.gaps:
         return []
     hay = _gap_hay(store, question)
-    phrases = _checker_phrases(earlier_messages)
     out: list[StatementFinding] = []
     for i, gap in enumerate(answer.gaps, start=1):
-        # An exact phrase of an earlier retry message is the checker's own text: not scanned.
-        scanned = gap
-        for phrase in phrases:
-            scanned = scanned.replace(phrase, " ")
-        values = _unstated(scanned, hay)
-        if values:
-            out.append(
-                StatementFinding(
-                    i,
-                    [
-                        f"value {v} is not stated by the tool results or the question; "
-                        "copy the tool note as written"
-                        for v in values
-                    ],
-                )
-            )
+        checker = has_checker_text(gap)
+        values = _unstated(strip_checker_text(gap) if checker else gap, hay)
+        problems = [CHECKER_TEXT_IN_GAP] if checker else []
+        problems += [
+            f"value {v} is not stated by the tool results or the question; "
+            "copy the tool note as written"
+            for v in values
+        ]
+        if problems:
+            out.append(StatementFinding(i, problems))
     return out
 
 
@@ -817,17 +826,14 @@ def check_answer(
     store: EvidenceStore,
     question: str,
     min_overlap: float,
-    *,
-    earlier_messages: Sequence[str] = (),
 ) -> list[str]:
-    """The retry messages for ``answer``; empty when it passes every check.
-    ``earlier_messages`` are the retry messages of the earlier attempts of the run."""
+    """The retry messages for ``answer``; empty when it passes every check."""
     messages = [
         f'statement {f.index} ("{_excerpt(answer.statements[f.index - 1].text)}"): '
         + "; ".join(f.problems)
         for f in statement_findings(answer, store, question, min_overlap)
     ]
-    bad_gaps = gap_findings(answer, store, question, earlier_messages)
+    bad_gaps = gap_findings(answer, store, question)
     messages += [
         f'gap {f.index} ("{_excerpt(answer.gaps[f.index - 1])}"): ' + "; ".join(f.problems)
         for f in bad_gaps
@@ -856,16 +862,13 @@ def finalize(
     store: EvidenceStore,
     question: str,
     min_overlap: float,
-    *,
-    earlier_messages: Sequence[str] = (),
 ) -> FinalAnswer:
     """The answer after the checks: failing statements removed (with the gap
     ``REMOVED_GAP``), the model's gaps with an unstated value removed, gap notes the
     model's remaining gaps do not cover added as written (``gaps_added``), provenance,
     confidence basis and the source tool and text of each cited item attached. The
     status is ``answered`` when a statement remains; background never changes it. Background
-    items that fail ``background_findings`` are removed (``background_removed``).
-    ``earlier_messages`` are the retry messages of the earlier attempts of the run."""
+    items that fail ``background_findings`` are removed (``background_removed``)."""
     failing = {
         f.index: f.problems for f in statement_findings(answer, store, question, min_overlap)
     }
@@ -904,9 +907,7 @@ def finalize(
                 "evidence": [{"id": e.id, "tool": e.source_tool, "text": e.text} for e in evidence],
             }
         )
-    bad_gaps = {
-        f.index: f.problems for f in gap_findings(answer, store, question, earlier_messages)
-    }
+    bad_gaps = {f.index: f.problems for f in gap_findings(answer, store, question)}
     own = _passing_gaps(answer, set(bad_gaps))
     gaps_removed = [
         {"index": i, "text": answer.gaps[i - 1], "problems": problems}
