@@ -7,6 +7,10 @@ call.
 
 ``judge-filter`` (round 3 step 2, spec 5.3): check the own-knowledge records with the judge
 (a paid call) and drop the ones that fail; ``--count`` only counts and estimates.
+
+``no-such-term`` (round 3 step 2, spec 5.4): write ``no_answer_db`` questions on made-up
+concepts, no model call. Without ``--dry`` each concept is checked for an exact match through
+``QuestionService.find_terms`` (database, reader role); an exact hit drops the concept.
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ import sys
 from typing import Any
 
 from episteme import config
-from episteme.sft import judge_filter, reuse
+from episteme.sft import judge_filter, no_such_term, reuse
 
 
 def _service(settings: Any) -> tuple[Any, Any]:
@@ -86,6 +90,32 @@ def _judge_filter(
     return 0
 
 
+def _no_such_term(args: Any, out: Any, err: Any) -> int:
+    import json
+
+    service = db = None
+    try:
+        if not args.dry:
+            service, db = _service(config.get_settings())
+        manifest = no_such_term.run(
+            args.out,
+            args.count,
+            seed=args.seed,
+            service=service,
+            progress=lambda m: print(m, file=err, flush=True),
+        )
+    except (no_such_term.NoSuchTermError, config.ConfigError, OSError, ValueError) as exc:
+        print(f"no-such-term: {exc}", file=err)
+        return 2
+    finally:
+        if service is not None:
+            service.close()
+        if db is not None:
+            db.close()
+    print(json.dumps(manifest, indent=1), file=out)
+    return 0
+
+
 def main(argv: list[str] | None = None, out: Any = None, err: Any = None) -> int:
     out, err = out or sys.stdout, err or sys.stderr
     parser = argparse.ArgumentParser(prog="python -m episteme.sft")
@@ -108,7 +138,14 @@ def main(argv: list[str] | None = None, out: Any = None, err: Any = None) -> int
     j.add_argument("--count", action="store_true", help="count and estimate only; no call")
     j.add_argument("--budget-usd", type=float, default=None, help="default: settings")
     j.add_argument("--usd-per-m-tokens", type=float, default=None, help="default: settings")
+    n = sub.add_parser("no-such-term", help="no_answer_db questions on made-up concepts")
+    n.add_argument("--out", required=True, help="output JSONL (the manifest goes next to it)")
+    n.add_argument("--count", type=int, default=no_such_term.DEFAULT_COUNT)
+    n.add_argument("--seed", type=int, default=no_such_term.DEFAULT_SEED)
+    n.add_argument("--dry", action="store_true", help="skip the exact-match check (no database)")
     args = parser.parse_args(argv)
+    if args.cmd == "no-such-term":
+        return _no_such_term(args, out, err)
     if args.cmd == "judge-filter":
         return _judge_filter(args, out, err)
     if args.limit is not None and (args.limit < 1 or not args.probe):

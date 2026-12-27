@@ -3401,6 +3401,18 @@ uv run python -m episteme.sft judge-filter --count --out D:/episteme/sft_r3/judg
 5. Output files in `--out`: `records.jsonl` (judged ok and not candidates), `dropped.jsonl` (id, reason `judge_failed` or `unreadable_record`, the judge reason), `unjudged.jsonl`, `judged.jsonl`, `manifest.json` (counts, `complete`, `stopped`, tokens, `dropped_ids`, `prompt_digest`, `judge_digest`, input hashes).
 6. Size on the round 2 data: 320 `model_only` rows (the reuse dry run) and 1,500 `background` records (train 1,356, validation 84, test 60) make 1,820 calls. The prompts hold about 0.94 M tokens (0.51 USD). With the reply at its limit of `judge_max_tokens` for every call, the upper bound is 4.6 M tokens (2.5 USD), under the cap of 9.26 M tokens (5 USD).
 
+**Round 3 step 2: no-such-term questions (spec section 5.4).** No teacher call. Round 2 asked the teacher for these questions; round 3 builds them from templates with a seed.
+
+```bash
+uv run python -m episteme.sft no-such-term --out D:/episteme/sft_r3/no_such_term/examples.jsonl
+# dry sample, no database: add --dry --count 20
+```
+
+1. The command writes 300 questions (`--count`, a CLI default; `--seed`, default 3) of kind `no_answer_db`, split evenly over `mesh`, `mondo`, `hpo`, `go` and `reactome`. Each concept holds an invented word (drug-like name, surname pair or syllable word). The question styles follow the `nodb-*` rows of the round 2 verify set.
+2. The file has the format of the round 2 `tool_question/examples.jsonl`. The capture reads the `example` object of each line (`ToolQuestion(**example)`), as in section 6.5 step 5. The manifest goes next to the file (`examples.manifest.json`).
+3. The command drops a concept that touches the verify sets (`too_close` and a text check on `qa_verification.json` and `qa_verification_r2.json`). Without `--dry` it also calls `QuestionService.find_terms(concept, [system])` as the reader role and drops a concept with an exact match (a term with no `score`). It then makes a new concept, so the count holds. Run it as the only heavy database job: each call can load the MedCPT query encoder when no exact match exists.
+4. A concept that is only a close match (vector score) stays. The capture decides: a `no_answer_db` run that does not end `no_supported_answer` is rejected (`no_answer_status`).
+
 Statuses: `answered`, `no_supported_answer`, `limit` (a run limit ended the run; no answer is invented) and `error` (an exception; the gate fails on it).
 
 Trace files hold the full question and answer. They are in `EPISTEME_QA_TRACE_DIR/<date>/`, named `verify-<id>-<time>-<random>.json`. The traces of the second run of `--repeat` are named `verify-<id>-r2-<time>-<random>.json`. The `settings` event of each trace records the model server: the `/v1/models` list and the `build_info` and `model_path` of llama-server `/props`.
