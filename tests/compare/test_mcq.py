@@ -116,3 +116,35 @@ def test_run_mcq_letter_empty_reply_is_no_answer(tmp_path):
     assert out["no_answer"] == 1 and out["correct"] == 0
     row = json.loads((tmp_path / "medqa.json").read_text(encoding="utf-8"))["rows"][0]
     assert row["empty"] is True and row["pred"] is None
+
+
+def test_run_mcq_letter_refuses_other_contestant_file(tmp_path):
+    run_mcq_letter("medqa", _items(("A",)), FakeClient({"q0": "A"}), tmp_path, max_tokens=8)
+    before = (tmp_path / "medqa.json").read_bytes()
+    other = FakeClient({"q0": "B"})
+    other.contestant = Contestant("other", "m/y", "api", None, 0.1, 0.2)
+    with pytest.raises(ValueError, match="fake.*m/x.*other.*m/y"):
+        run_mcq_letter("medqa", _items(("A",)), other, tmp_path, max_tokens=8)
+    assert other.calls == []
+    assert (tmp_path / "medqa.json").read_bytes() == before
+
+
+def test_run_mcq_letter_keeps_old_rows_when_items_shrink(tmp_path):
+    items = _items()
+    replies = {f"q{i}": "A" for i in range(4)}
+    run_mcq_letter("medqa", items, FakeClient(replies), tmp_path, max_tokens=8)
+    c = FakeClient({})
+    out = run_mcq_letter("medqa", items, c, tmp_path, max_tokens=8, limit=2)
+    assert c.calls == []
+    assert [r["id"] for r in out["rows"]] == ["q0", "q1", "q2", "q3"]
+    assert out["n"] == 2 and out["correct"] == 1
+    assert out["cost_usd"] == pytest.approx(0.02)
+
+
+def test_run_mcq_letter_writes_on_keyboard_interrupt(tmp_path):
+    c = FakeClient({"q0": "A", "q1": "B", "q2": KeyboardInterrupt()})
+    with pytest.raises(KeyboardInterrupt):
+        run_mcq_letter("medqa", _items(), c, tmp_path, max_tokens=8)
+    data = json.loads((tmp_path / "medqa.json").read_text(encoding="utf-8"))
+    assert [r["id"] for r in data["rows"]] == ["q0", "q1"]
+    assert not list(tmp_path.glob("*.tmp"))

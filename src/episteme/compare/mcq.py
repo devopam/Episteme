@@ -53,15 +53,23 @@ def run_mcq_letter(
     items = items if limit is None else items[:limit]
     path = out / f"{benchmark}.json"
     rows: dict[str, dict] = {}
-    if path.exists():
-        for r in json.loads(path.read_text(encoding="utf-8")).get("rows", []):
-            if r.get("status") == "ok":
-                rows[r["id"]] = r
+    old_ok: list[dict] = []
     contestant = client.contestant
+    if path.exists():
+        old = json.loads(path.read_text(encoding="utf-8"))
+        if old.get("contestant") != contestant.name or old.get("model") != contestant.model:
+            raise ValueError(
+                f"{path} belongs to contestant {old.get('contestant')!r} model "
+                f"{old.get('model')!r}, not {contestant.name!r} model {contestant.model!r}"
+            )
+        old_ok = [r for r in old.get("rows", []) if r.get("status") == "ok"]
+        rows = {r["id"]: r for r in old_ok}
     stopped: str | None = None
 
     def snapshot() -> dict:
         ordered = [rows[i.id] for i in items if i.id in rows]
+        current = {i.id for i in items}
+        extra = [r for r in old_ok if r["id"] not in current]
         ok = [r for r in ordered if r["status"] == "ok"]
         correct = sum(1 for r in ok if r["pred"] == r["answer"])
         return {
@@ -75,42 +83,44 @@ def run_mcq_letter(
             "errors": sum(1 for r in ordered if r["status"] == "error"),
             "cost_usd": sum(r.get("cost_usd", 0.0) for r in ordered),
             "stopped": stopped,
-            "rows": ordered,
+            "rows": ordered + extra,
         }
 
     asked = 0
-    for item in items:
-        if item.id in rows:
-            continue
-        messages = [{"role": "user", "content": format_prompt(item)}]
-        try:
-            reply = client.chat(messages, max_tokens=max_tokens, item_id=item.id)
-        except BudgetStop:
-            stopped = "budget"
-            break
-        except Exception as exc:
-            rows[item.id] = {
-                "id": item.id,
-                "pred": None,
-                "answer": item.answer,
-                "status": "error",
-                "error": f"{type(exc).__name__}: {exc}"[:_ERROR_CHARS],
-                "empty": False,
-                "cost_usd": 0.0,
-            }
-        else:
-            rows[item.id] = {
-                "id": item.id,
-                "pred": parse_choice(reply.text, tuple(item.options)),
-                "answer": item.answer,
-                "status": "ok",
-                "error": None,
-                "empty": reply.empty,
-                "cost_usd": reply.cost_usd,
-            }
-        asked += 1
-        if asked % _CHECKPOINT_EVERY == 0:
-            _write(out, benchmark, snapshot())
-    final = snapshot()
-    _write(out, benchmark, final)
+    try:
+        for item in items:
+            if item.id in rows:
+                continue
+            messages = [{"role": "user", "content": format_prompt(item)}]
+            try:
+                reply = client.chat(messages, max_tokens=max_tokens, item_id=item.id)
+            except BudgetStop:
+                stopped = "budget"
+                break
+            except Exception as exc:
+                rows[item.id] = {
+                    "id": item.id,
+                    "pred": None,
+                    "answer": item.answer,
+                    "status": "error",
+                    "error": f"{type(exc).__name__}: {exc}"[:_ERROR_CHARS],
+                    "empty": False,
+                    "cost_usd": 0.0,
+                }
+            else:
+                rows[item.id] = {
+                    "id": item.id,
+                    "pred": parse_choice(reply.text, tuple(item.options)),
+                    "answer": item.answer,
+                    "status": "ok",
+                    "error": None,
+                    "empty": reply.empty,
+                    "cost_usd": reply.cost_usd,
+                }
+            asked += 1
+            if asked % _CHECKPOINT_EVERY == 0:
+                _write(out, benchmark, snapshot())
+    finally:
+        final = snapshot()
+        _write(out, benchmark, final)
     return final
