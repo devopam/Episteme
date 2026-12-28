@@ -210,6 +210,7 @@ _NEW_TUNABLES = [
     ("EPISTEME_COMPARE_BUDGET_USD", "compare_budget_usd", 6.0, 2.5),
     ("EPISTEME_COMPARE_MAX_TOKENS", "compare_max_tokens", 1024, 124),
     ("EPISTEME_COMPARE_REQUEST_TIMEOUT_S", "compare_request_timeout_s", 600, 125),
+    ("EPISTEME_COMPARE_MCQ_MAX_TOKENS", "compare_mcq_max_tokens", 64, 126),
 ]
 
 

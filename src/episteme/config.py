@@ -211,6 +211,9 @@ DEFAULT_TEACHER_MAX_TOKENS = 2048
 DEFAULT_COMPARE_BUDGET_USD = 6.0
 DEFAULT_COMPARE_MAX_TOKENS = 1024
 DEFAULT_COMPARE_REQUEST_TIMEOUT_S = 600
+# Completion tokens of one MCQ reply of the comparison (EPISTEME_COMPARE_MCQ_MAX_TOKENS): the
+# answer is one letter or word.
+DEFAULT_COMPARE_MCQ_MAX_TOKENS = 64
 DEFAULT_HARNESS_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_HARNESS_MAX_TOOL_CALLS = 24
 # Question-answering harness (src/episteme/harness/qa).
@@ -935,6 +938,7 @@ class Settings:
     compare_budget_usd: float = DEFAULT_COMPARE_BUDGET_USD
     compare_max_tokens: int = DEFAULT_COMPARE_MAX_TOKENS
     compare_request_timeout_s: int = DEFAULT_COMPARE_REQUEST_TIMEOUT_S
+    compare_mcq_max_tokens: int = DEFAULT_COMPARE_MCQ_MAX_TOKENS
     teacher_base_url: str | None = None
     teacher_api_key: str | None = field(default=None, repr=False)
     teacher_model: str = DEFAULT_TEACHER_MODEL
@@ -1328,6 +1332,9 @@ def get_settings() -> Settings:
         ),
         compare_request_timeout_s=_get_positive_int_or_default(
             "EPISTEME_COMPARE_REQUEST_TIMEOUT_S", DEFAULT_COMPARE_REQUEST_TIMEOUT_S
+        ),
+        compare_mcq_max_tokens=_get_positive_int_or_default(
+            "EPISTEME_COMPARE_MCQ_MAX_TOKENS", DEFAULT_COMPARE_MCQ_MAX_TOKENS
         ),
         teacher_base_url=_get("TEACHER_BASE_URL"),
         teacher_api_key=_get("EPISTEME_TEACHER_API_KEY"),

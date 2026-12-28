@@ -5,7 +5,8 @@
 ``DIR/spend.jsonl`` (one ledger, cap ``compare_budget_usd``) and ``DIR/comparison.md``.
 
 Commands: ``models`` (list the API model ids and prices, no key, no cost), ``verify``,
-``mcq``, ``ours`` (re-score the traces of our own run), ``report`` and ``spent``.
+``mcq``, ``mcq-reparse`` (read the stored MCQ replies again, no call), ``ours`` (re-score the
+traces of our own run), ``report`` and ``spent``.
 Exit codes: 0 done; 1 ``models`` found a missing id; 2 budget stop; 3 input error (one
 line on stderr that names no secret).
 """
@@ -20,7 +21,7 @@ from typing import Any, TextIO
 
 from episteme import config
 from episteme.compare.client import BudgetStop, Ledger, client_for, load_contestants
-from episteme.compare.mcq import run_mcq_letter
+from episteme.compare.mcq import reparse_mcq, run_mcq_letter
 from episteme.compare.ours import CONTESTANT as OURS
 from episteme.compare.ours import rescore_ours
 from episteme.compare.report import render_report, spend_by_contestant
@@ -135,26 +136,44 @@ def _cmd_verify(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
     return 2 if summary.get("stopped") == "budget" else 0
 
 
+def _mcq_items(args: argparse.Namespace) -> list:
+    kwargs = {"cop_base": args.cop_base} if args.benchmark == "medmcqa" else {}
+    return load_items(args.benchmark, Path(args.data), **kwargs)
+
+
+def _print_mcq(name: str, payload: dict, benchmark: str, out: TextIO) -> None:
+    print(
+        f"mcq {name} {benchmark}: n={payload['n']}"
+        f" accuracy={payload['accuracy_percent']}% no_answer={payload['no_answer']}",
+        file=out,
+    )
+
+
 def _cmd_mcq(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
     root = Path(args.root)
     contestant = _contestant(args.contestant)
-    kwargs = {"cop_base": args.cop_base} if args.benchmark == "medmcqa" else {}
-    items = load_items(args.benchmark, Path(args.data), **kwargs)
+    items = _mcq_items(args)
     client = client_for(contestant, settings, _ledger(root, settings))
     payload = run_mcq_letter(
         args.benchmark,
         items,
         client,
         root / contestant.name / "mcq",
-        max_tokens=settings.compare_max_tokens,
+        max_tokens=settings.compare_mcq_max_tokens,
         limit=args.limit,
     )
-    print(
-        f"mcq {contestant.name} {args.benchmark}: n={payload['n']}"
-        f" accuracy={payload['accuracy_percent']}% no_answer={payload['no_answer']}",
-        file=out,
-    )
+    _print_mcq(contestant.name, payload, args.benchmark, out)
     return 2 if payload.get("stopped") == "budget" else 0
+
+
+def _cmd_mcq_reparse(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
+    root = Path(args.root)
+    contestant = _contestant(args.contestant)
+    payload = reparse_mcq(
+        args.benchmark, _mcq_items(args), root / contestant.name / "mcq", contestant=contestant.name
+    )
+    _print_mcq(contestant.name, payload, args.benchmark, out)
+    return 0
 
 
 def _cmd_ours(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
@@ -242,6 +261,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--root", required=True)
     p.add_argument("--limit", type=int)
     p.add_argument("--cop-base", type=int, default=1, choices=[0, 1])
+    p = sub.add_parser("mcq-reparse", help="read the stored MCQ replies again (no call)")
+    p.add_argument("--contestant", required=True)
+    p.add_argument("--benchmark", required=True, choices=["medqa", "medmcqa", "pubmedqa"])
+    p.add_argument("--data", required=True)
+    p.add_argument("--root", required=True)
+    p.add_argument("--cop-base", type=int, default=1, choices=[0, 1])
     p = sub.add_parser("ours", help="re-score our own harness results")
     p.add_argument("--results", required=True)
     p.add_argument("--set", required=True)
@@ -259,6 +284,7 @@ _COMMANDS = {
     "models": _cmd_models,
     "verify": _cmd_verify,
     "mcq": _cmd_mcq,
+    "mcq-reparse": _cmd_mcq_reparse,
     "ours": _cmd_ours,
     "report": _cmd_report,
     "spent": _cmd_spent,

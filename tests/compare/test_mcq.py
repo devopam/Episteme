@@ -3,7 +3,7 @@ import json
 import pytest
 
 from episteme.compare.client import BudgetStop, Contestant, Reply
-from episteme.compare.mcq import parse_choice, run_mcq_letter
+from episteme.compare.mcq import parse_choice, reparse_mcq, run_mcq_letter
 from episteme.train.mcq import PUBMEDQA_OPTIONS, MCQItem, format_prompt
 
 LETTERS = ("A", "B", "C", "D")
@@ -21,6 +21,12 @@ LETTERS = ("A", "B", "C", "D")
         ("A or B", None),
         ("", None),
         ("Aspirin", None),
+        ("B) Vitamin D", "B"),
+        ("**B. Vitamin D deficiency**", "B"),
+        ("Answer: C\n\nExplanation: A deficiency of B12", "C"),
+        ("The correct answer is A. Option B is wrong", "A"),
+        ("I think A or B", None),
+        ("Options: A, B. The answer is D.", "D"),
     ],
 )
 def test_parse_choice_letters(reply, expected):
@@ -36,6 +42,8 @@ def test_parse_choice_letters(reply, expected):
         ("yes and no", None),
         ("nothing", None),
         ("", None),
+        ("Yes. The study shows no difference", "yes"),
+        ("The answer is no. Yes would need a larger trial.", "no"),
     ],
 )
 def test_parse_choice_pubmedqa(reply, expected):
@@ -77,6 +85,12 @@ def test_run_mcq_letter_scores_and_resumes(tmp_path):
     assert data["contestant"] == "fake" and data["model"] == "m/x"
     assert [r["status"] for r in data["rows"]] == ["ok", "ok", "error", "ok"]
     assert data["rows"][2]["error"].startswith("RuntimeError: boom")
+    ok_row = data["rows"][0]
+    assert ok_row["text"] == "A" and ok_row["provider"] == "p"
+    assert (ok_row["input_tokens"], ok_row["output_tokens"]) == (1, 1)
+    err_row = data["rows"][2]
+    assert err_row["text"] == "" and err_row["provider"] is None
+    assert (err_row["input_tokens"], err_row["output_tokens"]) == (0, 0)
     assert data["cost_usd"] == pytest.approx(0.03)
     c2 = FakeClient({"q2": "C"})
     out = run_mcq_letter("medqa", items, c2, tmp_path, max_tokens=8)
@@ -148,3 +162,35 @@ def test_run_mcq_letter_writes_on_keyboard_interrupt(tmp_path):
     data = json.loads((tmp_path / "medqa.json").read_text(encoding="utf-8"))
     assert [r["id"] for r in data["rows"]] == ["q0", "q1"]
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_reparse_mcq_rewrites_pred_and_summary_without_client(tmp_path):
+    items = _items(("A", "B"))
+    run_mcq_letter("medqa", items, FakeClient({"q0": "A or B", "q1": "B"}), tmp_path, max_tokens=8)
+    path = tmp_path / "medqa.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    # Make the stored preds stale: a parser change is what reparse is for.
+    data["rows"][0]["text"] = "Answer: A"
+    data["rows"][1]["pred"] = "C"
+    data["correct"] = 0
+    path.write_text(json.dumps(data), encoding="utf-8")
+    out = reparse_mcq("medqa", items, tmp_path, contestant="fake")
+    assert [r["pred"] for r in out["rows"]] == ["A", "B"]
+    assert out["correct"] == 2 and out["accuracy_percent"] == 100.0
+    assert out["cost_usd"] == pytest.approx(0.02)
+    assert json.loads(path.read_text(encoding="utf-8")) == out
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_reparse_mcq_keeps_rows_without_text_and_refuses_other_contestant(tmp_path):
+    items = _items(("A",))
+    run_mcq_letter("medqa", items, FakeClient({"q0": "A"}), tmp_path, max_tokens=8)
+    path = tmp_path / "medqa.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["rows"][0]["text"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert reparse_mcq("medqa", items, tmp_path, contestant="fake")["rows"][0]["pred"] == "A"
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="fake.*other"):
+        reparse_mcq("medqa", items, tmp_path, contestant="other")
+    assert path.read_bytes() == before

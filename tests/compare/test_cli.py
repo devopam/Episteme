@@ -22,8 +22,10 @@ class FakeClient:
 
     def __init__(self, exc=None):
         self.exc = exc
+        self.max_tokens = []
 
     def chat(self, messages, *, max_tokens, item_id):
+        self.max_tokens.append(max_tokens)
         if self.exc:
             raise self.exc
         return Reply("HP:0000252", 1, 1, 0.001, "p", False)
@@ -34,6 +36,7 @@ def _settings(**kw):
         compare_base_url="https://x.invalid/api",
         compare_budget_usd=6.0,
         compare_max_tokens=64,
+        compare_mcq_max_tokens=16,
         judge_max_tokens=100,
         judge_temperature=0.0,
         teacher_usd_per_m_tokens=0.5,
@@ -190,7 +193,8 @@ def test_cli_mcq_runs(env, monkeypatch):
 
     items = [MCQItem("q1", "Q?", {"A": "x", "B": "y"}, "A")]
     monkeypatch.setattr(cli, "load_items", lambda b, p, **kw: items)
-    monkeypatch.setattr(cli, "client_for", lambda c, s, ledger, session=None: FakeClient())
+    fake = FakeClient()
+    monkeypatch.setattr(cli, "client_for", lambda c, s, ledger, session=None: fake)
     code, _, _ = _run(
         [
             "mcq",
@@ -206,6 +210,28 @@ def test_cli_mcq_runs(env, monkeypatch):
     )
     assert code == 0
     assert (root / "haiku-5.5" / "mcq" / "medqa.json").exists()
+    assert fake.max_tokens == [16]  # compare_mcq_max_tokens, not compare_max_tokens
+
+
+def test_cli_mcq_reparse_makes_no_client(env, monkeypatch):
+    root, _ = env
+    from episteme.train.mcq import MCQItem
+
+    items = [MCQItem("q1", "Q?", {"A": "x", "B": "y"}, "A")]
+    monkeypatch.setattr(cli, "load_items", lambda b, p, **kw: items)
+    out_dir = root / "haiku-5.5" / "mcq"
+    out_dir.mkdir(parents=True)
+    row = {"id": "q1", "pred": None, "answer": "A", "status": "ok", "text": "Answer: A"}
+    (out_dir / "medqa.json").write_text(
+        json.dumps({"contestant": "haiku-5.5", "model": "m/x", "rows": [row]})
+    )
+    monkeypatch.setattr(cli.config, "get_settings", lambda: _settings(compare_api_key=None))
+    monkeypatch.setattr(cli, "client_for", lambda *a, **k: pytest.fail("client built"))
+    argv = ["mcq-reparse", "--contestant", "haiku-5.5", "--benchmark", "medqa"]
+    code, out, _ = _run(argv + ["--data", str(root / "d.jsonl"), "--root", str(root)])
+    assert code == 0 and "accuracy=100.0%" in out
+    data = json.loads((out_dir / "medqa.json").read_text(encoding="utf-8"))
+    assert data["rows"][0]["pred"] == "A" and data["correct"] == 1
 
 
 def test_real_judge_checks_ledger_and_books_cost(env):
