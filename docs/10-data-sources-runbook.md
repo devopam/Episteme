@@ -3472,6 +3472,13 @@ uv run python -m episteme.sft assemble-r3 --out D:/episteme/sft_r3/round \
 6. Output in `--out`: `train.jsonl`, `validation.jsonl`, `test.jsonl`, `cpt_chat.jsonl`, `inputs/<kind>.jsonl` (the merged inputs) and `manifest.json`. The manifest has the `assemble` fields and a `round3` block: `prompt_digest`, records and rows per origin and split, the reuse counts (dropped by reason, re-capture listed, done and missing), the judge counts, `round3.input_sha256` and `round2_test_leaks`.
 7. Dry run on the round 2 data (reuse without probe and `--allow-partial-probe`, no judge, no F2, no re-capture): 11,701 train, 627 validation, 568 test records; 2,798 `tool_use` rows (5,078 / 276 / 242 records), against 3,098 rows in round 2.
 
+**Round 3 steps 4 to 6: train, evaluate and measure the 4B (spec section 6).** Result of step 2 (2026-12-28): 12,061 / 634 / 609 records in `D:/episteme/sft_r3/round`.
+
+1. Write `D:/episteme/sft_r3/card-4b.json` from the round 2 card with `round` "r3", `data_repo` "episteme-sft-r3-data" and `scores` `{}`. Upload the round folder and the card to the private dataset `episteme-sft-r3-data` (as in round 2 step 10, without `requests.jsonl`).
+2. Train on one A100 pod with the round 2 chain (round 2 step 11): merge the final round 1 CPT adapter into `init_model`, then `sft --config train/configs/r3-qwen3-4b-sft.json` (timeout 6 h), then `export --sft-run train/configs/r3-qwen3-4b-sft.json --card data/sft_r3/card-4b.json` (timeout 2 h). The pod stops itself at the end. A lost pod: start a new one and run again with `--resume`.
+3. Evaluate the Q4_K_M of `episteme-qwen3-4b-r3` only, as in the round 3 Phase 1 re-verify (A40 pod, llama.cpp `b12402`, `HF_UI_VERSION=b12402`): `verify --repeat --set tests/reference/data/qa_verification_r2.json --judge`, then MedQA, MedMCQA and PubMedQA with the round 2 files. Apply the keep rule of spec section 3.
+4. Measure the laptop speed with llama.cpp CPU and the same Q4_K_M file, when the database is idle.
+
 Statuses: `answered`, `no_supported_answer`, `limit` (a run limit ended the run; no answer is invented) and `error` (an exception; the gate fails on it).
 
 Trace files hold the full question and answer. They are in `EPISTEME_QA_TRACE_DIR/<date>/`, named `verify-<id>-<time>-<random>.json`. The traces of the second run of `--repeat` are named `verify-<id>-r2-<time>-<random>.json`. The `settings` event of each trace records the model server: the `/v1/models` list and the `build_info` and `model_path` of llama-server `/props`.
