@@ -1,0 +1,8 @@
+{
+  "ours-r3": {"model": "qwen3-4b-r3", "endpoint": "local", "base_url": "http://127.0.0.1:8080/v1", "usd_in_per_m": 0, "usd_out_per_m": 0, "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}},
+  "haiku-5.5": {"model": "anthropic/claude-haiku-5.5", "endpoint": "api", "usd_in_per_m": 0.10, "usd_out_per_m": 0.50, "extra_body": {"provider": {"data_collection": "deny"}, "reasoning": {"enabled": false}}},
+  "deepseek-v4.1-flash": {"model": "deepseek/deepseek-v4.1-flash", "endpoint": "api", "usd_in_per_m": 0.05, "usd_out_per_m": 0.20, "extra_body": {"provider": {"data_collection": "deny"}, "reasoning": {"enabled": false}}},
+  "qwen3.7-flash": {"model": "qwen/qwen3.7-flash", "endpoint": "api", "usd_in_per_m": 0.05, "usd_out_per_m": 0.20, "extra_body": {"provider": {"data_collection": "deny"}, "reasoning": {"enabled": false}}},
+  "medgemma-2-e4b": {"model": "medgemma-2-e4b", "endpoint": "local", "base_url": "http://127.0.0.1:8080/v1", "usd_in_per_m": 0, "usd_out_per_m": 0, "extra_body": {}},
+  "qwen3.5-4b": {"model": "qwen3.5-4b", "endpoint": "local", "base_url": "http://127.0.0.1:8080/v1", "usd_in_per_m": 0, "usd_out_per_m": 0, "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}}
+}

@@ -1,0 +1,324 @@
+import io
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from episteme.compare import __main__ as cli
+from episteme.compare.client import BudgetStop, Contestant, Ledger, Reply
+
+SETFILE = [
+    {
+        "id": "db-01",
+        "kind": "db_only",
+        "question": "Which HPO term?",
+        "expected_elements": ["HP:0000252"],
+    },
+]
+
+
+class FakeClient:
+    contestant = Contestant("haiku-5.5", "m/x", "api", None, 0.1, 0.2)
+
+    def __init__(self, exc=None):
+        self.exc = exc
+        self.max_tokens = []
+
+    def chat(self, messages, *, max_tokens, item_id):
+        self.max_tokens.append(max_tokens)
+        if self.exc:
+            raise self.exc
+        return Reply("HP:0000252", 1, 1, 0.001, "p", False)
+
+
+def _settings(**kw):
+    base = dict(
+        compare_base_url="https://x.invalid/api",
+        compare_budget_usd=6.0,
+        compare_max_tokens=64,
+        compare_mcq_max_tokens=16,
+        compare_max_consecutive_errors=5,
+        judge_max_tokens=100,
+        judge_temperature=0.0,
+        teacher_usd_per_m_tokens=0.5,
+        teacher_base_url="https://t.invalid/v1",
+        teacher_api_key="sk-good-key",
+    )
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.config, "get_settings", lambda: _settings())
+    setp = tmp_path / "set.json"
+    setp.write_text(json.dumps(SETFILE))
+    return tmp_path, setp
+
+
+def _run(argv):
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(argv, out=out, err=err)
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_cli_verify_runs_with_fake_client(env, monkeypatch):
+    root, setp = env
+    monkeypatch.setattr(cli, "client_for", lambda c, s, ledger, session=None: FakeClient())
+    code, _, _ = _run(
+        [
+            "verify",
+            "--contestant",
+            "haiku-5.5",
+            "--set",
+            str(setp),
+            "--root",
+            str(root),
+            "--no-judge",
+        ]
+    )
+    assert code == 0
+    assert (root / "haiku-5.5" / "verify" / "results.json").exists()
+
+
+def test_cli_budget_stop_exits_2(env, monkeypatch):
+    root, setp = env
+    monkeypatch.setattr(
+        cli, "client_for", lambda c, s, ledger, session=None: FakeClient(BudgetStop("cap"))
+    )
+    code, _, _ = _run(
+        [
+            "verify",
+            "--contestant",
+            "haiku-5.5",
+            "--set",
+            str(setp),
+            "--root",
+            str(root),
+            "--no-judge",
+        ]
+    )
+    assert code == 2
+
+
+def test_cli_unknown_contestant_exits_3(env):
+    root, setp = env
+    code, _, err = _run(
+        ["verify", "--contestant", "nope", "--set", str(setp), "--root", str(root), "--no-judge"]
+    )
+    assert code == 3 and "nope" in err
+
+
+def test_cli_missing_set_file_exits_3(env, monkeypatch):
+    root, _ = env
+    monkeypatch.setattr(cli, "client_for", lambda c, s, ledger, session=None: FakeClient())
+    code, _, err = _run(
+        [
+            "verify",
+            "--contestant",
+            "haiku-5.5",
+            "--set",
+            str(root / "none.json"),
+            "--root",
+            str(root),
+            "--no-judge",
+        ]
+    )
+    assert code == 3 and err.strip()
+
+
+class FakeSession:
+    def __init__(self, ids):
+        self.ids = ids
+        self.headers_seen = None
+
+    def get(self, url, headers=None, timeout=None):
+        self.url, self.headers_seen = url, headers
+        body = {
+            "data": [
+                {"id": i, "pricing": {"prompt": "0.0000001", "completion": "0.0000005"}}
+                for i in self.ids
+            ]
+        }
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
+
+
+def test_cli_models_flags_missing_id(env, monkeypatch):
+    sess = FakeSession(["anthropic/claude-haiku-5.5", "qwen/qwen3.7-flash"])
+    monkeypatch.setattr(cli, "_session", lambda: sess)
+    code, out, _ = _run(["models", "--contestant", "all"])
+    assert code == 1
+    assert "deepseek-v4.1-flash" in out and "missing" in out
+    assert "found" in out and "0.1" in out
+    assert sess.url == "https://x.invalid/api/models"
+    assert not sess.headers_seen
+
+
+def test_cli_models_all_found(env, monkeypatch):
+    ids = ["anthropic/claude-haiku-5.5", "qwen/qwen3.7-flash", "deepseek/deepseek-v4.1-flash"]
+    monkeypatch.setattr(cli, "_session", lambda: FakeSession(ids))
+    assert _run(["models", "--contestant", "haiku-5.5"])[0] == 0
+
+
+def test_cli_spent_and_report(env):
+    root, setp = env
+    led = Ledger(root / "spend.jsonl", 6.0)
+    led.add("haiku-5.5", "a", 0.5)
+    led.add("judge", "b", 0.25)
+    code, out, _ = _run(["spent", "--root", str(root)])
+    assert code == 0 and "0.75" in out and "haiku-5.5" in out and "judge" in out
+    code, _, _ = _run(["report", "--root", str(root), "--set", str(setp)])
+    assert code == 0
+    assert "Total spend" in (root / "comparison.md").read_text(encoding="utf-8")
+
+
+def test_cli_ours(env, tmp_path):
+    root, setp = env
+    trace = tmp_path / "t.json"
+    trace.write_text(
+        json.dumps({"events": [{"kind": "final", "status": "ok", "text": "HP:0000252"}]})
+    )
+    res = tmp_path / "res.json"
+    res.write_text(json.dumps({"rows": [{"id": "db-01", "trace": str(trace)}]}))
+    code, _, _ = _run(["ours", "--results", str(res), "--set", str(setp), "--root", str(root)])
+    assert code == 0
+    data = json.loads((root / "ours-r3" / "verify" / "results.json").read_text())
+    assert data["rows"][0]["label"] == "correct"
+
+
+def test_cli_mcq_runs(env, monkeypatch):
+    root, _ = env
+    data = root / "medqa.jsonl"
+    data.write_text("")
+    from episteme.train.mcq import MCQItem
+
+    items = [MCQItem("q1", "Q?", {"A": "x", "B": "y"}, "A")]
+    monkeypatch.setattr(cli, "load_items", lambda b, p, **kw: items)
+    fake = FakeClient()
+    monkeypatch.setattr(cli, "client_for", lambda c, s, ledger, session=None: fake)
+    code, _, _ = _run(
+        [
+            "mcq",
+            "--contestant",
+            "haiku-5.5",
+            "--benchmark",
+            "medqa",
+            "--data",
+            str(data),
+            "--root",
+            str(root),
+        ]
+    )
+    assert code == 0
+    assert (root / "haiku-5.5" / "mcq" / "medqa.json").exists()
+    assert fake.max_tokens == [16]  # compare_mcq_max_tokens, not compare_max_tokens
+
+
+def test_cli_mcq_reparse_makes_no_client(env, monkeypatch):
+    root, _ = env
+    from episteme.train.mcq import MCQItem
+
+    items = [MCQItem("q1", "Q?", {"A": "x", "B": "y"}, "A")]
+    monkeypatch.setattr(cli, "load_items", lambda b, p, **kw: items)
+    out_dir = root / "haiku-5.5" / "mcq"
+    out_dir.mkdir(parents=True)
+    row = {"id": "q1", "pred": None, "answer": "A", "status": "ok", "text": "Answer: A"}
+    (out_dir / "medqa.json").write_text(
+        json.dumps({"contestant": "haiku-5.5", "model": "m/x", "rows": [row]})
+    )
+    monkeypatch.setattr(cli.config, "get_settings", lambda: _settings(compare_api_key=None))
+    monkeypatch.setattr(cli, "client_for", lambda *a, **k: pytest.fail("client built"))
+    argv = ["mcq-reparse", "--contestant", "haiku-5.5", "--benchmark", "medqa"]
+    code, out, _ = _run(argv + ["--data", str(root / "d.jsonl"), "--root", str(root)])
+    assert code == 0 and "accuracy=100.0%" in out
+    data = json.loads((out_dir / "medqa.json").read_text(encoding="utf-8"))
+    assert data["rows"][0]["pred"] == "A" and data["correct"] == 1
+
+
+def test_real_judge_checks_ledger_and_books_cost(env):
+    root, _ = env
+    ledger = Ledger(root / "spend.jsonl", 6.0)
+
+    class T:
+        used_tokens = 0
+
+    teacher = T()
+
+    def fake_judge_answer(entry, rendered, t, *, max_tokens, temperature):
+        t.used_tokens += 2000
+        return {"ok": True, "reason": "r"}
+
+    judge = cli.make_judge(
+        _settings(), ledger, teacher_factory=lambda s: teacher, judge_fn=fake_judge_answer
+    )
+    assert judge({"id": "mo-1", "kind": "model_only", "question": "q"}, "a") is True
+    assert ledger.spent() == pytest.approx(2000 * 0.5 / 1e6)
+    tight = Ledger(root / "spend.jsonl", 0.0001)
+    judge2 = cli.make_judge(
+        _settings(), tight, teacher_factory=lambda s: teacher, judge_fn=fake_judge_answer
+    )
+    with pytest.raises(BudgetStop):
+        judge2({"id": "mo-2", "kind": "model_only", "question": "q"}, "a")
+
+
+@pytest.mark.parametrize("bad", ["sk-bad key", "sk-bad\x01key", "sk-b\u00e4d"])
+def test_judge_refuses_malformed_key_without_echo(env, bad):
+    root, _ = env
+    judge = cli.make_judge(
+        _settings(teacher_api_key=bad),
+        Ledger(root / "spend.jsonl", 6.0),
+        teacher_factory=lambda s: pytest.fail("teacher built"),
+    )
+    with pytest.raises(ValueError) as ei:
+        judge({"id": "x", "kind": "model_only", "question": "q"}, "a")
+    assert "EPISTEME_TEACHER_API_KEY" in str(ei.value) and bad not in str(ei.value)
+
+
+def test_judge_value_error_with_key_text_does_not_reach_judge_error(env):
+    from episteme.compare.verify import run_verify
+
+    root, _ = env
+
+    class T:
+        used_tokens = 0
+
+    def boom(entry, rendered, t, *, max_tokens, temperature):
+        raise ValueError("bad header Bearer sk-good-key")
+
+    ledger = Ledger(root / "spend.jsonl", 6.0)
+    judge = cli.make_judge(_settings(), ledger, teacher_factory=lambda s: T(), judge_fn=boom)
+    entries = [{"id": "mo-1", "kind": "model_only", "question": "q"}]
+    run_verify(entries, FakeClient(), root / "o", judge=judge, max_tokens=8)
+    raw = (root / "o" / "results.json").read_text(encoding="utf-8")
+    assert "sk-good-key" not in raw and "EPISTEME_TEACHER_API_KEY" in raw
+
+
+@pytest.mark.parametrize(
+    "kw", [{"teacher_api_key": None}, {"teacher_base_url": None}, {"teacher_api_key": "a b"}]
+)
+def test_cli_verify_checks_judge_settings_first(env, monkeypatch, kw):
+    root, setp = env
+    monkeypatch.setattr(cli.config, "get_settings", lambda: _settings(**kw))
+    monkeypatch.setattr(cli, "client_for", lambda *a, **k: pytest.fail("contestant client built"))
+    code, _, err = _run(
+        ["verify", "--contestant", "haiku-5.5", "--set", str(setp), "--root", str(root)]
+    )
+    assert code == 3 and "TEACHER" in err and "a b" not in err
+    assert not (root / "spend.jsonl").exists()
+
+
+def test_cli_error_stop_exits_4(env, monkeypatch):
+    root, setp = env
+    err = RuntimeError("down")
+    monkeypatch.setattr(cli, "client_for", lambda c, s, ledger, session=None: FakeClient(err))
+    monkeypatch.setattr(
+        cli.config, "get_settings", lambda: _settings(compare_max_consecutive_errors=1)
+    )
+    argv = ["verify", "--contestant", "haiku-5.5", "--set", str(setp), "--root", str(root)]
+    assert _run(argv + ["--no-judge"])[0] == 4
+    from episteme.train.mcq import MCQItem
+
+    items = [MCQItem("q1", "Q?", {"A": "x", "B": "y"}, "A")]
+    monkeypatch.setattr(cli, "load_items", lambda b, p, **kw: items)
+    argv = ["mcq", "--contestant", "haiku-5.5", "--benchmark", "medqa", "--data", "d"]
+    assert _run(argv + ["--root", str(root)])[0] == 4

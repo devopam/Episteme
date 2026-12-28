@@ -146,6 +146,19 @@ def test_teacher_settings_defaults_and_api_key_not_in_repr(clean_settings):
     assert "secret-x" not in repr(s)
 
 
+def test_compare_settings_base_url_and_key_not_in_repr(clean_settings):
+    clean_settings.delenv("EPISTEME_COMPARE_API_KEY", raising=False)
+    clean_settings.delenv("COMPARE_BASE_URL", raising=False)
+    s = cfg.get_settings()
+    assert s.compare_api_key is None
+    assert s.compare_base_url == "https://openrouter.ai/api/v1"
+    cfg.get_settings.cache_clear()
+    clean_settings.setenv("EPISTEME_COMPARE_API_KEY", "secret-y")
+    s = cfg.get_settings()
+    assert s.compare_api_key == "secret-y"
+    assert "secret-y" not in repr(s)
+
+
 def test_sft_mix_weights_parse(clean_settings):
     clean_settings.delenv("EPISTEME_SFT_MIX_WEIGHTS", raising=False)
     assert cfg.get_settings().sft_mix_weights == {}
@@ -194,6 +207,11 @@ _NEW_TUNABLES = [
     ("EPISTEME_CORPUS_PILOT_MIN_ROWS", "corpus_pilot_min_rows", 200, 121),
     ("EPISTEME_CORPUS_PART_BYTES", "corpus_part_bytes", 256 * MIB, 122),
     ("EPISTEME_CORPUS_ROW_GROUP_ROWS", "corpus_row_group_rows", 2_048, 123),
+    ("EPISTEME_COMPARE_BUDGET_USD", "compare_budget_usd", 6.0, 2.5),
+    ("EPISTEME_COMPARE_MAX_TOKENS", "compare_max_tokens", 1024, 124),
+    ("EPISTEME_COMPARE_REQUEST_TIMEOUT_S", "compare_request_timeout_s", 600, 125),
+    ("EPISTEME_COMPARE_MCQ_MAX_TOKENS", "compare_mcq_max_tokens", 64, 126),
+    ("EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS", "compare_max_consecutive_errors", 5, 127),
 ]
 
 

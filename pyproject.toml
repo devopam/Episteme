@@ -73,6 +73,7 @@ where = ["src"]
 "episteme.data.aact" = ["*.csv"]
 "episteme.data.reference_docs" = ["*.txt"]
 "episteme.reference.rules" = ["data/*.json"]
+"episteme.compare" = ["contestants.json"]
 
 [tool.ruff]
 line-length = 100
