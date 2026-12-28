@@ -1,0 +1,118 @@
+import json
+
+import pytest
+
+from episteme.compare.client import BudgetStop, Contestant, Reply
+from episteme.compare.mcq import parse_choice, run_mcq_letter
+from episteme.train.mcq import PUBMEDQA_OPTIONS, MCQItem, format_prompt
+
+LETTERS = ("A", "B", "C", "D")
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ("B", "B"),
+        ("**B**", "B"),
+        ("The answer is B.", "B"),
+        ("B) Aspirin", "B"),
+        ("(C)", "C"),
+        ("B and B", "B"),
+        ("A or B", None),
+        ("", None),
+        ("Aspirin", None),
+    ],
+)
+def test_parse_choice_letters(reply, expected):
+    assert parse_choice(reply, LETTERS) == expected
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ("Yes.", "yes"),
+        ("maybe", "maybe"),
+        ("**No**", "no"),
+        ("yes and no", None),
+        ("nothing", None),
+        ("", None),
+    ],
+)
+def test_parse_choice_pubmedqa(reply, expected):
+    assert parse_choice(reply, PUBMEDQA_OPTIONS) == expected
+
+
+class FakeClient:
+    contestant = Contestant("fake", "m/x", "api", None, 0.1, 0.2)
+
+    def __init__(self, replies):
+        self.replies = replies
+        self.calls = []
+        self.messages = []
+
+    def chat(self, messages, *, max_tokens, item_id):
+        self.calls.append(item_id)
+        self.messages.append(messages)
+        r = self.replies[item_id]
+        if isinstance(r, BaseException):
+            raise r
+        return Reply(
+            text=r, input_tokens=1, output_tokens=1, cost_usd=0.01, provider="p", empty=not r
+        )
+
+
+def _items(answers=("A", "B", "C", "A")):
+    opts = {k: f"opt {k}" for k in LETTERS}
+    return [MCQItem(f"q{i}", f"Question {i}?", opts, a) for i, a in enumerate(answers)]
+
+
+def test_run_mcq_letter_scores_and_resumes(tmp_path):
+    items = _items()
+    replies = {"q0": "A", "q1": "x", "q2": RuntimeError("boom"), "q3": "D"}
+    c1 = FakeClient(replies)
+    run_mcq_letter("medqa", items, c1, tmp_path, max_tokens=8)
+    data = json.loads((tmp_path / "medqa.json").read_text(encoding="utf-8"))
+    assert data["n"] == 3 and data["errors"] == 1 and data["no_answer"] == 1
+    assert data["correct"] == 1 and data["stopped"] is None
+    assert data["contestant"] == "fake" and data["model"] == "m/x"
+    assert [r["status"] for r in data["rows"]] == ["ok", "ok", "error", "ok"]
+    assert data["rows"][2]["error"].startswith("RuntimeError: boom")
+    assert data["cost_usd"] == pytest.approx(0.03)
+    c2 = FakeClient({"q2": "C"})
+    out = run_mcq_letter("medqa", items, c2, tmp_path, max_tokens=8)
+    assert c2.calls == ["q2"]
+    assert out["n"] == 4 and out["correct"] == 2 and out["no_answer"] == 1
+    assert out["errors"] == 0 and out["accuracy_percent"] == 50.0
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_run_mcq_letter_prompt_is_format_prompt(tmp_path):
+    items = _items(("A",))
+    c = FakeClient({"q0": "A"})
+    run_mcq_letter("medqa", items, c, tmp_path, max_tokens=8)
+    assert c.messages[0] == [{"role": "user", "content": format_prompt(items[0])}]
+
+
+def test_run_mcq_letter_pubmedqa_and_limit(tmp_path):
+    items = [MCQItem(f"p{i}", "Q?", {o: o for o in PUBMEDQA_OPTIONS}, "yes") for i in range(3)]
+    c = FakeClient({"p0": "Yes.", "p1": "no", "p2": "maybe"})
+    out = run_mcq_letter("pubmedqa", items, c, tmp_path, max_tokens=8, limit=2)
+    assert c.calls == ["p0", "p1"]
+    assert out["n"] == 2 and out["correct"] == 1
+
+
+def test_run_mcq_letter_budget_stop(tmp_path):
+    items = _items()
+    c = FakeClient({"q0": "A", "q1": BudgetStop("cap")})
+    out = run_mcq_letter("medqa", items, c, tmp_path, max_tokens=8)
+    assert out["stopped"] == "budget" and out["n"] == 1
+    data = json.loads((tmp_path / "medqa.json").read_text(encoding="utf-8"))
+    assert data["stopped"] == "budget"
+
+
+def test_run_mcq_letter_empty_reply_is_no_answer(tmp_path):
+    c = FakeClient({"q0": ""})
+    out = run_mcq_letter("medqa", _items(("A",)), c, tmp_path, max_tokens=8)
+    assert out["no_answer"] == 1 and out["correct"] == 0
+    row = json.loads((tmp_path / "medqa.json").read_text(encoding="utf-8"))["rows"][0]
+    assert row["empty"] is True and row["pred"] is None
