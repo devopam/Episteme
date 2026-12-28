@@ -205,6 +205,12 @@ DEFAULT_TEACHER_BUDGET_TOKENS = 2_000_000
 DEFAULT_TEACHER_REQUEST_TIMEOUT_S = 120
 # Completion tokens asked of the teacher per example (EPISTEME_TEACHER_MAX_TOKENS).
 DEFAULT_TEACHER_MAX_TOKENS = 2048
+# Model comparison (src/episteme/compare): USD cap for all paid API calls, completion tokens
+# per reply and seconds per request (EPISTEME_COMPARE_BUDGET_USD, _MAX_TOKENS,
+# _REQUEST_TIMEOUT_S).
+DEFAULT_COMPARE_BUDGET_USD = 6.0
+DEFAULT_COMPARE_MAX_TOKENS = 1024
+DEFAULT_COMPARE_REQUEST_TIMEOUT_S = 600
 DEFAULT_HARNESS_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_HARNESS_MAX_TOOL_CALLS = 24
 # Question-answering harness (src/episteme/harness/qa).
@@ -923,6 +929,12 @@ class Settings:
     slice_max_bytes: dict[str, int] = field(default_factory=dict)
     # SFT teacher and tool harness (spec sections 9.3 and 10). The API key is a secret:
     # it stays out of repr and logs.
+    # Model comparison. The API key is a secret: it stays out of repr and logs.
+    compare_base_url: str = ""
+    compare_api_key: str | None = field(default=None, repr=False)
+    compare_budget_usd: float = DEFAULT_COMPARE_BUDGET_USD
+    compare_max_tokens: int = DEFAULT_COMPARE_MAX_TOKENS
+    compare_request_timeout_s: int = DEFAULT_COMPARE_REQUEST_TIMEOUT_S
     teacher_base_url: str | None = None
     teacher_api_key: str | None = field(default=None, repr=False)
     teacher_model: str = DEFAULT_TEACHER_MODEL
@@ -1306,6 +1318,17 @@ def get_settings() -> Settings:
         reference_docs_user_agent=_get("EPISTEME_REFERENCE_DOCS_USER_AGENT")
         or DEFAULT_REFERENCE_DOCS_USER_AGENT,
         slice_max_bytes=_slice_max_bytes(),
+        compare_base_url=_get("COMPARE_BASE_URL") or "",
+        compare_api_key=_get("EPISTEME_COMPARE_API_KEY"),
+        compare_budget_usd=_get_positive_float_or_default(
+            "EPISTEME_COMPARE_BUDGET_USD", DEFAULT_COMPARE_BUDGET_USD
+        ),
+        compare_max_tokens=_get_positive_int_or_default(
+            "EPISTEME_COMPARE_MAX_TOKENS", DEFAULT_COMPARE_MAX_TOKENS
+        ),
+        compare_request_timeout_s=_get_positive_int_or_default(
+            "EPISTEME_COMPARE_REQUEST_TIMEOUT_S", DEFAULT_COMPARE_REQUEST_TIMEOUT_S
+        ),
         teacher_base_url=_get("TEACHER_BASE_URL"),
         teacher_api_key=_get("EPISTEME_TEACHER_API_KEY"),
         teacher_model=_get("EPISTEME_TEACHER_MODEL") or DEFAULT_TEACHER_MODEL,
