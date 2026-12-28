@@ -14,12 +14,17 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
 log = logging.getLogger(__name__)
+
+
+class _ReplyError(ValueError):
+    """The reply body is unreadable."""
 
 
 class BudgetStop(Exception):
@@ -85,13 +90,15 @@ class Ledger:
 
     def check(self, estimate_usd: float) -> None:
         spent = self.spent()
-        if spent + estimate_usd > self.cap_usd:
+        if not (spent + estimate_usd <= self.cap_usd):  # fail closed: NaN stops the run
             raise BudgetStop(
                 f"compare budget: spent {spent:.6f} + estimate {estimate_usd:.6f}"
                 f" > cap {self.cap_usd:.6f} USD"
             )
 
     def add(self, contestant: str, item_id: str, cost_usd: float) -> None:
+        if not (isinstance(cost_usd, (int, float)) and math.isfinite(cost_usd) and cost_usd >= 0):
+            raise ValueError("ledger cost must be a finite number >= 0")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         rec = {"contestant": contestant, "item_id": item_id, "cost_usd": cost_usd}
         with self.path.open("a", encoding="utf-8") as fh:
@@ -136,61 +143,77 @@ class Client:
         c = self.contestant
         estimate = self.estimate_usd(messages, max_tokens)
         self._ledger.check(estimate)
-        payload: dict[str, Any] = {
-            "model": c.model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": 0,
-        }
-        payload.update(c.extra_body)
+        # extra_body first: the contestants file cannot override the fixed fields.
+        payload: dict[str, Any] = dict(c.extra_body)
+        payload.update(
+            {"model": c.model, "messages": messages, "max_tokens": max_tokens, "temperature": 0}
+        )
         if c.endpoint == "api":
             payload["usage"] = {"include": True}
         headers: dict[str, str] = {}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         log.info("compare: request %s item=%s estimate_usd=%.6f", c.name, item_id, estimate)
+        sent = False
         try:
+            sent = True
             resp = self._session.post(
                 self._url, json=payload, headers=headers, timeout=self.timeout_s
             )
             resp.raise_for_status()
-            body = resp.json()
+            reply = self._reply(resp.json(), estimate)
         except BaseException as exc:
-            # The server may have charged: count the estimate, then re-raise.
-            self._ledger.add(c.name, item_id, estimate)
+            # The server may have charged: count the estimate once, then re-raise.
+            if sent:
+                self._ledger.add(c.name, item_id, estimate)
             log.warning(
                 "compare: request failed (%s); counting the estimate of %.6f USD",
                 type(exc).__name__,
                 estimate,
             )
+            if isinstance(exc, ValueError) and not isinstance(exc, _ReplyError):
+                raise RuntimeError(
+                    "compare request rejected while building the request"
+                    " (check EPISTEME_COMPARE_API_KEY)"
+                ) from None
+            if type(exc).__name__.startswith("InvalidHeader"):
+                raise RuntimeError(
+                    "compare request rejected: invalid header (check EPISTEME_COMPARE_API_KEY)"
+                ) from None
             raise
-        reply = self._reply(body, estimate, item_id)
         self._ledger.add(c.name, item_id, reply.cost_usd)
         return reply
 
-    def _reply(self, body: Any, estimate: float, item_id: str) -> Reply:
+    def _reply(self, body: Any, estimate: float) -> Reply:
         c = self.contestant
         try:
             content = body["choices"][0]["message"].get("content")
         except (KeyError, IndexError, TypeError, AttributeError):
-            self._ledger.add(c.name, item_id, estimate)
-            raise ValueError("compare reply has no choices[0].message") from None
+            raise _ReplyError("compare reply has no choices[0].message") from None
         text = content if isinstance(content, str) else ""
-        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
-        tin = int(usage.get("prompt_tokens") or 0)
-        tout = int(usage.get("completion_tokens") or 0)
+        usage = body.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        tin, tout = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        tokens_ok = all(
+            isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in (tin, tout)
+        )
         cost = usage.get("cost")
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+        if (
+            isinstance(cost, (int, float))
+            and not isinstance(cost, bool)
+            and math.isfinite(cost)
+            and cost >= 0
+        ):
             cost_usd = float(cost)
-        elif usage:
+        elif tokens_ok:
             cost_usd = tin * c.usd_in_per_m / 1e6 + tout * c.usd_out_per_m / 1e6
         else:
             cost_usd = estimate
         provider = body.get("provider")
         return Reply(
             text=text,
-            input_tokens=tin,
-            output_tokens=tout,
+            input_tokens=tin if tokens_ok else 0,
+            output_tokens=tout if tokens_ok else 0,
             cost_usd=cost_usd,
             provider=provider if isinstance(provider, str) else None,
             empty=not text.strip(),
@@ -204,9 +227,19 @@ def client_for(
     if contestant.endpoint == "api":
         if not settings.compare_api_key:
             raise ValueError("EPISTEME_COMPARE_API_KEY is not set")
+        api_key = settings.compare_api_key.strip()
+        if (
+            not api_key
+            or not api_key.isascii()
+            or not api_key.isprintable()
+            or any(ch.isspace() for ch in api_key)
+        ):
+            raise ValueError(
+                "EPISTEME_COMPARE_API_KEY has whitespace, control or non-ASCII characters"
+            )
         if not settings.compare_base_url:
             raise ValueError("COMPARE_BASE_URL is not set (scripts/data/_lib/sources.env)")
-        base_url, key = settings.compare_base_url, settings.compare_api_key
+        base_url, key = settings.compare_base_url, api_key
     else:
         if not contestant.base_url:
             raise ValueError(f"contestant {contestant.name} has no base_url")

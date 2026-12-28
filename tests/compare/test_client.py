@@ -178,3 +178,72 @@ def test_load_contestants_reads_packaged_file():
     }
     assert cs["haiku-5.5"].endpoint == "api"
     assert cs["ours-r3"].base_url == "http://127.0.0.1:8080/v1"
+
+
+def test_ledger_rejects_bad_cost_and_fails_closed(tmp_path):
+    led = Ledger(tmp_path / "l", 1.0)
+    for bad in (float("nan"), float("inf"), -0.1):
+        with pytest.raises(ValueError):
+            led.add("c", "i", bad)
+    with pytest.raises(BudgetStop):
+        led.check(float("nan"))
+
+
+def test_bad_usage_cost_is_not_trusted(tmp_path):
+    for bad in (float("nan"), float("inf"), -5.0):
+        s = FakeSession(_body(usage={"prompt_tokens": 1000, "completion_tokens": 100, "cost": bad}))
+        r = _client(tmp_path, s).chat(MSGS, max_tokens=8, item_id="a")
+        assert r.cost_usd == pytest.approx(0.00015)
+
+
+def test_key_with_bad_characters_is_rejected_without_its_text(tmp_path):
+    for key in ("ab cd", "ab\ncd", "abc\u00e9"):
+        settings = SimpleNamespace(
+            compare_base_url="https://x.test/v1", compare_api_key=key, compare_request_timeout_s=5
+        )
+        with pytest.raises(ValueError) as ei:
+            client_for(_contestant(), settings, Ledger(tmp_path / "l", 1.0), session=FakeSession())
+        assert "EPISTEME_COMPARE_API_KEY" in str(ei.value)
+        assert key not in str(ei.value)
+
+
+def test_header_errors_are_sanitized(tmp_path):
+    class InvalidHeader(Exception):
+        pass
+
+    for exc in (ValueError("bad Bearer k-123"), InvalidHeader("bad Bearer k-123")):
+        c = _client(tmp_path, FakeSession(exc=exc))
+        with pytest.raises(RuntimeError) as ei:
+            c.chat(MSGS, max_tokens=8, item_id="q")
+        assert "k-123" not in str(ei.value)
+        assert ei.value.__cause__ is None and ei.value.__suppress_context__
+
+
+def test_malformed_reply_counts_the_estimate_once(tmp_path):
+    for body in ({"choices": []}, [1, 2], None):
+        c = _client(tmp_path, FakeSession(body))
+        before = c._ledger.spent()
+        with pytest.raises(ValueError):
+            c.chat([{"role": "user", "content": "x" * 400}], max_tokens=400, item_id="q")
+        assert c._ledger.spent() - before == pytest.approx(100 * 0.10e-6 + 400 * 0.50e-6)
+
+
+def test_bad_token_counts_charge_the_estimate(tmp_path):
+    s = FakeSession(_body(usage={"prompt_tokens": -1, "completion_tokens": "x"}))
+    c = _client(tmp_path, s)
+    r = c.chat([{"role": "user", "content": "x" * 400}], max_tokens=400, item_id="q")
+    assert r.cost_usd == pytest.approx(100 * 0.10e-6 + 400 * 0.50e-6)
+    assert c._ledger.spent() == pytest.approx(r.cost_usd)
+
+
+def test_extra_body_cannot_override_fixed_fields(tmp_path):
+    s = FakeSession(_body())
+    c = _contestant(extra_body={"temperature": 1, "model": "evil", "max_tokens": 9, "messages": []})
+    _client(tmp_path, s, c).chat(MSGS, max_tokens=64, item_id="q")
+    p = s.calls[0]["json"]
+    assert (p["temperature"], p["model"], p["max_tokens"], p["messages"]) == (
+        0,
+        "vendor/m",
+        64,
+        MSGS,
+    )
