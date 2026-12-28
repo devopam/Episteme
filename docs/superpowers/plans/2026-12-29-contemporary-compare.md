@@ -18,6 +18,7 @@
 - Contestants (model id, endpoint kind `api` or `local`, prices in USD per million input and output tokens, `extra_body`) live in `src/episteme/compare/contestants.json`, not in code. API contestants send `"provider": {"data_collection": "deny"}` and reasoning off through `extra_body`; local contestants send `{"chat_template_kwargs": {"enable_thinking": false}}`.
 - Temperature 0, one pass per contestant. The 19 `tune` rows of the verify set are not counted.
 - MCQ files are evaluation only; the loaders of `train/mcq.py` (they refuse `01_raw`) are reused.
+- CI installs only `uv sync --locked --extra dev`, so `requests` is not installed there: import it lazily inside `Client.__init__` when no session is given (as `sft/teacher.py`), and never in tests.
 - No paid call in tests. Tests use fake sessions and fake judges. `pytest -m "not pg"` must pass; `ruff format --check .` (it formats code blocks in markdown too) and `ruff check` must pass.
 - Abstain phrases (config list `ABSTAIN_PHRASES` in `compare/score.py`, case ignored): "i don't know", "i do not know", "not sure", "cannot verify", "can't verify", "unable to", "no such", "not aware of", "does not exist", "not a recognized", "no known", "could not find", "couldn't find", "not found", "do not have", "don't have", "cannot provide", "can't provide", "no supported answer", "no conclusive match".
 
@@ -113,7 +114,7 @@ Id patterns (case ignored): `\b(HP|MONDO|GO)[:_ ](\d{7})\b`, `\bR-HSA-(\d+)\b`, 
 
 - [ ] **Step 1: Write the failing tests** with a fake client (a callable list of replies) and a fake judge:
   - `test_run_verify_writes_rows_and_summary`: three entries (db_only correct, no_answer_db abstain, model_only judged True) give labels correct, correct, correct and a file with three rows.
-  - `test_run_verify_resumes_and_retries_errors`: a first run where the client raises `requests.Timeout` on entry 2 gives row 2 `status == "error"`; a second run calls the client for entry 2 only.
+  - `test_run_verify_resumes_and_retries_errors`: a first run where the client raises `TimeoutError` on entry 2 gives row 2 `status == "error"`; a second run calls the client for entry 2 only.
   - `test_run_verify_budget_stop`: the fake client raises `BudgetStop` on entry 2; the summary has `stopped == "budget"`, one row.
   - `test_run_verify_judge_only_for_judged_kinds`: the fake judge is called for `model_only` and `no_answer_model` rows only.
   - `test_system_prompt_goes_first`: the first message has role `system` and content `SYSTEM_PROMPT`; the user message is the question text only.
