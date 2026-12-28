@@ -207,7 +207,9 @@ _VALUE_CODE = re.compile(
 # An ontology id written as ``PREFIX:digits`` (HP:0000256, MONDO:0009061, GO:0006606).
 _ONTOLOGY_ID = re.compile(r"(?<![\w:/.#-])[A-Z][A-Za-z]{1,9}:\d{3,}(?!\w)")
 # An ontology id in a gap, also written as ``term:<id>``; group 1 is the bare id.
-_GAP_ONTOLOGY_ID = re.compile(r"(?<![\w:/.#-])(?:term:)?([A-Z][A-Za-z]{1,9}:\d{3,})(?!\w)")
+_GAP_ONTOLOGY_ID = re.compile(
+    r"(?<![\w:/.#-])(?:term:)?([A-Z][A-Za-z]{1,9}:\d{3,})(?!\w)", re.IGNORECASE
+)
 # An ATC code (A10BA02).
 _ATC = re.compile(r"(?<![\w.])[A-Z]\d{2}[A-Z]{2}\d{2}(?!\w)")
 # A code-system word: a code that follows it within a few words is a code, not a number.
