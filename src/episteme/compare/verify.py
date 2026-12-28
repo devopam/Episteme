@@ -60,6 +60,11 @@ def _error_row(entry: dict, exc: Exception) -> dict:
     }
 
 
+def _with_judge(old: dict, entry: dict, judge_ok: bool | None, jerr: str | None) -> dict:
+    labelled = label_row(entry, old["text"], judge_ok=judge_ok)
+    return {**old, **labelled, "judge": judge_ok, "judge_error": jerr}
+
+
 def run_verify(
     entries: list[dict],
     client: Client,
@@ -93,8 +98,32 @@ def run_verify(
             "summary": summary,
         }
 
+    def run_judge(entry: dict, text: str) -> tuple[bool | None, str | None, bool]:
+        """(verdict, judge_error, budget_stop)."""
+        if judge is None or entry["kind"] not in _JUDGED_KINDS:
+            return None, None, False
+        try:
+            return judge(entry, text), None, False
+        except BudgetStop as exc:
+            return None, f"{type(exc).__name__}: {exc}"[:_ERROR_CHARS], True
+        except Exception as exc:
+            return None, f"{type(exc).__name__}: {exc}"[:_ERROR_CHARS], False
+
     for entry in entries:
-        if entry["id"] in done:
+        old = done.get(entry["id"])
+        if old is not None:
+            # A paid reply whose judge failed earlier: judge the stored text again.
+            if (
+                judge is not None
+                and old.get("label") == "unjudged"
+                and entry["kind"] in _JUDGED_KINDS
+            ):
+                judge_ok, jerr, bstop = run_judge(entry, old["text"])
+                rows[entry["id"]] = _with_judge(old, entry, judge_ok, jerr)
+                write_results(out, snapshot())
+                if bstop:
+                    stopped = "budget"
+                    break
             continue
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -109,15 +138,14 @@ def run_verify(
             rows[entry["id"]] = _error_row(entry, exc)
             write_results(out, snapshot())
             continue
-        judge_ok = None
-        if judge is not None and entry["kind"] in _JUDGED_KINDS:
-            judge_ok = judge(entry, reply.text)
+        judge_ok, jerr, bstop = run_judge(entry, reply.text)
         labelled = label_row(entry, reply.text, judge_ok=judge_ok)
         rows[entry["id"]] = {
             **labelled,
             "text": reply.text,
             "status": "ok",
             "error": None,
+            "judge_error": jerr,
             "empty": reply.empty,
             "provider": reply.provider,
             "input_tokens": reply.input_tokens,
@@ -126,6 +154,9 @@ def run_verify(
             "judge": judge_ok,
         }
         write_results(out, snapshot())
+        if bstop:
+            stopped = "budget"
+            break
     final = snapshot()
     write_results(out, final)
     return final["summary"]

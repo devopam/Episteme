@@ -134,3 +134,51 @@ def test_other_exception_types_propagate(tmp_path):
             judge=None,
             max_tokens=64,
         )
+
+
+def _read(tmp_path):
+    return json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))["rows"]
+
+
+def test_judge_failure_keeps_paid_row_and_goes_on(tmp_path):
+    def judge(entry, text):
+        raise RuntimeError("net " + "y" * 400)
+
+    c = FakeClient(_replies())
+    run_verify(_entries(), c, tmp_path, judge=judge, max_tokens=64)
+    rows = _read(tmp_path)
+    assert len(rows) == 3 and c.calls == ["a", "b", "c"]
+    assert rows[2]["status"] == "ok" and rows[2]["label"] == "unjudged"
+    assert rows[2]["text"] == "fine" and rows[2]["cost_usd"] == 0.001
+    assert rows[2]["judge_error"].startswith("RuntimeError") and len(rows[2]["judge_error"]) <= 200
+
+
+def test_rerun_rejudges_without_client_call(tmp_path):
+    def bad(entry, text):
+        raise RuntimeError("net")
+
+    run_verify(_entries(), FakeClient(_replies()), tmp_path, judge=bad, max_tokens=64)
+    c2 = FakeClient(_replies())
+    seen = []
+
+    def good(entry, text):
+        seen.append((entry["id"], text))
+        return True
+
+    run_verify(_entries(), c2, tmp_path, judge=good, max_tokens=64)
+    assert c2.calls == [] and seen == [("c", "fine")]
+    row = _read(tmp_path)[2]
+    assert row["label"] == "correct" and row["judge"] is True and row["judge_error"] is None
+
+
+def test_judge_budget_stop_writes_row_and_ends(tmp_path):
+    def judge(entry, text):
+        raise BudgetStop("cap")
+
+    entries = _entries() + [{"id": "d", "kind": "db_only", "question": "Q d?", "tune": False}]
+    c = FakeClient(_replies() | {"d": "x"})
+    summary = run_verify(entries, c, tmp_path, judge=judge, max_tokens=64)
+    assert summary["stopped"] == "budget"
+    assert c.calls == ["a", "b", "c"]
+    rows = _read(tmp_path)
+    assert len(rows) == 3 and rows[2]["label"] == "unjudged"
