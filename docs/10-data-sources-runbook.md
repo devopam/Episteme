@@ -2074,7 +2074,7 @@ Read `round/manifest.json`: the counts per kind and split, and the `shortfall` o
 **7. Push the data repository.** Build the rehearsal data first: a small slice (for example 2,000,000 words) into `D:/episteme/sft_r1_rehearsal`, and `assemble` of the same converted files with small targets (for example 50 per kind and 20 for `tool_use`, so the train split holds a `tool_use` record) into `D:/episteme/sft_r1_rehearsal/round`. Then write the two model cards into the round folder: `D:/episteme/sft_r1/card-4b.json` and `D:/episteme/sft_r1/card-1.7b.json`, each with `round` (for example `"r1"`), `data_repo` (for example `"episteme-sft-r1-data"`), `slice_manifest_hash` (the `config_hash` of the slice manifest), `licence_classes` and `scores: {}`. `export` refuses a card without `round` and `data_repo`: a missing key fails after SFT in the pod chain. The upload puts them in `data/sft_r1/` on the pod, where step 9 reads them; the scores come after step 13. Then upload. Never upload `requests.jsonl` (the paid-request ledgers stay on the laptop as the audit record), `.env` or a key.
 
 ```bash
-hf repo create <hf user>/episteme-sft-r1-data --repo-type dataset --private
+hf repos create <hf user>/episteme-sft-r1-data --repo-type dataset --private  # then check it is private: hf upload creates a missing repository public
 hf upload <hf user>/episteme-sft-r1-data D:/episteme/sft_r1 sft_r1 --repo-type dataset --exclude "**/requests.jsonl"
 hf upload <hf user>/episteme-sft-r1-data D:/episteme/sft_r1_rehearsal sft_r1_rehearsal --repo-type dataset --exclude "**/requests.jsonl"
 ```
@@ -2415,7 +2415,7 @@ assemble(paths, Path("D:/episteme/sft_r2/round"), targets=targets, seed=1,
 `assemble` refuses a round in which the lookup records are under 30 percent of the train records or `abstain` is over 8 percent. A lookup record belongs to a run that called a tool other than `final_result`; `model_only` and `no_answer_model` runs call none, so they do not count. Read `round/manifest.json`: the counts (`train_lookup` is the lookup record count), `lookup_share`, the `shortfall` of each kind, and `train_tokens` (the estimate for the `max_hours` of the configs). Write the two model cards (`card-4b.json`, `card-1.7b.json`, as in section 6.5 step 7), with `round` "r2" and `data_repo` "episteme-sft-r2-data". Upload the folder, without `requests.jsonl`:
 
 ```bash
-hf repo create <hf user>/episteme-sft-r2-data --repo-type dataset --private
+hf repos create <hf user>/episteme-sft-r2-data --repo-type dataset --private  # then check it is private: hf upload creates a missing repository public
 hf upload <hf user>/episteme-sft-r2-data D:/episteme/sft_r2 sft_r2 --repo-type dataset --exclude "**/requests.jsonl"
 ```
 
@@ -3379,7 +3379,7 @@ uv run python -m episteme.sft reuse --in D:/episteme/sft_r2/stage_b/tool_use_joi
 2. The records do not keep the retry messages of the checker. `old_check_retry` therefore reads the teacher reasoning (`reasoning_content`) of the row. It drops the row when the reasoning names the message `tool value in background` or `value in background`, or names the checker message `word overlap <number>` (as in `(word overlap 0.10, needs 0.50)`; the bare words are rule text) for an answer that cites at least one statement, all of them `term:` items. This is a heuristic. A retry that the reasoning does not mention stays undetected.
 3. `partial_term` drops a row that has a `partial:` gap with the word label, id or identifier, when the tool replies hold `term:` items. `term_not_named` drops a row with a statement that cites only `term:` items of the tool replies and names neither label nor id.
 4. The kept records get the current plan and answer system messages (`run.plan_instructions`, `run.answer_instructions`). The training file takes the stored system messages of a `tool_use` record as they are, so the command replaces them. Assistant and tool messages stay the same.
-5. With `--probe` the command runs each distinct `find_terms` call (text and systems) of the kept rows against the database as the reader role. A row with a call that now returns a `close matches:` note goes to `recapture.jsonl` and out of `records.jsonl`. `--limit N` probes the first N distinct calls only (a sample run first). The probe prints its progress to stderr. Run it as the only heavy database job.
+5. With `--probe` the command runs each distinct `find_terms` call (text and systems) of the kept rows against the database as the reader role. A row with a call that now returns a `close matches:` note goes to `recapture.jsonl` and out of `records.jsonl`. `--limit N` probes the first N distinct calls only (a sample run first). A call that `find_terms` refuses (a system outside the ontology systems; 4 calls in the round 2 data) got the same refusal in round 2: the probe counts it in `calls_refused` and does not list it for re-capture. The probe prints its progress to stderr. Run it as the only heavy database job.
 6. Output files in `--out`: `records.jsonl` (kept rows), `dropped.jsonl` (row, reason, detail), `recapture.jsonl` (row, question, kind, seed, the calls), `recapture_questions.jsonl` (the same questions in the `tool_question` capture format, input of the re-capture), `manifest.json` (counts per reason, probe counts, `prompt_digest`, input sha256).
 
 **Round 3 step 2: judge filter (spec section 5.3).** A paid call. The judge (`harness/qa/judge.py`, the `model_only` rule) checks the own-knowledge records. A record that the judge fails is dropped.
@@ -3471,6 +3471,13 @@ uv run python -m episteme.sft assemble-r3 --out D:/episteme/sft_r3/round \
 5. The split is a hash of the row id, so a reused row keeps its round 2 split. With `--round2-dir` the command also stops when a row of the round 2 `test.jsonl` is in the round 3 train or validation split.
 6. Output in `--out`: `train.jsonl`, `validation.jsonl`, `test.jsonl`, `cpt_chat.jsonl`, `inputs/<kind>.jsonl` (the merged inputs) and `manifest.json`. The manifest has the `assemble` fields and a `round3` block: `prompt_digest`, records and rows per origin and split, the reuse counts (dropped by reason, re-capture listed, done and missing), the judge counts, `round3.input_sha256` and `round2_test_leaks`.
 7. Dry run on the round 2 data (reuse without probe and `--allow-partial-probe`, no judge, no F2, no re-capture): 11,701 train, 627 validation, 568 test records; 2,798 `tool_use` rows (5,078 / 276 / 242 records), against 3,098 rows in round 2.
+
+**Round 3 steps 4 to 6: train, evaluate and measure the 4B (spec section 6).** Result of step 2 (2026-12-28): 12,061 / 634 / 609 records in `D:/episteme/sft_r3/round`.
+
+1. Write `D:/episteme/sft_r3/card-4b.json` from the round 2 card with `round` "r3", `data_repo` "episteme-sft-r3-data" and `scores` `{}`. Create the private dataset `episteme-sft-r3-data` and check that it is private before the upload (`hf upload` creates a missing repository public; on 2026-12-28 it did so for about 1 minute). Then upload the round folder and the card (as in round 2 step 10, without `requests.jsonl`).
+2. Train on one A100 pod with the round 2 chain (round 2 step 11): merge the final round 1 CPT adapter into `init_model`, then `sft --config train/configs/r3-qwen3-4b-sft.json` (timeout 6 h), then `export --sft-run train/configs/r3-qwen3-4b-sft.json --card data/sft_r3/card-4b.json` (timeout 2 h). The pod stops itself at the end. A lost pod: start a new one and run again with `--resume`.
+3. Evaluate the Q4_K_M of `episteme-qwen3-4b-r3` only, as in the round 3 Phase 1 re-verify (A40 pod, llama.cpp `b12402`, `HF_UI_VERSION=b12402`): `verify --repeat --set tests/reference/data/qa_verification_r2.json --judge`, then MedQA, MedMCQA and PubMedQA with the round 2 files. Apply the keep rule of spec section 3.
+4. Measure the laptop speed with llama.cpp CPU and the same Q4_K_M file, when the database is idle.
 
 Statuses: `answered`, `no_supported_answer`, `limit` (a run limit ended the run; no answer is invented) and `error` (an exception; the gate fails on it).
 
