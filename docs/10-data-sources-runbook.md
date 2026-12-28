@@ -3578,7 +3578,7 @@ python -m episteme.compare ours --results RESULTS_JSON_OF_THE_A40_RUN --set test
 python -m episteme.compare report --root ROOT --set tests/reference/data/qa_verification_r2.json --logprob-dir DIR
 ```
 
-**Judge.** The judge is DeepSeek (the teacher settings). It judges only the `model_only` and `no_answer_model` rows. Its cost goes into the same ledger as contestant `judge`. The report states the bias: DeepSeek also judges DeepSeek V4.1 Flash.
+**Judge.** The judge is DeepSeek (the teacher settings). It judges only the `model_only` and `no_answer_model` rows. Its cost goes into the same ledger as contestant `judge`. The report states the bias: DeepSeek also judges DeepSeek V4.1 Flash. The judge needs `TEACHER_BASE_URL` (in `sources.env`) and `EPISTEME_TEACHER_API_KEY` (in `.env`), the existing DeepSeek account. `verify` without `--no-judge` refuses to start (exit 3) when one is missing.
 
 **Troubleshooting.**
 

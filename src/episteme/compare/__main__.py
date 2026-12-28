@@ -45,6 +45,19 @@ def _teacher(settings: Any) -> Any:
     return Teacher.from_settings(settings)
 
 
+def check_judge_settings(settings: Any) -> None:
+    """Refuse a missing endpoint or key, or a key that cannot be a header value.
+
+    The messages name env keys, never values."""
+    if not settings.teacher_base_url:
+        raise ValueError("TEACHER_BASE_URL is not set (scripts/data/_lib/sources.env)")
+    key = settings.teacher_api_key
+    if not key or not key.strip():
+        raise ValueError("EPISTEME_TEACHER_API_KEY is not set")
+    if not key.isascii() or not key.isprintable() or any(ch.isspace() for ch in key):
+        raise ValueError("EPISTEME_TEACHER_API_KEY has whitespace, control or non-ASCII characters")
+
+
 def make_judge(
     settings: Any,
     ledger: Ledger,
@@ -61,6 +74,7 @@ def make_judge(
     def judge(entry: dict, text: str) -> bool | None:
         ledger.check(estimate)
         if "teacher" not in state:
+            check_judge_settings(settings)
             state["teacher"] = teacher_factory(settings)
         teacher = state["teacher"]
         before = teacher.used_tokens
@@ -72,6 +86,14 @@ def make_judge(
                 max_tokens=settings.judge_max_tokens,
                 temperature=settings.judge_temperature,
             )
+        except ValueError:
+            raise RuntimeError("judge call rejected (check EPISTEME_TEACHER_API_KEY)") from None
+        except Exception as exc:
+            if type(exc).__name__.startswith("InvalidHeader"):
+                raise RuntimeError(
+                    "judge call rejected: invalid header (check EPISTEME_TEACHER_API_KEY)"
+                ) from None
+            raise
         finally:
             spent = (teacher.used_tokens - before) * price / 1e6
             if spent > 0:
@@ -96,6 +118,8 @@ def _cmd_verify(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
     root = Path(args.root)
     contestant = _contestant(args.contestant)
     entries = load_set(args.set)
+    if not args.no_judge:
+        check_judge_settings(settings)
     ledger = _ledger(root, settings)
     client = client_for(contestant, settings, ledger)
     judge = None if args.no_judge else make_judge(settings, ledger)

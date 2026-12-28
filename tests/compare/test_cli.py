@@ -37,6 +37,8 @@ def _settings(**kw):
         judge_max_tokens=100,
         judge_temperature=0.0,
         teacher_usd_per_m_tokens=0.5,
+        teacher_base_url="https://t.invalid/v1",
+        teacher_api_key="sk-good-key",
     )
     base.update(kw)
     return SimpleNamespace(**base)
@@ -230,3 +232,49 @@ def test_real_judge_checks_ledger_and_books_cost(env):
     )
     with pytest.raises(BudgetStop):
         judge2({"id": "mo-2", "kind": "model_only", "question": "q"}, "a")
+
+
+@pytest.mark.parametrize("bad", ["sk-bad key", "sk-bad\x01key", "sk-b\u00e4d"])
+def test_judge_refuses_malformed_key_without_echo(env, bad):
+    root, _ = env
+    judge = cli.make_judge(
+        _settings(teacher_api_key=bad),
+        Ledger(root / "spend.jsonl", 6.0),
+        teacher_factory=lambda s: pytest.fail("teacher built"),
+    )
+    with pytest.raises(ValueError) as ei:
+        judge({"id": "x", "kind": "model_only", "question": "q"}, "a")
+    assert "EPISTEME_TEACHER_API_KEY" in str(ei.value) and bad not in str(ei.value)
+
+
+def test_judge_value_error_with_key_text_does_not_reach_judge_error(env):
+    from episteme.compare.verify import run_verify
+
+    root, _ = env
+
+    class T:
+        used_tokens = 0
+
+    def boom(entry, rendered, t, *, max_tokens, temperature):
+        raise ValueError("bad header Bearer sk-good-key")
+
+    ledger = Ledger(root / "spend.jsonl", 6.0)
+    judge = cli.make_judge(_settings(), ledger, teacher_factory=lambda s: T(), judge_fn=boom)
+    entries = [{"id": "mo-1", "kind": "model_only", "question": "q"}]
+    run_verify(entries, FakeClient(), root / "o", judge=judge, max_tokens=8)
+    raw = (root / "o" / "results.json").read_text(encoding="utf-8")
+    assert "sk-good-key" not in raw and "EPISTEME_TEACHER_API_KEY" in raw
+
+
+@pytest.mark.parametrize(
+    "kw", [{"teacher_api_key": None}, {"teacher_base_url": None}, {"teacher_api_key": "a b"}]
+)
+def test_cli_verify_checks_judge_settings_first(env, monkeypatch, kw):
+    root, setp = env
+    monkeypatch.setattr(cli.config, "get_settings", lambda: _settings(**kw))
+    monkeypatch.setattr(cli, "client_for", lambda *a, **k: pytest.fail("contestant client built"))
+    code, _, err = _run(
+        ["verify", "--contestant", "haiku-5.5", "--set", str(setp), "--root", str(root)]
+    )
+    assert code == 3 and "TEACHER" in err and "a b" not in err
+    assert not (root / "spend.jsonl").exists()
