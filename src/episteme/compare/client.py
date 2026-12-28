@@ -4,8 +4,9 @@ with a persistent USD ledger.
 The budget check runs before every request: when the USD spent so far plus the estimate of
 the next request (prompt characters / 4 at the input price, plus ``max_tokens`` at the output
 price) would pass the cap, ``BudgetStop`` is raised and nothing is sent. A request that fails
-after it may have been sent counts its estimate; a connection error or a connect timeout
-(the request never reached the server) counts nothing. One request per call: no retry.
+after it may have been sent counts its estimate; only a request that provably never reached
+the server (a connect timeout, a failed connect or name lookup) counts nothing.
+One request per call: no retry.
 A local contestant (``endpoint`` "local") costs nothing: no ledger check and no ledger line.
 
 The API key goes into the request header and nowhere else: not into logs, ``repr`` or
@@ -29,9 +30,29 @@ class _ReplyError(ValueError):
     """The reply body is unreadable."""
 
 
-# Exception class names (requests is not imported here) of a request that never reached the
-# server. The exact name only: a builtin ConnectionResetError can come after the server read it.
-_NOT_SENT = frozenset({"ConnectionError", "ConnectTimeout"})
+# Class names (requests and urllib3 are not imported here) that prove no connection was made.
+# requests raises ConnectionError also after the request was sent (ProtocolError,
+# RemoteDisconnected, ReadTimeoutError): only the wrapped cause can tell.
+_NO_CONNECTION_CAUSES = frozenset(
+    {"NewConnectionError", "NameResolutionError", "ConnectTimeoutError"}
+)
+
+
+def _never_sent(exc: BaseException) -> bool:
+    """True only when the request provably never reached the server: a ``ConnectTimeout``, or
+    a ``ConnectionError`` whose wrapped cause (``args[0]``, or its ``reason`` when that is a
+    ``MaxRetryError``) is a failed connect or name lookup. Any other error is charged."""
+    name = type(exc).__name__
+    if name == "ConnectTimeout":
+        return True
+    if name != "ConnectionError" or not exc.args:
+        return False
+    cause = exc.args[0]
+    if type(cause).__name__ == "MaxRetryError":
+        cause = getattr(cause, "reason", None)
+    return type(cause).__name__ in _NO_CONNECTION_CAUSES
+
+
 # HTTP status codes that stop a run at once: the key, the credit or the access is wrong.
 _AUTH_STATUS = frozenset({401, 402, 403})
 
@@ -185,7 +206,7 @@ class Client:
         except BaseException as exc:
             # The server may have charged: count the estimate once, then re-raise. A request
             # that never reached the server counts nothing.
-            charge = paid and type(exc).__name__ not in _NOT_SENT
+            charge = paid and not _never_sent(exc)
             if charge:
                 self._ledger.add(c.name, item_id, estimate)
             log.warning(

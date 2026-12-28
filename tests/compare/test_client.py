@@ -265,14 +265,35 @@ def test_local_contestant_skips_the_ledger(tmp_path):
         api.chat(MSGS, max_tokens=400, item_id="q3")
 
 
-def test_request_that_never_reached_the_server_is_not_charged(tmp_path):
-    for name in ("ConnectionError", "ConnectTimeout"):
-        exc_type = type(name, (Exception,), {})
-        c = _client(tmp_path, FakeSession(exc=exc_type("down")))
-        before = c._ledger.spent()
-        with pytest.raises(exc_type):
-            c.chat([{"role": "user", "content": "x" * 400}], max_tokens=400, item_id="q")
-        assert c._ledger.spent() == before
+def _named(name):
+    return type(name, (Exception,), {})
+
+
+def _charged(tmp_path, exc):
+    c = _client(tmp_path, FakeSession(exc=exc))
+    before = c._ledger.spent()
+    with pytest.raises(type(exc)):
+        c.chat([{"role": "user", "content": "x" * 400}], max_tokens=400, item_id="q")
+    return c._ledger.spent() - before
+
+
+def test_only_a_proven_unsent_request_is_not_charged(tmp_path):
+    estimate = 100 * 0.10e-6 + 400 * 0.50e-6
+    conn = _named("ConnectionError")
+    max_retry = _named("MaxRetryError")
+    assert _charged(tmp_path, _named("ConnectTimeout")("t")) == 0
+    for cause in ("NewConnectionError", "NameResolutionError", "ConnectTimeoutError"):
+        wrapped = max_retry("retries")
+        wrapped.reason = _named(cause)("no connection")
+        assert _charged(tmp_path, conn(wrapped)) == 0, cause
+        assert _charged(tmp_path, conn(_named(cause)("direct"))) == 0, cause
+    for cause in ("ProtocolError", "ReadTimeoutError", "RemoteDisconnected"):
+        assert _charged(tmp_path, conn(_named(cause)("after send"))) == pytest.approx(estimate)
+        wrapped = max_retry("retries")
+        wrapped.reason = _named(cause)("after send")
+        assert _charged(tmp_path, conn(wrapped)) == pytest.approx(estimate), cause
+    assert _charged(tmp_path, conn("plain message")) == pytest.approx(estimate)
+    assert _charged(tmp_path, conn()) == pytest.approx(estimate)
     read_timeout = type("ReadTimeout", (Exception,), {})
     c = _client(tmp_path, FakeSession(exc=read_timeout("slow")))
     before = c._ledger.spent()
