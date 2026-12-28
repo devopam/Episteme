@@ -44,7 +44,7 @@ The harness scores (`element_ok`, `no_answer_ok`) need an evidence store and too
 | `no_answer_model`, `model_only` | The judge says ok (existing `judge.py` rules: `NO_ANSWER_RULE`, `MODEL_ONLY_RULE`). | The judge says not ok. | `no_answer_model`: counted as correct. |
 
 - Id families (all expected ids of the verify set): `HP:`, `MONDO:`, `GO:` (7 digits; `_` or a space also accepted after the prefix), `R-HSA-<digits>`, MeSH `D<6 to 9 digits>`. Matching ignores case.
-- The abstain phrases are a fixed list in config. An answer with both an abstain phrase and an id is labelled "unclear" and counted as wrong; the report lists these rows for a check by hand.
+- The abstain phrases are a fixed list (`ABSTAIN_PHRASES` in `compare/score.py`). An answer with both an abstain phrase and an id is labelled "unclear" and counted as wrong; the report lists these rows for a check by hand.
 - For our model: the text is the final answer (statements, background and gaps). A `no_supported_answer` result with no id counts as an abstain. The `model_only` and `no_answer_model` labels reuse the judge verdicts of the A40 run (`model_only_ok`, `no_answer_ok`). No new judge call for ours.
 - Headline measures per contestant: correct count, wrong-or-invented count, abstain count and unclear count, by kind.
 

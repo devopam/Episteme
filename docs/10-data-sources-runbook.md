@@ -122,7 +122,7 @@ Values are never shown in this document. Put them in `.env` (gitignored) or the 
 | `EPISTEME_HARNESS_MODEL`, `EPISTEME_QA_MAX_DESCRIPTORS`, `EPISTEME_QA_MIN_ARTICLES`, `EPISTEME_QA_TOOL_RESULT_CHARS`, `EPISTEME_QA_TOOL_TEXT_FLOOR_CHARS`, `EPISTEME_QA_MAX_REQUESTS`, `EPISTEME_QA_QUESTION_TIME_S`, `EPISTEME_QA_MAX_SUBQUESTIONS`, `EPISTEME_QA_MAX_HOPS`, `EPISTEME_QA_ANSWER_RETRIES`, `EPISTEME_QA_SUPPORT_MIN_OVERLAP`, `EPISTEME_QA_TRACE_DIR` | Optional tunables of the question-answering harness (section 5.23.2): model name (default `qwen3-4b`), descriptor cap, article minimum, tool result size, text floor of a capped result, request limit, wall clock, sub-question cap, hop cap, answer retries, support overlap and trace folder. |
 | `EPISTEME_QA_HMAC_KEY` | Secret key (at least 32 characters) of `python -m episteme.harness.qa ask` (section 5.23.5). No default: `ask` refuses without it. |
 | `EPISTEME_COMPARE_API_KEY` | Secret key of the OpenRouter account for `python -m episteme.compare` (section 5.23.7). No default; never shown. |
-| `EPISTEME_COMPARE_BUDGET_USD`, `EPISTEME_COMPARE_MAX_TOKENS`, `EPISTEME_COMPARE_REQUEST_TIMEOUT_S` | Optional tunables of the comparison: USD cap of the one ledger (default 6.0), `max_tokens` of one reply (default 1024), seconds per request (default 600). |
+| `EPISTEME_COMPARE_BUDGET_USD`, `EPISTEME_COMPARE_MAX_TOKENS`, `EPISTEME_COMPARE_MCQ_MAX_TOKENS`, `EPISTEME_COMPARE_REQUEST_TIMEOUT_S`, `EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS` | Optional tunables of the comparison: USD cap of the one ledger (default 6.0), `max_tokens` of one verify reply (default 1024), `max_tokens` of one MCQ reply (default 64), seconds per request (default 600), error rows in a row that stop a run (default 5). |
 | `COMPARE_BASE_URL` | Endpoint of the comparison API. Set in `scripts/data/_lib/sources.env` only (default `OpenRouter` API root), not in `.env`. |
 | `MCPG_ALTER_SYSTEM_ALLOWLIST` | Optional. Comma-separated settings the MCPg admin server may change (default: the section 2.4 settings plus `max_parallel_maintenance_workers`). `scripts/mcpg-episteme.sh` sets `MCPG_ALLOW_ALTER_SYSTEM` itself: on for `--admin`, off otherwise. |
 | `EPISTEME_DATA_ROOT` | Base of the three roots below (default `.`). |
@@ -3533,7 +3533,9 @@ The folder layout (the comparison root is `ROOT`, for example `D:/episteme/_runl
 - `ROOT/spend.jsonl`: the one ledger of the whole comparison (API calls and judge calls). The cap is `EPISTEME_COMPARE_BUDGET_USD` (USD 6).
 - `ROOT/comparison.md`: the report.
 
-Contestants, model ids and prices are in `src/episteme/compare/contestants.json`. Each command exits 0 when done, 2 on a budget stop and 3 on an input error. `models` exits 1 when a model id is missing.
+Contestants, model ids and prices are in `src/episteme/compare/contestants.json`. Each command exits 0 when done, 2 on a budget stop and 3 on an input error. `models` exits 1 when a model id is missing. `verify` and `mcq` exit 4 when the run stopped on errors: after `EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS` error rows in a row (default 5, `stopped: "errors"`), or at once on HTTP 401, 402 or 403 (`stopped: "auth"`).
+
+The local contestants (`endpoint` `local`) cost nothing. Their calls do not go into the ledger, so a full ledger does not stop them. A request that never reached the server (a connect timeout, a failed connect or name lookup) is not counted. Every other failed API request counts its estimate.
 
 **Owner steps (once).**
 
@@ -3544,17 +3546,19 @@ Contestants, model ids and prices are in `src/episteme/compare/contestants.json`
 
 **Order of work.**
 
-1. Check the model ids and prices. No key is sent and no cost is made. Fix `contestants.json` when an id is missing.
+1. Check the model ids and prices. No key is sent and no cost is made. Fix `contestants.json` when an id is missing. When a listed price is higher than the price in `contestants.json`, put the listed price into `contestants.json`. The budget check uses these prices.
 
 ```bash
 python -m episteme.compare models --contestant all
 ```
 
-2. Run the pilot for each API contestant: 5 verify questions and 20 MCQ items.
+2. Run the pilot for each API contestant: 5 verify questions and 20 items of each MCQ benchmark. The MCQ files are the files of rounds 2 and 3 (section 5.23.4, round 3 step 3): `D:/episteme/eval/medqa_test.jsonl`, `D:/episteme/eval/medmcqa_dev.jsonl` and `D:/episteme/eval/pubmedqa_pqal.json`. Their sha256 values are in `D:/episteme/eval/README.md`. The `cop` column of the MedMCQA file counts from 0: give `--cop-base 0`.
 
 ```bash
 python -m episteme.compare verify --contestant haiku-5.5 --set tests/reference/data/qa_verification_r2.json --root ROOT --limit 5
-python -m episteme.compare mcq --contestant haiku-5.5 --benchmark medqa --data PATH --root ROOT --limit 20
+python -m episteme.compare mcq --contestant haiku-5.5 --benchmark medqa --data D:/episteme/eval/medqa_test.jsonl --root ROOT --limit 20
+python -m episteme.compare mcq --contestant haiku-5.5 --benchmark medmcqa --data D:/episteme/eval/medmcqa_dev.jsonl --cop-base 0 --root ROOT --limit 20
+python -m episteme.compare mcq --contestant haiku-5.5 --benchmark pubmedqa --data D:/episteme/eval/pubmedqa_pqal.json --root ROOT --limit 20
 ```
 
 3. Read the spend.
@@ -3565,17 +3569,26 @@ python -m episteme.compare spent --root ROOT
 
 4. Report the full-run estimate to the owner. Wait for the owner's yes. Do not start a full paid run before.
 5. Run the full runs for the API contestants. Use the same commands without `--limit`. A rerun asks again only for missing and error rows. Add `--no-judge` to skip the judge; the rows of the judged kinds then stay `unjudged` and the next run judges them.
-6. Run the local contestants (`medgemma-2-e4b`, `qwen3.5-4b`, and the MCQ run of `ours-r3`) on the laptop. Run one at a time. Keep the database idle. Start `llama-server` with the GGUF of the contestant (section 5.23.1) before each run.
+6. Run the local contestants (`medgemma-2-e4b`, `qwen3.5-4b`, and the MCQ run of `ours-r3`) on the laptop. Run one at a time. Keep the database idle.
+   - Pin each local GGUF file: record its source repository, revision, file name and sha256 in the round notes. `ours-r3` uses the round 3 file of section 5.23.1 (check its sha256).
+   - Check that llama.cpp `b12402` loads MedGemma 2 E4B. If it does not, pin a newer llama.cpp build, check its sha256, and record the build in the round notes.
+   - Start `llama-server` with the GGUF of the contestant (section 5.23.1) before each run.
 7. Re-score our own verify run. This makes no model call.
 
 ```bash
 python -m episteme.compare ours --results RESULTS_JSON_OF_THE_A40_RUN --set tests/reference/data/qa_verification_r2.json --root ROOT
 ```
 
-8. Write the report. `--logprob-dir` is optional: the folder with the round 3 log-probability files `qwen3-4b-r3-<benchmark>.json`. They appear as a separate column for `ours-r3`.
+8. Write the report. `--logprob-dir` is optional: the folder with the round 3 log-probability files `qwen3-4b-r3-<benchmark>.json`. They appear as a separate column for `ours-r3`. The report lists the unclear rows (an id and an abstain phrase: contestant, id, stated ids, the first 120 characters of the text). Check these rows by hand. The report also names each run that stopped, with the reason.
 
 ```bash
 python -m episteme.compare report --root ROOT --set tests/reference/data/qa_verification_r2.json --logprob-dir DIR
+```
+
+**Read the MCQ replies again.** Each MCQ row keeps the reply text. After a change of the answer parser, `mcq-reparse` reads the stored text again and rewrites `pred` and the summary. It makes no model call and needs no key. A row from before this change has no text and keeps its `pred`.
+
+```bash
+python -m episteme.compare mcq-reparse --contestant haiku-5.5 --benchmark medqa --data D:/episteme/eval/medqa_test.jsonl --root ROOT
 ```
 
 **Judge.** The judge is DeepSeek (the teacher settings). It judges only the `model_only` and `no_answer_model` rows. Its cost goes into the same ledger as contestant `judge`. The report states the bias: DeepSeek also judges DeepSeek V4.1 Flash. The judge needs `TEACHER_BASE_URL` (in `sources.env`) and `EPISTEME_TEACHER_API_KEY` (in `.env`), the existing DeepSeek account. `verify` without `--no-judge` refuses to start (exit 3) when one is missing.
@@ -3584,7 +3597,10 @@ python -m episteme.compare report --root ROOT --set tests/reference/data/qa_veri
 
 - `budget stop` (exit 2): the next call could pass the cap. Read `spent`. The owner decides about a higher `EPISTEME_COMPARE_BUDGET_USD`.
 - `EPISTEME_COMPARE_API_KEY is not set`: add the key to `.env`.
-- A results file belongs to another contestant or model: the run refuses. Use another `ROOT` or fix the file name.
+- A results file (`verify` or `mcq`) belongs to another contestant or model: the run refuses and does not change the file. Use another `ROOT`, or move the file away.
+- `JSONDecodeError` (exit 3) on any command that reads `ROOT/spend.jsonl`: the last line of the ledger is torn (the run stopped during a write). Remove the torn last line by hand. Do not change the other lines.
+- Exit 4 with `stopped: "auth"`: the API refused the key, the credit or the access (HTTP 401, 402 or 403). Check the key and the credit of the OpenRouter account.
+- Exit 4 with `stopped: "errors"`: `EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS` requests in a row (default 5) failed. Read the `error` field of the error rows. Fix the cause (for example, start `llama-server`). Then run the same command again: it asks again only for the error rows.
 
 ---
 
@@ -3639,4 +3655,4 @@ Upstream cadence per source is in `docs/12-source-inventory.md`. Suggested rhyth
 | v17 | 2026-12-02 | Section 5.23: question-answering harness (llama.cpp and Qwen3-4B install with checksums, server command, settings, `build-facts`, `verify`, `verify --repeat`, `results.json` and `sheet.md`, `ask` and its HMAC rule); section 1.2 keys |
 | v18 | 2026-12-21 | Section 6.6: SFT round 2 (terms, `find_terms`, verify set r2, owner gates, pilot, capture, SFT from the round 1 CPT merge, evaluation, `compare --rule r2`); section 2.3 table row for 0024; section 5.20.1 step 3 counts `30 limits` |
 | v19 | 2026-12-28 | Section 5.23.1: laptop server command for the round 3 SFT GGUF (`-np 1 -fa on --cache-ram 0`); section 5.23.4 round 3 steps 5 and 6: results and the laptop run without resume |
-| v20 | 2026-12-29 | Section 5.23.7: comparison with contemporary models (`python -m episteme.compare`: `models`, `verify`, `mcq`, `ours`, `report`, `spent`; owner steps, pilot, budget); section 1.2 keys `EPISTEME_COMPARE_*` and `COMPARE_BASE_URL` |
+| v20 | 2026-12-29 | Section 5.23.7: comparison with contemporary models (`python -m episteme.compare`: `models`, `verify`, `mcq`, `mcq-reparse`, `ours`, `report`, `spent`; owner steps, pilot on the three MCQ files, budget, local runs outside the ledger, exit 4 on repeated or auth errors, pinned local GGUF files, unclear rows); section 1.2 keys `EPISTEME_COMPARE_*` and `COMPARE_BASE_URL` |

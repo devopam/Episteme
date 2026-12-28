@@ -933,8 +933,6 @@ class Settings:
     corpus_excluded_sources: tuple[str, ...] = CORPUS_EXCLUDED_SOURCES
     # Per-source sample slice caps, lower-case source name -> bytes.
     slice_max_bytes: dict[str, int] = field(default_factory=dict)
-    # SFT teacher and tool harness (spec sections 9.3 and 10). The API key is a secret:
-    # it stays out of repr and logs.
     # Model comparison. The API key is a secret: it stays out of repr and logs.
     compare_base_url: str = ""
     compare_api_key: str | None = field(default=None, repr=False)
@@ -943,6 +941,8 @@ class Settings:
     compare_request_timeout_s: int = DEFAULT_COMPARE_REQUEST_TIMEOUT_S
     compare_mcq_max_tokens: int = DEFAULT_COMPARE_MCQ_MAX_TOKENS
     compare_max_consecutive_errors: int = DEFAULT_COMPARE_MAX_CONSECUTIVE_ERRORS
+    # SFT teacher and tool harness (spec sections 9.3 and 10). The API key is a secret:
+    # it stays out of repr and logs.
     teacher_base_url: str | None = None
     teacher_api_key: str | None = field(default=None, repr=False)
     teacher_model: str = DEFAULT_TEACHER_MODEL
