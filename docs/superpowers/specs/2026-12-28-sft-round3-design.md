@@ -78,3 +78,5 @@ Fix (in `answer.py` only; `check.py` is shared with other checks and stays as it
 3. No change to statements, background, scoring or `check.py`.
 
 After the laptop run ends: the rows that this fault counted as `invented` are run again on the laptop with the fixed harness, and the report gives both counts.
+
+Result (2026-12-28): only db-14 had this fault. Before the fix, db-14 gave invented 1 and `no_supported_answer`. After the fix, it gave invented 0, `answered` and element_ok true (specific term). With the fixed row, the laptop scores are element_ok 32/36 and invented 0.
