@@ -2074,7 +2074,7 @@ Read `round/manifest.json`: the counts per kind and split, and the `shortfall` o
 **7. Push the data repository.** Build the rehearsal data first: a small slice (for example 2,000,000 words) into `D:/episteme/sft_r1_rehearsal`, and `assemble` of the same converted files with small targets (for example 50 per kind and 20 for `tool_use`, so the train split holds a `tool_use` record) into `D:/episteme/sft_r1_rehearsal/round`. Then write the two model cards into the round folder: `D:/episteme/sft_r1/card-4b.json` and `D:/episteme/sft_r1/card-1.7b.json`, each with `round` (for example `"r1"`), `data_repo` (for example `"episteme-sft-r1-data"`), `slice_manifest_hash` (the `config_hash` of the slice manifest), `licence_classes` and `scores: {}`. `export` refuses a card without `round` and `data_repo`: a missing key fails after SFT in the pod chain. The upload puts them in `data/sft_r1/` on the pod, where step 9 reads them; the scores come after step 13. Then upload. Never upload `requests.jsonl` (the paid-request ledgers stay on the laptop as the audit record), `.env` or a key.
 
 ```bash
-hf repo create <hf user>/episteme-sft-r1-data --repo-type dataset --private
+hf repos create <hf user>/episteme-sft-r1-data --repo-type dataset --private  # then check it is private: hf upload creates a missing repository public
 hf upload <hf user>/episteme-sft-r1-data D:/episteme/sft_r1 sft_r1 --repo-type dataset --exclude "**/requests.jsonl"
 hf upload <hf user>/episteme-sft-r1-data D:/episteme/sft_r1_rehearsal sft_r1_rehearsal --repo-type dataset --exclude "**/requests.jsonl"
 ```
@@ -2415,7 +2415,7 @@ assemble(paths, Path("D:/episteme/sft_r2/round"), targets=targets, seed=1,
 `assemble` refuses a round in which the lookup records are under 30 percent of the train records or `abstain` is over 8 percent. A lookup record belongs to a run that called a tool other than `final_result`; `model_only` and `no_answer_model` runs call none, so they do not count. Read `round/manifest.json`: the counts (`train_lookup` is the lookup record count), `lookup_share`, the `shortfall` of each kind, and `train_tokens` (the estimate for the `max_hours` of the configs). Write the two model cards (`card-4b.json`, `card-1.7b.json`, as in section 6.5 step 7), with `round` "r2" and `data_repo` "episteme-sft-r2-data". Upload the folder, without `requests.jsonl`:
 
 ```bash
-hf repo create <hf user>/episteme-sft-r2-data --repo-type dataset --private
+hf repos create <hf user>/episteme-sft-r2-data --repo-type dataset --private  # then check it is private: hf upload creates a missing repository public
 hf upload <hf user>/episteme-sft-r2-data D:/episteme/sft_r2 sft_r2 --repo-type dataset --exclude "**/requests.jsonl"
 ```
 
