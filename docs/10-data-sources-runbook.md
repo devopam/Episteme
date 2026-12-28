@@ -3474,7 +3474,7 @@ uv run python -m episteme.sft assemble-r3 --out D:/episteme/sft_r3/round \
 
 **Round 3 steps 4 to 6: train, evaluate and measure the 4B (spec section 6).** Result of step 2 (2026-12-28): 12,061 / 634 / 609 records in `D:/episteme/sft_r3/round`.
 
-1. Write `D:/episteme/sft_r3/card-4b.json` from the round 2 card with `round` "r3", `data_repo` "episteme-sft-r3-data" and `scores` `{}`. Upload the round folder and the card to the private dataset `episteme-sft-r3-data` (as in round 2 step 10, without `requests.jsonl`).
+1. Write `D:/episteme/sft_r3/card-4b.json` from the round 2 card with `round` "r3", `data_repo` "episteme-sft-r3-data" and `scores` `{}`. Create the private dataset `episteme-sft-r3-data` and check that it is private before the upload (`hf upload` creates a missing repository public; on 2026-12-28 it did so for about 1 minute). Then upload the round folder and the card (as in round 2 step 10, without `requests.jsonl`).
 2. Train on one A100 pod with the round 2 chain (round 2 step 11): merge the final round 1 CPT adapter into `init_model`, then `sft --config train/configs/r3-qwen3-4b-sft.json` (timeout 6 h), then `export --sft-run train/configs/r3-qwen3-4b-sft.json --card data/sft_r3/card-4b.json` (timeout 2 h). The pod stops itself at the end. A lost pod: start a new one and run again with `--resume`.
 3. Evaluate the Q4_K_M of `episteme-qwen3-4b-r3` only, as in the round 3 Phase 1 re-verify (A40 pod, llama.cpp `b12402`, `HF_UI_VERSION=b12402`): `verify --repeat --set tests/reference/data/qa_verification_r2.json --judge`, then MedQA, MedMCQA and PubMedQA with the round 2 files. Apply the keep rule of spec section 3.
 4. Measure the laptop speed with llama.cpp CPU and the same Q4_K_M file, when the database is idle.
