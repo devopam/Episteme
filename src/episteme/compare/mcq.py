@@ -13,7 +13,7 @@ import os
 import re
 from pathlib import Path
 
-from episteme.compare.client import BudgetStop, Client
+from episteme.compare.client import BudgetStop, Client, stop_reason
 from episteme.train.mcq import MCQItem, format_prompt
 
 _ERROR_CHARS = 200
@@ -143,7 +143,11 @@ def run_mcq_letter(
     *,
     max_tokens: int,
     limit: int | None = None,
+    max_consecutive_errors: int = 5,
 ) -> dict:
+    """Ask every item not yet ok. Stops on a budget stop (``stopped: "budget"``), after
+    ``max_consecutive_errors`` error rows in a row (``"errors"``) and at once on HTTP 401,
+    402 or 403 (``"auth"``)."""
     out = Path(out)
     items = items if limit is None else items[:limit]
     path = out / f"{benchmark}.json"
@@ -162,6 +166,7 @@ def run_mcq_letter(
         return _summary(benchmark, contestant.name, contestant.model, items, rows, extra, stopped)
 
     asked = 0
+    errors_in_row = 0
     try:
         for item in items:
             if item.id in rows:
@@ -174,7 +179,12 @@ def run_mcq_letter(
                 break
             except Exception as exc:
                 rows[item.id] = _error_row(item, exc)
+                errors_in_row += 1
+                stopped = stop_reason(exc, errors_in_row, max_consecutive_errors)
+                if stopped:
+                    break
             else:
+                errors_in_row = 0
                 rows[item.id] = {
                     "id": item.id,
                     "pred": parse_choice(reply.text, tuple(item.options)),

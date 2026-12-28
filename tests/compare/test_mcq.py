@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -194,3 +195,26 @@ def test_reparse_mcq_keeps_rows_without_text_and_refuses_other_contestant(tmp_pa
     with pytest.raises(ValueError, match="fake.*other"):
         reparse_mcq("medqa", items, tmp_path, contestant="other")
     assert path.read_bytes() == before
+
+
+def _http_error(status):
+    exc = type("HTTPError", (Exception,), {})(f"{status} error")
+    exc.response = SimpleNamespace(status_code=status)
+    return exc
+
+
+def test_run_mcq_letter_stops_after_consecutive_errors(tmp_path):
+    items = _items(("A",) * 8)
+    replies = {f"q{i}": RuntimeError("down") for i in range(8)}
+    replies["q1"] = "A"  # an ok row resets the count
+    c = FakeClient(replies)
+    out = run_mcq_letter("medqa", items, c, tmp_path, max_tokens=8, max_consecutive_errors=3)
+    assert c.calls == ["q0", "q1", "q2", "q3", "q4"]
+    assert out["stopped"] == "errors" and out["errors"] == 4
+
+
+def test_run_mcq_letter_stops_at_once_on_auth_error(tmp_path):
+    c = FakeClient({"q0": "A", "q1": _http_error(402), "q2": "C"})
+    out = run_mcq_letter("medqa", _items(), c, tmp_path, max_tokens=8)
+    assert c.calls == ["q0", "q1"]
+    assert out["stopped"] == "auth" and out["rows"][1]["status"] == "error"

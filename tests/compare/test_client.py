@@ -12,6 +12,7 @@ from episteme.compare.client import (
     Ledger,
     client_for,
     load_contestants,
+    stop_reason,
 )
 
 
@@ -247,3 +248,49 @@ def test_extra_body_cannot_override_fixed_fields(tmp_path):
         64,
         MSGS,
     )
+
+
+def test_local_contestant_skips_the_ledger(tmp_path):
+    local = _contestant(endpoint="local", base_url="http://127.0.0.1:8080/v1")
+    c = _client(tmp_path, FakeSession(_body()), local, cap=0.001)
+    c._ledger.add("haiku", "old", 0.5)  # an API overrun: the ledger is over the cap
+    lines = c._ledger.path.read_text().splitlines()
+    assert c.chat(MSGS, max_tokens=400, item_id="q").text == "A"
+    failing = _client(tmp_path, FakeSession(exc=TimeoutError("t")), local, cap=0.001)
+    with pytest.raises(TimeoutError):
+        failing.chat(MSGS, max_tokens=400, item_id="q2")
+    assert c._ledger.path.read_text().splitlines() == lines
+    api = _client(tmp_path, FakeSession(_body()), cap=0.001)
+    with pytest.raises(BudgetStop):
+        api.chat(MSGS, max_tokens=400, item_id="q3")
+
+
+def test_request_that_never_reached_the_server_is_not_charged(tmp_path):
+    for name in ("ConnectionError", "ConnectTimeout"):
+        exc_type = type(name, (Exception,), {})
+        c = _client(tmp_path, FakeSession(exc=exc_type("down")))
+        before = c._ledger.spent()
+        with pytest.raises(exc_type):
+            c.chat([{"role": "user", "content": "x" * 400}], max_tokens=400, item_id="q")
+        assert c._ledger.spent() == before
+    read_timeout = type("ReadTimeout", (Exception,), {})
+    c = _client(tmp_path, FakeSession(exc=read_timeout("slow")))
+    before = c._ledger.spent()
+    with pytest.raises(read_timeout):
+        c.chat([{"role": "user", "content": "x" * 400}], max_tokens=400, item_id="q")
+    assert c._ledger.spent() - before == pytest.approx(100 * 0.10e-6 + 400 * 0.50e-6)
+
+
+def _http_error(status):
+    exc = type("HTTPError", (Exception,), {})(f"{status} error")
+    exc.response = SimpleNamespace(status_code=status)
+    return exc
+
+
+def test_stop_reason():
+    for status in (401, 402, 403):
+        assert stop_reason(_http_error(status), 1, 5) == "auth"
+    assert stop_reason(_http_error(500), 1, 5) is None
+    assert stop_reason(_http_error(429), 4, 5) is None
+    assert stop_reason(RuntimeError("x"), 5, 5) == "errors"
+    assert stop_reason(RuntimeError("x"), 1, 5) is None

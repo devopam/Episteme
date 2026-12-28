@@ -8,7 +8,8 @@ Commands: ``models`` (list the API model ids and prices, no key, no cost), ``ver
 ``mcq``, ``mcq-reparse`` (read the stored MCQ replies again, no call), ``ours`` (re-score the
 traces of our own run), ``report`` and ``spent``.
 Exit codes: 0 done; 1 ``models`` found a missing id; 2 budget stop; 3 input error (one
-line on stderr that names no secret).
+line on stderr that names no secret); 4 the run stopped on repeated errors
+(``EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS`` in a row) or on HTTP 401, 402 or 403.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from episteme.harness.qa.judge import judge_answer
 from episteme.train.mcq import load_items
 
 _JUDGE_PROMPT_TOKENS = 1500
+_STOP_EXIT = {"budget": 2, "errors": 4, "auth": 4}
 
 
 def _session() -> Any:
@@ -131,9 +133,10 @@ def _cmd_verify(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
         judge=judge,
         max_tokens=settings.compare_max_tokens,
         limit=args.limit,
+        max_consecutive_errors=settings.compare_max_consecutive_errors,
     )
     print(f"verify {contestant.name}: {summary}", file=out)
-    return 2 if summary.get("stopped") == "budget" else 0
+    return _STOP_EXIT.get(summary.get("stopped"), 0)
 
 
 def _mcq_items(args: argparse.Namespace) -> list:
@@ -161,9 +164,10 @@ def _cmd_mcq(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
         root / contestant.name / "mcq",
         max_tokens=settings.compare_mcq_max_tokens,
         limit=args.limit,
+        max_consecutive_errors=settings.compare_max_consecutive_errors,
     )
     _print_mcq(contestant.name, payload, args.benchmark, out)
-    return 2 if payload.get("stopped") == "budget" else 0
+    return _STOP_EXIT.get(payload.get("stopped"), 0)
 
 
 def _cmd_mcq_reparse(args: argparse.Namespace, settings: Any, out: TextIO) -> int:

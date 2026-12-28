@@ -214,6 +214,9 @@ DEFAULT_COMPARE_REQUEST_TIMEOUT_S = 600
 # Completion tokens of one MCQ reply of the comparison (EPISTEME_COMPARE_MCQ_MAX_TOKENS): the
 # answer is one letter or word.
 DEFAULT_COMPARE_MCQ_MAX_TOKENS = 64
+# Error rows in a row after which a comparison run stops with ``stopped: "errors"``
+# (EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS).
+DEFAULT_COMPARE_MAX_CONSECUTIVE_ERRORS = 5
 DEFAULT_HARNESS_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_HARNESS_MAX_TOOL_CALLS = 24
 # Question-answering harness (src/episteme/harness/qa).
@@ -939,6 +942,7 @@ class Settings:
     compare_max_tokens: int = DEFAULT_COMPARE_MAX_TOKENS
     compare_request_timeout_s: int = DEFAULT_COMPARE_REQUEST_TIMEOUT_S
     compare_mcq_max_tokens: int = DEFAULT_COMPARE_MCQ_MAX_TOKENS
+    compare_max_consecutive_errors: int = DEFAULT_COMPARE_MAX_CONSECUTIVE_ERRORS
     teacher_base_url: str | None = None
     teacher_api_key: str | None = field(default=None, repr=False)
     teacher_model: str = DEFAULT_TEACHER_MODEL
@@ -1335,6 +1339,9 @@ def get_settings() -> Settings:
         ),
         compare_mcq_max_tokens=_get_positive_int_or_default(
             "EPISTEME_COMPARE_MCQ_MAX_TOKENS", DEFAULT_COMPARE_MCQ_MAX_TOKENS
+        ),
+        compare_max_consecutive_errors=_get_positive_int_or_default(
+            "EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS", DEFAULT_COMPARE_MAX_CONSECUTIVE_ERRORS
         ),
         teacher_base_url=_get("TEACHER_BASE_URL"),
         teacher_api_key=_get("EPISTEME_TEACHER_API_KEY"),

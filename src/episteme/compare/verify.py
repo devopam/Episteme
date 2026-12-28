@@ -12,7 +12,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
-from episteme.compare.client import BudgetStop, Client
+from episteme.compare.client import BudgetStop, Client, stop_reason
 from episteme.compare.score import label_row, summarize
 
 SYSTEM_PROMPT = (
@@ -74,7 +74,12 @@ def run_verify(
     judge: Callable[[dict, str], bool | None] | None,
     max_tokens: int,
     limit: int | None = None,
+    max_consecutive_errors: int = 5,
 ) -> dict:
+    """Ask every entry not yet ok; returns the summary. Stops on a budget stop
+    (``stopped: "budget"``), after ``max_consecutive_errors`` error rows in a row
+    (``"errors"``) and at once on HTTP 401, 402 or 403 (``"auth"``). A judge error does not
+    count: the row stays ok."""
     out = Path(out)
     entries = entries if limit is None else entries[:limit]
     path = out / "results.json"
@@ -119,6 +124,7 @@ def run_verify(
         except Exception as exc:
             return None, f"{type(exc).__name__}: {exc}"[:_ERROR_CHARS], False
 
+    errors_in_row = 0
     for entry in entries:
         old = done.get(entry["id"])
         if old is not None:
@@ -146,8 +152,13 @@ def run_verify(
             break
         except Exception as exc:
             rows[entry["id"]] = _error_row(entry, exc)
+            errors_in_row += 1
+            stopped = stop_reason(exc, errors_in_row, max_consecutive_errors)
             write_results(out, snapshot())
+            if stopped:
+                break
             continue
+        errors_in_row = 0
         judge_ok, jerr, bstop = run_judge(entry, reply.text)
         labelled = label_row(entry, reply.text, judge_ok=judge_ok)
         rows[entry["id"]] = {

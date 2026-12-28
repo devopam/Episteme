@@ -37,6 +37,7 @@ def _settings(**kw):
         compare_budget_usd=6.0,
         compare_max_tokens=64,
         compare_mcq_max_tokens=16,
+        compare_max_consecutive_errors=5,
         judge_max_tokens=100,
         judge_temperature=0.0,
         teacher_usd_per_m_tokens=0.5,
@@ -304,3 +305,20 @@ def test_cli_verify_checks_judge_settings_first(env, monkeypatch, kw):
     )
     assert code == 3 and "TEACHER" in err and "a b" not in err
     assert not (root / "spend.jsonl").exists()
+
+
+def test_cli_error_stop_exits_4(env, monkeypatch):
+    root, setp = env
+    err = RuntimeError("down")
+    monkeypatch.setattr(cli, "client_for", lambda c, s, ledger, session=None: FakeClient(err))
+    monkeypatch.setattr(
+        cli.config, "get_settings", lambda: _settings(compare_max_consecutive_errors=1)
+    )
+    argv = ["verify", "--contestant", "haiku-5.5", "--set", str(setp), "--root", str(root)]
+    assert _run(argv + ["--no-judge"])[0] == 4
+    from episteme.train.mcq import MCQItem
+
+    items = [MCQItem("q1", "Q?", {"A": "x", "B": "y"}, "A")]
+    monkeypatch.setattr(cli, "load_items", lambda b, p, **kw: items)
+    argv = ["mcq", "--contestant", "haiku-5.5", "--benchmark", "medqa", "--data", "d"]
+    assert _run(argv + ["--root", str(root)])[0] == 4

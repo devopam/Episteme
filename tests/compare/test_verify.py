@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -212,3 +213,29 @@ def test_run_verify_keeps_old_rows_when_entries_shrink(tmp_path):
     assert [r["id"] for r in data["rows"]] == ["a", "b", "c"]
     assert summary["n"] == 1 and summary["total"]["correct"] == 1
     assert data["summary"] == summary
+
+
+def _http_error(status):
+    exc = type("HTTPError", (Exception,), {})(f"{status} error")
+    exc.response = SimpleNamespace(status_code=status)
+    return exc
+
+
+def _many(n):
+    return [{"id": f"e{i}", "kind": "db_only", "question": "Q?", "tune": False} for i in range(n)]
+
+
+def test_run_verify_stops_after_consecutive_errors(tmp_path):
+    replies = {f"e{i}": RuntimeError("down") for i in range(8)}
+    replies["e1"] = "x"  # an ok row resets the count
+    c = FakeClient(replies)
+    summary = run_verify(_many(8), c, tmp_path, judge=None, max_tokens=64, max_consecutive_errors=3)
+    assert c.calls == ["e0", "e1", "e2", "e3", "e4"]
+    assert summary["stopped"] == "errors" and summary["errors"] == 4
+
+
+def test_run_verify_stops_at_once_on_auth_error(tmp_path):
+    c = FakeClient({"e0": _http_error(401), "e1": "x"})
+    summary = run_verify(_many(2), c, tmp_path, judge=None, max_tokens=64)
+    assert c.calls == ["e0"] and summary["stopped"] == "auth"
+    assert _read(tmp_path)[0]["status"] == "error"

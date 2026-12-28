@@ -4,7 +4,9 @@ with a persistent USD ledger.
 The budget check runs before every request: when the USD spent so far plus the estimate of
 the next request (prompt characters / 4 at the input price, plus ``max_tokens`` at the output
 price) would pass the cap, ``BudgetStop`` is raised and nothing is sent. A request that fails
-after it may have been sent counts its estimate. One request per call: no retry.
+after it may have been sent counts its estimate; a connection error or a connect timeout
+(the request never reached the server) counts nothing. One request per call: no retry.
+A local contestant (``endpoint`` "local") costs nothing: no ledger check and no ledger line.
 
 The API key goes into the request header and nowhere else: not into logs, ``repr`` or
 exception text. Errors name env keys, never values.
@@ -25,6 +27,24 @@ log = logging.getLogger(__name__)
 
 class _ReplyError(ValueError):
     """The reply body is unreadable."""
+
+
+# Exception class names (requests is not imported here) of a request that never reached the
+# server. The exact name only: a builtin ConnectionResetError can come after the server read it.
+_NOT_SENT = frozenset({"ConnectionError", "ConnectTimeout"})
+# HTTP status codes that stop a run at once: the key, the credit or the access is wrong.
+_AUTH_STATUS = frozenset({401, 402, 403})
+
+
+def stop_reason(exc: BaseException, errors_in_row: int, max_errors: int) -> str | None:
+    """Why a runner stops after the error row of ``exc``: ``"auth"`` on HTTP 401, 402 or 403,
+    ``"errors"`` after ``max_errors`` error rows in a row, else ``None``."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status in _AUTH_STATUS:
+        return "auth"
+    if errors_in_row >= max_errors:
+        return "errors"
+    return None
 
 
 class BudgetStop(Exception):
@@ -141,8 +161,10 @@ class Client:
 
     def chat(self, messages: list[dict], *, max_tokens: int, item_id: str) -> Reply:
         c = self.contestant
-        estimate = self.estimate_usd(messages, max_tokens)
-        self._ledger.check(estimate)
+        paid = c.endpoint != "local"
+        estimate = self.estimate_usd(messages, max_tokens) if paid else 0.0
+        if paid:
+            self._ledger.check(estimate)
         # extra_body first: the contestants file cannot override the fixed fields.
         payload: dict[str, Any] = dict(c.extra_body)
         payload.update(
@@ -154,22 +176,22 @@ class Client:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         log.info("compare: request %s item=%s estimate_usd=%.6f", c.name, item_id, estimate)
-        sent = False
         try:
-            sent = True
             resp = self._session.post(
                 self._url, json=payload, headers=headers, timeout=self.timeout_s
             )
             resp.raise_for_status()
             reply = self._reply(resp.json(), estimate)
         except BaseException as exc:
-            # The server may have charged: count the estimate once, then re-raise.
-            if sent:
+            # The server may have charged: count the estimate once, then re-raise. A request
+            # that never reached the server counts nothing.
+            charge = paid and type(exc).__name__ not in _NOT_SENT
+            if charge:
                 self._ledger.add(c.name, item_id, estimate)
             log.warning(
-                "compare: request failed (%s); counting the estimate of %.6f USD",
+                "compare: request failed (%s); counted %.6f USD",
                 type(exc).__name__,
-                estimate,
+                estimate if charge else 0.0,
             )
             if isinstance(exc, ValueError) and not isinstance(exc, _ReplyError):
                 raise RuntimeError(
@@ -181,7 +203,8 @@ class Client:
                     "compare request rejected: invalid header (check EPISTEME_COMPARE_API_KEY)"
                 ) from None
             raise
-        self._ledger.add(c.name, item_id, reply.cost_usd)
+        if paid:
+            self._ledger.add(c.name, item_id, reply.cost_usd)
         return reply
 
     def _reply(self, body: Any, estimate: float) -> Reply:
