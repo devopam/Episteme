@@ -59,6 +59,12 @@ Step 2 result (2026-12-28): train 12,061, validation 634, test 609 records; 2,70
 3. **Evaluation (step 5).** The round 3 Q4_K_M only, served as in Phase 1 (A40 pod, llama.cpp `b12402`): `verify --repeat --judge` on the round 2 verify set, and MedQA, MedMCQA and PubMedQA with the same files, `n` and `limit` as round 2. The keep rule is section 3 (absolute targets; the MCQ guard compares with the stored round 2 base results).
 4. **Laptop efficiency (step 6).** llama.cpp CPU on the laptop with the Q4_K_M file: tokens per second and time per question on the verify set, when the database is idle.
 
+Results (2026-12-28):
+
+- Step 5 (A40, two passes, the same scores): element_ok 33/36, no_answer_ok 21/22, model_only_ok 11/14, invented 0. MCQ accuracy %: MedQA 56.6, MedMCQA 53.5, PubMedQA 30.8.
+- Keep rule: rules 1 to 4 pass. Rule 5 fails on PubMedQA by 0.2 points (3.2 points below base 34.0; the limit is 3.0). Owner decision: keep `episteme-qwen3-4b-r3` as the target GGUF, with the PubMedQA miss recorded as an exception.
+- Step 6 (laptop, i7-10510U, 4 cores, 16 GB, llama.cpp `b12402` CPU, `-c 16384 -np 1 -fa on --cache-ram 0`): generation 7.9 tokens/s, prompt 18.7 to 25.9 tokens/s. Time per question: mean 234 s, median 210 s, max 511 s; 91 questions took 5.9 h. Scores (one pass): element_ok 31/36, no_answer_ok 20/22, model_only_ok 10/14, invented 1 (the checker fault of section 7). CPU and GPU arithmetic differ slightly, so on some rows the model searches another way. 6 of the 7 laptop-only fails are honest no-answers.
+
 ## 7. Step 6 finding: an ontology id in a gap counts as unstated (2026-12-28)
 
 On the laptop run, question db-14 counted `invented` 1. The model wrote `term:GO:0005739` in a gap; `find_terms("mitochondrion")` had returned that id as a conclusive match. The value was not invented.
