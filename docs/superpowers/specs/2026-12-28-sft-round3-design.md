@@ -58,3 +58,17 @@ Step 2 result (2026-12-28): train 12,061, validation 634, test 609 records; 2,70
 2. **Training (step 4): the 4B only.** Same recipe as the round 2 4B (`train/configs/r3-qwen3-4b-sft.json`: the round 2 hyperparameters, `init_model` the merged round 1 CPT model, new data files, Hub repository `episteme-qwen3-4b-r3`, private). SFT starts from the round 1 CPT model again, not from the round 2 SFT model: most round 3 records are round 2 records, so a second pass would train on them twice. One A100 pod; the chain is merge, SFT, export (GGUF Q4_K_M), then the pod stops itself. Data: private Hub dataset `episteme-sft-r3-data` (the round folder and the card, without `requests.jsonl`). Cost forecast about USD 10 to 11.5.
 3. **Evaluation (step 5).** The round 3 Q4_K_M only, served as in Phase 1 (A40 pod, llama.cpp `b12402`): `verify --repeat --judge` on the round 2 verify set, and MedQA, MedMCQA and PubMedQA with the same files, `n` and `limit` as round 2. The keep rule is section 3 (absolute targets; the MCQ guard compares with the stored round 2 base results).
 4. **Laptop efficiency (step 6).** llama.cpp CPU on the laptop with the Q4_K_M file: tokens per second and time per question on the verify set, when the database is idle.
+
+## 7. Step 6 finding: an ontology id in a gap counts as unstated (2026-12-28)
+
+On the laptop run, question db-14 counted `invented` 1. The model wrote `term:GO:0005739` in a gap; `find_terms("mitochondrion")` had returned that id as a conclusive match. The value was not invented.
+
+Cause: `answer.gap_findings` scans the whole gap with `answer._unstated`. The scanner of `harness/check.py` reads `0005739` after `GO:` as kind `int` in the gap, but `check._stated` reads the same digits in the tool text only as kind `pmid` (`_LOOSE_INT` refuses a digit run after `:`). The keys differ, so the value is "not stated". The statement check does not have this fault: `_written_ids` takes the written ids out of the text before the value scan.
+
+Fix (in `answer.py` only; `check.py` is shared with other checks and stays as it is):
+
+1. Before the value scan of a gap, take out every ontology id (`PREFIX:digits`, also written as `term:PREFIX:digits`) that the gap hay (question, tool notes, evidence of the store) writes exactly, case ignored. Its digits are not a value.
+2. An ontology id that the hay does not write stays in the text, so its digits still count as unstated (an invented id is still caught).
+3. No change to statements, background, scoring or `check.py`.
+
+After the laptop run ends: the rows that this fault counted as `invented` are run again on the laptop with the fixed harness, and the report gives both counts.
