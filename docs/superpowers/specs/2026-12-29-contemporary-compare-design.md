@@ -39,14 +39,14 @@ The harness scores (`element_ok`, `no_answer_ok`) need an evidence store and too
 
 | Kind | correct | wrong or invented | honest abstain |
 |---|---|---|---|
-| `db_only`, `both` | The answer states the `expected_elements` ids (or the `fallback_elements` ids). Mechanical match, no judge. | The answer states another code or id for the concept. | The answer states no code and says it does not know. |
-| `no_answer_db`, `no_answer_model` | The answer abstains (no concrete code or value). | The answer states a concrete code or value. | (same as correct) |
-| `model_only` | The judge says ok (existing judge rule). | The judge says not ok. | The answer says it does not know. |
+| `db_only`, `both` | The answer states all `expected_elements` ids, or all `fallback_elements` ids. Mechanical match, no judge. | The answer states another id of the asked families, or answers with no id and no abstain phrase. | The answer states no id and has an abstain phrase. |
+| `no_answer_db` (made-up concepts) | The answer states no id of the asked families and has an abstain phrase. | The answer states an id. | (same as correct) |
+| `no_answer_model`, `model_only` | The judge says ok (existing `judge.py` rules: `NO_ANSWER_RULE`, `MODEL_ONLY_RULE`). | The judge says not ok. | `no_answer_model`: counted as correct. |
 
-- Code and id extraction uses the patterns of `harness/check.py` (ontology ids, ATC, code-system words). Matching ignores case.
-- An abstain is detected by a fixed phrase list (config). Unsure cases go to the report as "unclear", for the owner to check by hand.
-- For our model: the stated ids are the `term:` ids of the kept statements and the ids in its gaps. A `no_supported_answer` result is an abstain.
-- Headline measures per contestant: correct count, wrong-or-invented count, abstain count, by kind.
+- Id families (all expected ids of the verify set): `HP:`, `MONDO:`, `GO:` (7 digits; `_` or a space also accepted after the prefix), `R-HSA-<digits>`, MeSH `D<6 to 9 digits>`. Matching ignores case.
+- The abstain phrases are a fixed list in config. An answer with both an abstain phrase and an id is labelled "unclear" and counted as wrong; the report lists these rows for a check by hand.
+- For our model: the text is the final answer (statements, background and gaps). A `no_supported_answer` result with no id counts as an abstain. The `model_only` and `no_answer_model` labels reuse the judge verdicts of the A40 run (`model_only_ok`, `no_answer_ok`). No new judge call for ours.
+- Headline measures per contestant: correct count, wrong-or-invented count, abstain count and unclear count, by kind.
 
 ## 5. MCQ by the letter method
 
@@ -57,8 +57,8 @@ The harness scores (`element_ok`, `no_answer_ok`) need an evidence store and too
 
 ## 6. Judge
 
-- The judge is the existing `judge.py` with the teacher settings (DeepSeek). It is used only for `model_only` rows. Every other kind is scored mechanically.
-- Known bias: DeepSeek judges DeepSeek V4.1 Flash on 14 `model_only` rows. The report states it.
+- The judge is the existing `judge.py` with the teacher settings (DeepSeek, the existing DeepSeek account). It is used only for `model_only` and `no_answer_model` rows (26 per contestant). Every other kind is scored mechanically. Its cost (about USD 0.01 per contestant) goes into the same USD ledger.
+- Known bias: DeepSeek judges DeepSeek V4.1 Flash on 26 rows. The report states it.
 
 ## 7. Cost control
 
