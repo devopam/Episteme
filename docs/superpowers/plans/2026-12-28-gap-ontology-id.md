@@ -50,4 +50,3 @@ Tests (add to `tests/harness/qa/test_r2_harness_fixes.py`, using its `_term` and
 1. `test_gap_with_a_returned_term_id_is_not_unstated`: store `_store(_term("GO:0005739", "mitochondrion", "GO"))`; gap `close matches: the exact match returned for "mitochondrion" is term:GO:0005739, but no term id was given`; `gap_findings(...) == []` and `finalize(a, store, "q", 0.5).gaps_removed == []`.
 2. `test_gap_with_a_bare_returned_term_id_is_not_unstated`: same store; gap `no conclusive match: "x" in go; GO:0005739 is the nearest`; `gap_findings(...) == []`.
 3. `test_gap_with_an_id_no_tool_returned_still_fails`: same store; gap `the term is GO:0005740`; one finding whose problems name `value 0005740 is not stated`.
-4. `test_gap_id_match_ignores_case`: same store; gap `term:go:0005739 fits`... skip if `_GAP_ONTOLOGY_ID` needs an upper first letter; instead test `GO:0005739` in the gap against a store whose evidence text writes `go:0005739` lower case — expect `[]`.
