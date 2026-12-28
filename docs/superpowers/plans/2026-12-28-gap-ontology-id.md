@@ -25,9 +25,7 @@ def _without_stated_ids(gap: str, hay: str) -> str:
     ``hay`` writes exactly, case ignored: their digits are not values. An id that ``hay``
     does not write stays, so its digits still count as unstated (spec round 3 section 7)."""
     known = {m.group(1).lower() for m in _GAP_ONTOLOGY_ID.finditer(hay)}
-    return _GAP_ONTOLOGY_ID.sub(
-        lambda m: " " if m.group(1).lower() in known else m.group(0), gap
-    )
+    return _GAP_ONTOLOGY_ID.sub(lambda m: " " if m.group(1).lower() in known else m.group(0), gap)
 ```
 
 In `gap_findings`, replace
