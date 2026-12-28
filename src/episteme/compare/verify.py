@@ -1,7 +1,8 @@
 """Verify run for one contestant, with no tools (spec section 3).
 
 One row per set entry, written after every item. A rerun keeps the rows with status ``ok``
-and asks again for missing and error rows only.
+and asks again for missing and error rows only. A results file of another contestant or model
+is refused; old ok rows of entries outside the run stay in the file but not in the summary.
 """
 
 from __future__ import annotations
@@ -77,13 +78,22 @@ def run_verify(
     out = Path(out)
     entries = entries if limit is None else entries[:limit]
     path = out / "results.json"
-    done: dict[str, dict] = {}
-    if path.exists():
-        for r in json.loads(path.read_text(encoding="utf-8")).get("rows", []):
-            if r.get("status") == "ok":
-                done[r["id"]] = r
-    rows: dict[str, dict] = dict(done)
     contestant = client.contestant
+    done: dict[str, dict] = {}
+    old_ok: list[dict] = []
+    if path.exists():
+        old = json.loads(path.read_text(encoding="utf-8"))
+        if old.get("contestant") != contestant.name or old.get("model") != contestant.model:
+            raise ValueError(
+                f"{path} belongs to contestant {old.get('contestant')!r} model "
+                f"{old.get('model')!r}, not {contestant.name!r} model {contestant.model!r}"
+            )
+        old_ok = [r for r in old.get("rows", []) if r.get("status") == "ok"]
+        done = {r["id"]: r for r in old_ok}
+    rows: dict[str, dict] = dict(done)
+    current = {e["id"] for e in entries}
+    # Old ok rows of entries outside this run stay in the file, after the current rows.
+    extra = [r for r in old_ok if r["id"] not in current]
     stopped: str | None = None
 
     def snapshot() -> dict:
@@ -94,7 +104,7 @@ def run_verify(
         return {
             "contestant": contestant.name,
             "model": contestant.model,
-            "rows": ordered,
+            "rows": ordered + extra,
             "summary": summary,
         }
 

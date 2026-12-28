@@ -182,3 +182,33 @@ def test_judge_budget_stop_writes_row_and_ends(tmp_path):
     assert c.calls == ["a", "b", "c"]
     rows = _read(tmp_path)
     assert len(rows) == 3 and rows[2]["label"] == "unjudged"
+
+
+def test_run_verify_refuses_other_contestant_file(tmp_path):
+    run_verify(_entries(), FakeClient(_replies()), tmp_path, judge=None, max_tokens=64)
+    before = (tmp_path / "results.json").read_bytes()
+    other = FakeClient(_replies())
+    other.contestant = Contestant("other", "m/y", "api", None, 0.1, 0.2)
+    with pytest.raises(ValueError, match="fake.*m/x.*other.*m/y"):
+        run_verify(_entries(), other, tmp_path, judge=None, max_tokens=64)
+    assert other.calls == []
+    assert (tmp_path / "results.json").read_bytes() == before
+
+
+def test_run_verify_refuses_same_name_other_model(tmp_path):
+    run_verify(_entries(), FakeClient(_replies()), tmp_path, judge=None, max_tokens=64)
+    other = FakeClient(_replies())
+    other.contestant = Contestant("fake", "m/z", "api", None, 0.1, 0.2)
+    with pytest.raises(ValueError, match="m/x.*m/z"):
+        run_verify(_entries(), other, tmp_path, judge=None, max_tokens=64)
+
+
+def test_run_verify_keeps_old_rows_when_entries_shrink(tmp_path):
+    run_verify(_entries(), FakeClient(_replies()), tmp_path, judge=lambda e, t: True, max_tokens=64)
+    c = FakeClient({})
+    summary = run_verify(_entries(), c, tmp_path, judge=lambda e, t: True, max_tokens=64, limit=1)
+    assert c.calls == []
+    data = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
+    assert [r["id"] for r in data["rows"]] == ["a", "b", "c"]
+    assert summary["n"] == 1 and summary["total"]["correct"] == 1
+    assert data["summary"] == summary
