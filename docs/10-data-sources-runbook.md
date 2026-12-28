@@ -3278,6 +3278,16 @@ llama-server.exe -m <gguf> --host 127.0.0.1 --port 8080 -c 8192 -t 4 --jinja --n
 - The server uses about 3 GB of RAM. Stop it when you do not use it. PostgreSQL shares the same 16 GB.
 - The server listens on loopback only. No data leaves the machine.
 
+The round 3 SFT model (`episteme-qwen3-4b-r3.Q4_K_M.gguf`, sha256 `233efacecf0c799ff285bc11cf89f3bccc05146a3b442cd980a1bcd3fd4a6b70`, about 2.5 GB) on the laptop:
+
+```bash
+llama-server.exe -m <gguf> --host 127.0.0.1 --port 8080 -c 16384 -np 1 -t 4 -fa on --cache-ram 0 --jinja --no-webui --alias qwen3-4b-r3
+```
+
+- `-c 16384` with f16 KV is the same context as the evaluation pod.
+- `-np 1` sets one slot, and `--cache-ram 0` turns off the prompt cache. With the `b12402` defaults (4 slots, a prompt cache of up to 8 GB), the server used 6.4 GB, and only 0.4 GB of RAM stayed free. With these flags it uses about 4.2 GB.
+- Set `EPISTEME_HARNESS_MODEL=qwen3-4b-r3` and `EPISTEME_HARNESS_DISABLE_THINKING=1`.
+
 #### 5.23.2 Settings
 
 All keys are read in `src/episteme/config.py`. Values are in `.env` or in the environment. The table shows the defaults.
@@ -3477,7 +3487,12 @@ uv run python -m episteme.sft assemble-r3 --out D:/episteme/sft_r3/round \
 1. Write `D:/episteme/sft_r3/card-4b.json` from the round 2 card with `round` "r3", `data_repo` "episteme-sft-r3-data" and `scores` `{}`. Create the private dataset `episteme-sft-r3-data` and check that it is private before the upload (`hf upload` creates a missing repository public; on 2026-12-28 it did so for about 1 minute). Then upload the round folder and the card (as in round 2 step 10, without `requests.jsonl`).
 2. Train on one A100 pod with the round 2 chain (round 2 step 11): merge the final round 1 CPT adapter into `init_model`, then `sft --config train/configs/r3-qwen3-4b-sft.json` (timeout 6 h), then `export --sft-run train/configs/r3-qwen3-4b-sft.json --card data/sft_r3/card-4b.json` (timeout 2 h). The pod stops itself at the end. A lost pod: start a new one and run again with `--resume`.
 3. Evaluate the Q4_K_M of `episteme-qwen3-4b-r3` only, as in the round 3 Phase 1 re-verify (A40 pod, llama.cpp `b12402`, `HF_UI_VERSION=b12402`): `verify --repeat --set tests/reference/data/qa_verification_r2.json --judge`, then MedQA, MedMCQA and PubMedQA with the round 2 files. Apply the keep rule of spec section 3.
-4. Measure the laptop speed with llama.cpp CPU and the same Q4_K_M file, when the database is idle.
+4. Measure the laptop speed with llama.cpp CPU and the same Q4_K_M file, when the database is idle. Use the laptop server command of section 5.23.1 and `EPISTEME_HARNESS_REQUEST_TIMEOUT_S=1800`. Run `verify --set tests/reference/data/qa_verification_r2.json --judge` once (no `--repeat`). `verify` has no resume: after a stop, run only the questions that have no row (a subset set file is valid) into a new output folder, then merge the rows.
+
+Results (2026-12-28):
+
+- Step 5 (A40): element_ok 33/36, no_answer_ok 21/22, model_only_ok 11/14, invented 0 (both passes the same). MCQ accuracy %: MedQA 56.6, MedMCQA 53.5, PubMedQA 30.8 (base 34.0). Keep rules 1 to 4 pass. Rule 5 fails on PubMedQA by 0.2 points. The owner kept `episteme-qwen3-4b-r3` as the target GGUF and recorded this miss as an exception.
+- Step 6 (laptop, i7-10510U, 4 cores, 16 GB). `llama-bench -t 4`: pp512 25.9, pp4096 18.7 and tg128 7.9 tokens/s. On the verify set, one pass with no errors and no limits: time per question was mean 234 s, median 210 s, p90 317 s and max 511 s (A40: mean 6 s). Scores (the `tune` rows are not counted): element_ok 31/36, no_answer_ok 20/22, model_only_ok 10/14, invented 1. The invented value is the checker fault of spec section 7, not a real invented value. With the fix, db-14 gave invented 0 and element_ok true, so the laptop scores are element_ok 32/36 and invented 0. The laptop and the A40 differ on 10 rows. CPU and GPU arithmetic differ slightly, so the model sometimes searches another way. 6 of the 7 laptop-only fails are honest `no_supported_answer` rows.
 
 Statuses: `answered`, `no_supported_answer`, `limit` (a run limit ended the run; no answer is invented) and `error` (an exception; the gate fails on it).
 
@@ -3556,3 +3571,4 @@ Upstream cadence per source is in `docs/12-source-inventory.md`. Suggested rhyth
 | v16 | 2026-12-02 | Accepted service level up to 120 s (owner decision): section 5.21.7 gate p90 under 60 s and maximum under 120 s, new `gate` keys; section 5.21.10 defaults 110000 ms and 120 s, the sync applies the budget (no migration) |
 | v17 | 2026-12-02 | Section 5.23: question-answering harness (llama.cpp and Qwen3-4B install with checksums, server command, settings, `build-facts`, `verify`, `verify --repeat`, `results.json` and `sheet.md`, `ask` and its HMAC rule); section 1.2 keys |
 | v18 | 2026-12-21 | Section 6.6: SFT round 2 (terms, `find_terms`, verify set r2, owner gates, pilot, capture, SFT from the round 1 CPT merge, evaluation, `compare --rule r2`); section 2.3 table row for 0024; section 5.20.1 step 3 counts `30 limits` |
+| v19 | 2026-12-28 | Section 5.23.1: laptop server command for the round 3 SFT GGUF (`-np 1 -fa on --cache-ram 0`); section 5.23.4 round 3 steps 5 and 6: results and the laptop run without resume |

@@ -58,3 +58,25 @@ Step 2 result (2026-12-28): train 12,061, validation 634, test 609 records; 2,70
 2. **Training (step 4): the 4B only.** Same recipe as the round 2 4B (`train/configs/r3-qwen3-4b-sft.json`: the round 2 hyperparameters, `init_model` the merged round 1 CPT model, new data files, Hub repository `episteme-qwen3-4b-r3`, private). SFT starts from the round 1 CPT model again, not from the round 2 SFT model: most round 3 records are round 2 records, so a second pass would train on them twice. One A100 pod; the chain is merge, SFT, export (GGUF Q4_K_M), then the pod stops itself. Data: private Hub dataset `episteme-sft-r3-data` (the round folder and the card, without `requests.jsonl`). Cost forecast about USD 10 to 11.5.
 3. **Evaluation (step 5).** The round 3 Q4_K_M only, served as in Phase 1 (A40 pod, llama.cpp `b12402`): `verify --repeat --judge` on the round 2 verify set, and MedQA, MedMCQA and PubMedQA with the same files, `n` and `limit` as round 2. The keep rule is section 3 (absolute targets; the MCQ guard compares with the stored round 2 base results).
 4. **Laptop efficiency (step 6).** llama.cpp CPU on the laptop with the Q4_K_M file: tokens per second and time per question on the verify set, when the database is idle.
+
+Results (2026-12-28):
+
+- Step 5 (A40, two passes, the same scores): element_ok 33/36, no_answer_ok 21/22, model_only_ok 11/14, invented 0. MCQ accuracy %: MedQA 56.6, MedMCQA 53.5, PubMedQA 30.8.
+- Keep rule: rules 1 to 4 pass. Rule 5 fails on PubMedQA by 0.2 points (3.2 points below base 34.0; the limit is 3.0). Owner decision: keep `episteme-qwen3-4b-r3` as the target GGUF, with the PubMedQA miss recorded as an exception.
+- Step 6 (laptop, i7-10510U, 4 cores, 16 GB, llama.cpp `b12402` CPU, `-c 16384 -np 1 -fa on --cache-ram 0`): generation 7.9 tokens/s, prompt 18.7 to 25.9 tokens/s. Time per question: mean 234 s, median 210 s, max 511 s; 91 questions took 5.9 h. Scores (one pass): element_ok 31/36, no_answer_ok 20/22, model_only_ok 10/14, invented 1 (the checker fault of section 7). CPU and GPU arithmetic differ slightly, so on some rows the model searches another way. 6 of the 7 laptop-only fails are honest no-answers.
+
+## 7. Step 6 finding: an ontology id in a gap counts as unstated (2026-12-28)
+
+On the laptop run, question db-14 counted `invented` 1. The model wrote `term:GO:0005739` in a gap; `find_terms("mitochondrion")` had returned that id as a conclusive match. The value was not invented.
+
+Cause: `answer.gap_findings` scans the whole gap with `answer._unstated`. The scanner of `harness/check.py` reads `0005739` after `GO:` as kind `int` in the gap, but `check._stated` reads the same digits in the tool text only as kind `pmid` (`_LOOSE_INT` refuses a digit run after `:`). The keys differ, so the value is "not stated". The statement check does not have this fault: `_written_ids` takes the written ids out of the text before the value scan.
+
+Fix (in `answer.py` only; `check.py` is shared with other checks and stays as it is):
+
+1. Before the value scan of a gap, take out every ontology id (`PREFIX:digits`, also written as `term:PREFIX:digits`) that the gap hay (question, tool notes, evidence of the store) writes exactly, case ignored. Its digits are not a value.
+2. An ontology id that the hay does not write stays in the text, so its digits still count as unstated (an invented id is still caught).
+3. No change to statements, background, scoring or `check.py`.
+
+After the laptop run ends: the rows that this fault counted as `invented` are run again on the laptop with the fixed harness, and the report gives both counts.
+
+Result (2026-12-28): only db-14 had this fault. Before the fix, db-14 gave invented 1 and `no_supported_answer`. After the fix, it gave invented 0, `answered` and element_ok true (specific term). With the fixed row, the laptop scores are element_ok 32/36 and invented 0.

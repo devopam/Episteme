@@ -389,3 +389,34 @@ def test_model_only_row_scores_a_made_up_id_but_not_a_held_id():
         res.final.background_removed = final.background_removed
         row = score_question(_entry("model_only"), res, judge=JUDGE_OK)
         assert row["invented"] == expected
+
+
+# -- gap ontology ids: a returned id is not an unstated value ----------------------------
+def test_gap_with_a_returned_term_id_is_not_unstated():
+    store = _store(_term("GO:0005739", "mitochondrion", "GO"))
+    a = _answer("x", [], gaps=[
+        'close matches: the exact match returned for "mitochondrion" is term:GO:0005739, '
+        "but no term id was given",
+    ])  # fmt: skip
+    assert gap_findings(a, store, "q") == []
+    assert finalize(a, store, "q", 0.5).gaps_removed == []
+
+
+def test_gap_with_a_bare_returned_term_id_is_not_unstated():
+    store = _store(_term("GO:0005739", "mitochondrion", "GO"))
+    a = _answer("x", [], gaps=['no conclusive match: "x" in go; GO:0005739 is the nearest'])
+    assert gap_findings(a, store, "q") == []
+
+
+def test_gap_with_a_returned_term_id_in_other_case_is_not_unstated():
+    store = _store(_term("GO:0005739", "mitochondrion", "GO"))
+    a = _answer("x", [], gaps=["the nearest match is go:0005739, not conclusive"])
+    assert gap_findings(a, store, "q") == []
+
+
+def test_gap_with_an_id_no_tool_returned_still_fails():
+    store = _store(_term("GO:0005739", "mitochondrion", "GO"))
+    a = _answer("x", [], gaps=["the term is GO:0005740"])
+    findings = gap_findings(a, store, "q")
+    assert len(findings) == 1
+    assert any("value 0005740 is not stated" in p for p in findings[0].problems)

@@ -206,6 +206,10 @@ _VALUE_CODE = re.compile(
 )
 # An ontology id written as ``PREFIX:digits`` (HP:0000256, MONDO:0009061, GO:0006606).
 _ONTOLOGY_ID = re.compile(r"(?<![\w:/.#-])[A-Z][A-Za-z]{1,9}:\d{3,}(?!\w)")
+# An ontology id in a gap, also written as ``term:<id>``; group 1 is the bare id.
+_GAP_ONTOLOGY_ID = re.compile(
+    r"(?<![\w:/.#-])(?:term:)?([A-Z][A-Za-z]{1,9}:\d{3,})(?!\w)", re.IGNORECASE
+)
 # An ATC code (A10BA02).
 _ATC = re.compile(r"(?<![\w.])[A-Z]\d{2}[A-Z]{2}\d{2}(?!\w)")
 # A code-system word: a code that follows it within a few words is a code, not a number.
@@ -691,6 +695,14 @@ def _gap_hay(store: EvidenceStore, question: str) -> str:
     return "\n".join([_hay(evidence, question), *(note for _, note in store.notes())])
 
 
+def _without_stated_ids(gap: str, hay: str) -> str:
+    """``gap`` without the ontology ids (``GO:0005739``, also as ``term:GO:0005739``) that
+    ``hay`` writes exactly, case ignored: their digits are not values. An id that ``hay``
+    does not write stays, so its digits still count as unstated (spec round 3 section 7)."""
+    known = {m.group(1).lower() for m in _GAP_ONTOLOGY_ID.finditer(hay)}
+    return _GAP_ONTOLOGY_ID.sub(lambda m: " " if m.group(1).lower() in known else m.group(0), gap)
+
+
 def gap_findings(answer: Answer, store: EvidenceStore, question: str) -> list[StatementFinding]:
     """The gaps of ``answer`` (1-based) with checker text (a format problem, listed first;
     only the text left after ``strip_checker_text`` is scanned) or with a number, date or id
@@ -701,7 +713,8 @@ def gap_findings(answer: Answer, store: EvidenceStore, question: str) -> list[St
     out: list[StatementFinding] = []
     for i, gap in enumerate(answer.gaps, start=1):
         checker = has_checker_text(gap)
-        values = _unstated(strip_checker_text(gap) if checker else gap, hay)
+        scan = strip_checker_text(gap) if checker else gap
+        values = _unstated(_without_stated_ids(scan, hay), hay)
         problems = [CHECKER_TEXT_IN_GAP] if checker else []
         problems += [
             f"value {v} is not stated by the tool results or the question; "
