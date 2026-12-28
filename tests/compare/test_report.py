@@ -60,3 +60,41 @@ def test_render_report_tables(tmp_path):
 def test_render_report_without_logprob_has_no_column(tmp_path):
     _write(tmp_path, "ours-r3", [_row("db-01", "db_only", "correct", ["HP:0000252"])])
     assert "Log-prob" not in render_report(tmp_path, set_entries=SET)
+
+
+def test_report_lists_unclear_rows_for_a_check_by_hand(tmp_path):
+    long_text = "I do not know | maybe HP:0000252\nor not " + "x" * 200
+    rows = [
+        _row("db-01", "db_only", "unclear", ["HP:0000252"]) | {"text": long_text},
+        _row("t-1", "db_only", "unclear", ["HP:0000118"], tune=True) | {"text": "tune"},
+        _row("db-02", "db_only", "wrong"),
+    ]
+    _write(tmp_path, "haiku-5.5", rows)
+    text = render_report(tmp_path, set_entries=SET)
+    assert "Unclear rows" in text
+    line = next(ln for ln in text.splitlines() if ln.startswith("| haiku-5.5 | db-01 |"))
+    assert "HP:0000252" in line and "\\|" in line and "x" * 200 not in line
+    assert line.count("x") <= 120
+    assert "| haiku-5.5 | t-1 |" not in text
+
+
+def test_report_shows_stopped_runs(tmp_path):
+    d = tmp_path / "haiku-5.5" / "verify"
+    d.mkdir(parents=True)
+    (d / "results.json").write_text(
+        json.dumps({"rows": [], "summary": {"stopped": "budget"}}), encoding="utf-8"
+    )
+    m = tmp_path / "haiku-5.5" / "mcq"
+    m.mkdir()
+    (m / "medqa.json").write_text(
+        json.dumps(
+            {"accuracy_percent": 50.0, "no_answer": 0, "errors": 5, "n": 2, "stopped": "errors"}
+        )
+    )
+    (m / "pubmedqa.json").write_text(
+        json.dumps({"accuracy_percent": 50.0, "no_answer": 0, "errors": 0, "n": 2, "stopped": None})
+    )
+    text = render_report(tmp_path, set_entries=SET)
+    assert "haiku-5.5 verify: stopped (budget)" in text
+    assert "haiku-5.5 mcq medqa: stopped (errors)" in text
+    assert "pubmedqa: stopped" not in text

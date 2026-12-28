@@ -55,6 +55,55 @@ def _extra_ids(rows: list[dict], by_id: dict[str, dict]) -> int:
     return count
 
 
+_UNCLEAR_CHARS = 120
+
+
+def _cell(text: str) -> str:
+    """One markdown table cell: no line break, no bare ``|``."""
+    return " ".join(text.split()).replace("|", "\\|")
+
+
+def _unclear_section(root: Path, names: list[str]) -> list[str]:
+    """The unclear rows (an id and an abstain phrase) of the counted rows, for a check by hand
+    (spec section 4)."""
+    found: list[str] = []
+    for name in names:
+        data = _load(root / name / "verify" / "results.json")
+        for r in (data or {}).get("rows", []):
+            if r.get("label") == "unclear" and not r.get("tune"):
+                ids = ", ".join(r.get("ids") or [])
+                text = _cell((r.get("text") or "")[:_UNCLEAR_CHARS])
+                found.append(f"| {name} | {r['id']} | {ids} | {text} |")
+    if not found:
+        return []
+    return [
+        "Unclear rows (check by hand; the text is cut at 120 characters):",
+        "",
+        "| Contestant | Id | Stated ids | Text |",
+        "|---|---|---|---|",
+        *found,
+        "",
+    ]
+
+
+def _stopped_section(root: Path, names: list[str]) -> list[str]:
+    """One line per verify or MCQ file whose run stopped (budget, errors or auth)."""
+    found: list[str] = []
+    for name in names:
+        data = _load(root / name / "verify" / "results.json")
+        stopped = ((data or {}).get("summary") or {}).get("stopped")
+        if stopped:
+            found.append(f"- {name} verify: stopped ({stopped})")
+        for bench in BENCHMARKS:
+            data = _load(root / name / "mcq" / f"{bench}.json")
+            stopped = (data or {}).get("stopped")
+            if stopped:
+                found.append(f"- {name} mcq {bench}: stopped ({stopped})")
+    if not found:
+        return []
+    return ["## Stopped runs", "", *found, ""]
+
+
 def _verify_section(root: Path, names: list[str], set_entries: list[dict] | None) -> list[str]:
     by_id = {e["id"]: e for e in set_entries or []}
     head = (
@@ -150,7 +199,9 @@ def render_report(
         names.insert(0, OURS)
     lines = ["# Comparison with contemporary models", ""]
     lines += _verify_section(root, names, set_entries)
+    lines += _unclear_section(root, names)
     lines += _mcq_section(root, names, logprob_dir)
+    lines += _stopped_section(root, names)
     lines += ["## Notes", "", JUDGE_NOTE, ""]
     by = spend_by_contestant(root / "spend.jsonl")
     lines += [f"Total spend: {sum(by.values()):.4f} USD (judge calls included).", ""]

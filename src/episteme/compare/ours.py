@@ -17,7 +17,9 @@ def _final_text(trace_path: str) -> str:
     final = next((e for e in data["events"] if e.get("kind") == "final"), None)
     if final is None:
         raise ValueError("trace has no final event")
-    text = final.get("text") or ""
+    text = final.get("text")
+    if not isinstance(text, str):
+        raise ValueError("final event has no text")
     if final.get("status") == "no_supported_answer" and not text.startswith(_NO_ANSWER_LINE):
         text = f"{_NO_ANSWER_LINE}\n{text}".rstrip()
     return text

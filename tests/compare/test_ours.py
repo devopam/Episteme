@@ -70,3 +70,12 @@ def test_no_final_event_is_error_row(tmp_path):
     rows = [{"id": "a", "kind": "db_only", "tune": False, "trace": str(p)}]
     entries = [{"id": "a", "kind": "db_only", "expected_elements": ["HP:0000252"], "tune": False}]
     assert rescore_ours(_write(tmp_path, rows), entries)["rows"][0]["status"] == "error"
+
+
+def test_final_event_without_text_is_error_row(tmp_path):
+    final = {"kind": "final", "status": "answered", "statements": []}
+    rows = [{"id": "a", "kind": "db_only", "tune": False, "trace": _trace(tmp_path, "a", final)}]
+    entries = [{"id": "a", "kind": "db_only", "expected_elements": ["HP:0000252"], "tune": False}]
+    row = rescore_ours(_write(tmp_path, rows), entries)["rows"][0]
+    assert row["status"] == "error" and row["label"] is None
+    assert "text" in row["error"]
