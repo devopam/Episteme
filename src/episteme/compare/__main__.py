@@ -1,0 +1,260 @@
+"""Command line of the comparison with contemporary models.
+
+``python -m episteme.compare <command> --root DIR`` where DIR is the comparison root:
+``DIR/<contestant>/verify/results.json``, ``DIR/<contestant>/mcq/<benchmark>.json``,
+``DIR/spend.jsonl`` (one ledger, cap ``compare_budget_usd``) and ``DIR/comparison.md``.
+
+Commands: ``models`` (list the API model ids and prices, no key, no cost), ``verify``,
+``mcq``, ``ours`` (re-score the traces of our own run), ``report`` and ``spent``.
+Exit codes: 0 done; 1 ``models`` found a missing id; 2 budget stop; 3 input error (one
+line on stderr that names no secret).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, TextIO
+
+from episteme import config
+from episteme.compare.client import BudgetStop, Ledger, client_for, load_contestants
+from episteme.compare.mcq import run_mcq_letter
+from episteme.compare.ours import CONTESTANT as OURS
+from episteme.compare.ours import rescore_ours
+from episteme.compare.report import render_report, spend_by_contestant
+from episteme.compare.verify import run_verify, write_results
+from episteme.harness.qa.build_facts import load_set
+from episteme.harness.qa.judge import judge_answer
+from episteme.train.mcq import load_items
+
+_JUDGE_PROMPT_TOKENS = 1500
+
+
+def _session() -> Any:
+    """HTTP session for ``models``; ``requests`` is imported here (CI has none)."""
+    import requests
+
+    return requests.Session()
+
+
+def _teacher(settings: Any) -> Any:
+    from episteme.sft.teacher import Teacher
+
+    return Teacher.from_settings(settings)
+
+
+def make_judge(
+    settings: Any,
+    ledger: Ledger,
+    *,
+    teacher_factory: Callable[[Any], Any] = _teacher,
+    judge_fn: Callable[..., dict] = judge_answer,
+) -> Callable[[dict, str], bool | None]:
+    """The real judge: the teacher is built at the first judged row; each call is checked
+    against and booked in the ledger as contestant ``judge``."""
+    price = settings.teacher_usd_per_m_tokens
+    estimate = (settings.judge_max_tokens + _JUDGE_PROMPT_TOKENS) * price / 1e6
+    state: dict[str, Any] = {}
+
+    def judge(entry: dict, text: str) -> bool | None:
+        ledger.check(estimate)
+        if "teacher" not in state:
+            state["teacher"] = teacher_factory(settings)
+        teacher = state["teacher"]
+        before = teacher.used_tokens
+        try:
+            result = judge_fn(
+                entry,
+                text,
+                teacher,
+                max_tokens=settings.judge_max_tokens,
+                temperature=settings.judge_temperature,
+            )
+        finally:
+            spent = (teacher.used_tokens - before) * price / 1e6
+            if spent > 0:
+                ledger.add("judge", entry["id"], spent)
+        return result["ok"]
+
+    return judge
+
+
+def _contestant(name: str) -> Any:
+    table = load_contestants()
+    if name not in table:
+        raise ValueError(f"unknown contestant {name!r}; one of {sorted(table)}")
+    return table[name]
+
+
+def _ledger(root: Path, settings: Any) -> Ledger:
+    return Ledger(root / "spend.jsonl", settings.compare_budget_usd)
+
+
+def _cmd_verify(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
+    root = Path(args.root)
+    contestant = _contestant(args.contestant)
+    entries = load_set(args.set)
+    ledger = _ledger(root, settings)
+    client = client_for(contestant, settings, ledger)
+    judge = None if args.no_judge else make_judge(settings, ledger)
+    summary = run_verify(
+        entries,
+        client,
+        root / contestant.name / "verify",
+        judge=judge,
+        max_tokens=settings.compare_max_tokens,
+        limit=args.limit,
+    )
+    print(f"verify {contestant.name}: {summary}", file=out)
+    return 2 if summary.get("stopped") == "budget" else 0
+
+
+def _cmd_mcq(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
+    root = Path(args.root)
+    contestant = _contestant(args.contestant)
+    kwargs = {"cop_base": args.cop_base} if args.benchmark == "medmcqa" else {}
+    items = load_items(args.benchmark, Path(args.data), **kwargs)
+    client = client_for(contestant, settings, _ledger(root, settings))
+    payload = run_mcq_letter(
+        args.benchmark,
+        items,
+        client,
+        root / contestant.name / "mcq",
+        max_tokens=settings.compare_max_tokens,
+        limit=args.limit,
+    )
+    print(
+        f"mcq {contestant.name} {args.benchmark}: n={payload['n']}"
+        f" accuracy={payload['accuracy_percent']}% no_answer={payload['no_answer']}",
+        file=out,
+    )
+    return 2 if payload.get("stopped") == "budget" else 0
+
+
+def _cmd_ours(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
+    payload = rescore_ours(Path(args.results), load_set(args.set))
+    dest = Path(args.root) / OURS / "verify"
+    write_results(dest, payload)
+    print(f"ours: wrote {dest / 'results.json'}: {payload['summary']}", file=out)
+    return 0
+
+
+def _cmd_report(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
+    root = Path(args.root)
+    text = render_report(
+        root,
+        set_entries=load_set(args.set),
+        logprob_dir=Path(args.logprob_dir) if args.logprob_dir else None,
+    )
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "comparison.md").write_text(text, encoding="utf-8")
+    print(f"report: wrote {root / 'comparison.md'}", file=out)
+    return 0
+
+
+def _cmd_spent(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
+    by = spend_by_contestant(Path(args.root) / "spend.jsonl")
+    print(f"total: {sum(by.values()):.6f} USD (cap {settings.compare_budget_usd} USD)", file=out)
+    for name in sorted(by):
+        print(f"  {name}: {by[name]:.6f} USD", file=out)
+    return 0
+
+
+def _per_million(value: Any) -> str:
+    try:
+        return f"{float(value) * 1e6:g}"
+    except (TypeError, ValueError):
+        return "?"
+
+
+def _cmd_models(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
+    table = load_contestants()
+    names = (
+        [n for n, c in table.items() if c.endpoint == "api"]
+        if args.contestant == "all"
+        else [args.contestant]
+    )
+    api = [_contestant(n) for n in names]
+    api = [c for c in api if c.endpoint == "api"]
+    if not settings.compare_base_url:
+        raise ValueError("COMPARE_BASE_URL is not set (scripts/data/_lib/sources.env)")
+    resp = _session().get(settings.compare_base_url.rstrip("/") + "/models", timeout=60)
+    resp.raise_for_status()
+    listed = {m.get("id"): m for m in resp.json().get("data", []) if isinstance(m, dict)}
+    missing = 0
+    for c in api:
+        m = listed.get(c.model)
+        if m is None:
+            missing += 1
+            print(f"{c.name}: missing ({c.model})", file=out)
+            continue
+        p = m.get("pricing") or {}
+        print(
+            f"{c.name}: found ({c.model}) listed USD per million tokens:"
+            f" in {_per_million(p.get('prompt'))}, out {_per_million(p.get('completion'))};"
+            f" file: in {c.usd_in_per_m:g}, out {c.usd_out_per_m:g}",
+            file=out,
+        )
+    return 1 if missing else 0
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m episteme.compare")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("models", help="check the API model ids and prices (no key, no cost)")
+    p.add_argument("--contestant", default="all")
+    p = sub.add_parser("verify", help="run the verify set for one contestant")
+    p.add_argument("--contestant", required=True)
+    p.add_argument("--set", required=True)
+    p.add_argument("--root", required=True)
+    p.add_argument("--limit", type=int)
+    p.add_argument("--no-judge", action="store_true")
+    p = sub.add_parser("mcq", help="run one MCQ benchmark by the letter method")
+    p.add_argument("--contestant", required=True)
+    p.add_argument("--benchmark", required=True, choices=["medqa", "medmcqa", "pubmedqa"])
+    p.add_argument("--data", required=True)
+    p.add_argument("--root", required=True)
+    p.add_argument("--limit", type=int)
+    p.add_argument("--cop-base", type=int, default=1, choices=[0, 1])
+    p = sub.add_parser("ours", help="re-score our own harness results")
+    p.add_argument("--results", required=True)
+    p.add_argument("--set", required=True)
+    p.add_argument("--root", required=True)
+    p = sub.add_parser("report", help="write comparison.md")
+    p.add_argument("--root", required=True)
+    p.add_argument("--set", required=True)
+    p.add_argument("--logprob-dir")
+    p = sub.add_parser("spent", help="print the ledger total")
+    p.add_argument("--root", required=True)
+    return parser
+
+
+_COMMANDS = {
+    "models": _cmd_models,
+    "verify": _cmd_verify,
+    "mcq": _cmd_mcq,
+    "ours": _cmd_ours,
+    "report": _cmd_report,
+    "spent": _cmd_spent,
+}
+
+
+def main(
+    argv: list[str] | None = None, out: TextIO | None = None, err: TextIO | None = None
+) -> int:
+    out, err = out or sys.stdout, err or sys.stderr
+    args = _parser().parse_args(argv)
+    try:
+        return _COMMANDS[args.cmd](args, config.get_settings(), out)
+    except BudgetStop:
+        print("compare: budget stop (USD cap reached)", file=err)
+        return 2
+    except (ValueError, OSError, KeyError, RuntimeError) as exc:
+        print(f"compare: {type(exc).__name__}: {exc}"[:300], file=err)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

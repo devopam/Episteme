@@ -1,0 +1,157 @@
+"""Comparison report: markdown tables from the per-contestant result files.
+
+Folder layout under the comparison root: ``<contestant>/verify/results.json``,
+``<contestant>/mcq/<benchmark>.json`` and one ledger ``spend.jsonl``.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from episteme.compare.score import LABELS, stated_ids
+from episteme.compare.verify import summarize_rows
+
+OURS = "ours-r3"
+LOGPROB_MODEL = "qwen3-4b-r3"
+BENCHMARKS = ("medqa", "medmcqa", "pubmedqa")
+
+JUDGE_NOTE = (
+    "Judge bias: the judge is DeepSeek (the teacher settings). It also judges DeepSeek V4.1 "
+    "Flash on the 26 `model_only` and `no_answer_model` rows. Read that contestant's score on "
+    "these rows with care. All other kinds are scored by a mechanical match, with no judge."
+)
+
+
+def spend_by_contestant(ledger_path: Path) -> dict[str, float]:
+    """USD per contestant name (the judge has its own name) from the ledger file."""
+    out: dict[str, float] = {}
+    path = Path(ledger_path)
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            rec = json.loads(line)
+            out[rec["contestant"]] = out.get(rec["contestant"], 0.0) + float(rec["cost_usd"])
+    return out
+
+
+def _load(path: Path) -> dict | None:
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def _extra_ids(rows: list[dict], by_id: dict[str, dict]) -> int:
+    """Rows labelled correct whose stated ids include an id outside expected + fallback."""
+    count = 0
+    for r in rows:
+        if r.get("label") != "correct" or r["id"] not in by_id:
+            continue
+        e = by_id[r["id"]]
+        allowed = stated_ids(
+            " ".join([*(e.get("expected_elements") or []), *(e.get("fallback_elements") or [])])
+        )
+        if set(r.get("ids") or []) - allowed:
+            count += 1
+    return count
+
+
+def _verify_section(root: Path, names: list[str], set_entries: list[dict] | None) -> list[str]:
+    by_id = {e["id"]: e for e in set_entries or []}
+    head = (
+        "| Contestant | Correct | Wrong (incl. unclear) | Abstain | Unclear | Unjudged | Errors "
+        "| Non-tune rows | Extra ids |"
+    )
+    lines = [
+        "## Verify set (own knowledge only)",
+        "",
+        head,
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    kinds: dict[str, dict[str, str]] = {}
+    for name in names:
+        data = _load(root / name / "verify" / "results.json")
+        if data is None:
+            continue
+        rows = data["rows"]
+        s = summarize_rows(rows)
+        t = s["total"]
+        extra = _extra_ids([r for r in rows if not r.get("tune")], by_id) if set_entries else "n/a"
+        lines.append(
+            f"| {name} | {t['correct']} | {t['wrong'] + t['unclear']} | {t['abstain']} "
+            f"| {t['unclear']} | {t['unjudged']} | {s['errors']} | {s['n']} | {extra} |"
+        )
+        for kind, k in s["by_kind"].items():
+            n = sum(k[label] for label in LABELS)
+            kinds.setdefault(kind, {})[name] = f"{k['correct']}/{n}"
+    shown = [n for n in names if any(n in v for v in kinds.values())]
+    if kinds:
+        lines += ["", "Correct per kind (correct/rows):", ""]
+        lines.append("| Kind | " + " | ".join(shown) + " |")
+        lines.append("|---|" + "---|" * len(shown))
+        for kind in sorted(kinds):
+            lines.append(f"| {kind} | " + " | ".join(kinds[kind].get(n, "-") for n in shown) + " |")
+    lines += [
+        "",
+        "Wrong includes the unclear rows (an answer with an id and an abstain phrase). "
+        "Check the unclear rows by hand. Extra ids: rows labelled correct that also state an id "
+        "outside the expected and fallback ids.",
+        "",
+    ]
+    return lines
+
+
+def _mcq_section(root: Path, names: list[str], logprob_dir: Path | None) -> list[str]:
+    show_lp = logprob_dir is not None
+    head = "| Contestant | Benchmark | Letter-method accuracy % | No answer | Errors | n |"
+    sep = "|---|---|---|---|---|---|"
+    if show_lp:
+        head += " Log-prob accuracy % (round 3, separate method) |"
+        sep += "---|"
+    lines = ["## MCQ (letter method)", "", head, sep]
+    for name in names:
+        for bench in BENCHMARKS:
+            data = _load(root / name / "mcq" / f"{bench}.json")
+            if data is None:
+                continue
+            cells = [
+                name,
+                bench,
+                f"{data['accuracy_percent']}",
+                str(data["no_answer"]),
+                str(data.get("errors", 0)),
+                str(data["n"]),
+            ]
+            if show_lp:
+                lp = ""
+                if name == OURS:
+                    d = _load(Path(logprob_dir) / f"{LOGPROB_MODEL}-{bench}.json")
+                    lp = f"{d['accuracy_percent']}" if d else "-"
+                cells.append(lp)
+            lines.append("| " + " | ".join(cells) + " |")
+    lines.append("")
+    return lines
+
+
+def render_report(
+    root: Path, *, set_entries: list[dict] | None = None, logprob_dir: Path | None = None
+) -> str:
+    root = Path(root)
+    names = (
+        sorted(
+            d.name
+            for d in root.iterdir()
+            if d.is_dir() and ((d / "verify").exists() or (d / "mcq").exists())
+        )
+        if root.exists()
+        else []
+    )
+    if OURS in names:
+        names.remove(OURS)
+        names.insert(0, OURS)
+    lines = ["# Comparison with contemporary models", ""]
+    lines += _verify_section(root, names, set_entries)
+    lines += _mcq_section(root, names, logprob_dir)
+    lines += ["## Notes", "", JUDGE_NOTE, ""]
+    by = spend_by_contestant(root / "spend.jsonl")
+    lines += [f"Total spend: {sum(by.values()):.4f} USD (judge calls included).", ""]
+    return "\n".join(lines)
