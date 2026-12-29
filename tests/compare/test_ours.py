@@ -51,7 +51,7 @@ def test_rescore_ours_reads_final_event(tmp_path):
     ]
     out = rescore_ours(_write(tmp_path, rows), entries)
     assert [r["label"] for r in out["rows"]] == ["correct", "correct", "wrong"]
-    assert out["contestant"] == "ours-r3"
+    assert out["contestant"] == "ours-r3-lookups" and out["model"] == "qwen3-4b-r3"
     assert out["rows"][1]["text"].startswith("No supported answer.")
     assert out["summary"]["total"]["correct"] == 2
     assert out["rows"][0]["provider"] is None and out["rows"][0]["cost_usd"] == 0

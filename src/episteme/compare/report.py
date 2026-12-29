@@ -7,6 +7,7 @@ Folder layout under the comparison root: ``<contestant>/verify/results.json``,
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from episteme.compare.verify import summarize_rows
 
 OURS = "ours-r3"
 LOOKUPS = "ours-r3-lookups"  # same name as episteme.compare.lookups.LOOKUPS
+BASE = "qwen3-4b-base"  # base Qwen3-4B, the 1:1 contestant (spec section 12)
 LOGPROB_MODEL = "qwen3-4b-r3"
 BENCHMARKS = ("medqa", "medmcqa", "pubmedqa")
 
@@ -111,18 +113,25 @@ def _stopped_section(root: Path, names: list[str]) -> list[str]:
     return ["## Stopped runs", "", *found, ""]
 
 
+_VERIFY_HEAD = (
+    "| Contestant | Correct | Wrong (incl. unclear) | Abstain | Unclear | Unjudged | Errors "
+    "| Non-tune rows | Extra ids |"
+)
+_VERIFY_SEP = "|---|---|---|---|---|---|---|---|---|"
+
+
+def _verify_row(name: str, s: dict, rows: list[dict], by_id: dict, has_set: bool) -> str:
+    t = s["total"]
+    extra = _extra_ids([r for r in rows if not r.get("tune")], by_id) if has_set else "n/a"
+    return (
+        f"| {name} | {t['correct']} | {t['wrong'] + t['unclear']} | {t['abstain']} "
+        f"| {t['unclear']} | {t['unjudged']} | {s['errors']} | {s['n']} | {extra} |"
+    )
+
+
 def _verify_section(root: Path, names: list[str], set_entries: list[dict] | None) -> list[str]:
     by_id = {e["id"]: e for e in set_entries or []}
-    head = (
-        "| Contestant | Correct | Wrong (incl. unclear) | Abstain | Unclear | Unjudged | Errors "
-        "| Non-tune rows | Extra ids |"
-    )
-    lines = [
-        "## Verify set (own knowledge only)",
-        "",
-        head,
-        "|---|---|---|---|---|---|---|---|---|",
-    ]
+    lines = ["## Verify set (own knowledge only)", "", _VERIFY_HEAD, _VERIFY_SEP]
     kinds: dict[str, dict[str, str]] = {}
     for name in names:
         data = _load(root / name / "verify" / "results.json")
@@ -130,12 +139,7 @@ def _verify_section(root: Path, names: list[str], set_entries: list[dict] | None
             continue
         rows = data["rows"]
         s = summarize_rows(rows)
-        t = s["total"]
-        extra = _extra_ids([r for r in rows if not r.get("tune")], by_id) if set_entries else "n/a"
-        lines.append(
-            f"| {name} | {t['correct']} | {t['wrong'] + t['unclear']} | {t['abstain']} "
-            f"| {t['unclear']} | {t['unjudged']} | {s['errors']} | {s['n']} | {extra} |"
-        )
+        lines.append(_verify_row(name, s, rows, by_id, bool(set_entries)))
         for kind, k in s["by_kind"].items():
             n = sum(k[label] for label in LABELS)
             kinds.setdefault(kind, {})[name] = f"{k['correct']}/{n}"
@@ -338,6 +342,116 @@ def _lookups_section(root: Path, names: list[str]) -> list[str]:
     ]
 
 
+def mcnemar_exact(b: int, c: int) -> float | None:
+    """Exact two-sided McNemar p of ``b`` wrong-to-right and ``c`` right-to-wrong answers;
+    None when no answer changed."""
+    n = b + c
+    if n == 0:
+        return None
+    tail = sum(math.comb(n, k) for k in range(min(b, c) + 1))
+    return min(1.0, 2 * tail / 2**n)
+
+
+def _paired(
+    root: Path, a: str, b: str, bench: str, ids: set[str] | None
+) -> tuple[list[str], int] | None:
+    """The ids with an ok row on both sides, and the count of unpaired ids. ``ids`` None means
+    every id with an ok row on either side. None when neither side has an ok row."""
+    ra, rb = _ok_rows(root, a, bench), _ok_rows(root, b, bench)
+    if ids is None:
+        ids = set(ra) | set(rb)
+    if not ids or not (set(ra) | set(rb)) & ids:
+        return None
+    both = sorted(i for i in ids if i in ra and i in rb)
+    return both, len(ids) - len(both)
+
+
+def _paired_row(root: Path, bench: str, a: str, b: str, ids: set[str] | None) -> str | None:
+    """One paired row: ``a`` against ``b`` on the ids with an ok row on both sides."""
+    found = _paired(root, a, b, bench, ids)
+    if found is None:
+        return None
+    both, unpaired = found
+    ra, rb = _ok_rows(root, a, bench), _ok_rows(root, b, bench)
+    n = len(both)
+    w2r = sum(_right(ra[i]) and not _right(rb[i]) for i in both)
+    r2w = sum(_right(rb[i]) and not _right(ra[i]) for i in both)
+    p = mcnemar_exact(w2r, r2w)
+    p_cell = "-" if p is None else f"{p:.3g}"
+    return (
+        f"| {bench} | {n} | {unpaired} | {_pct(sum(_right(ra[i]) for i in both), n)} "
+        f"| {_pct(sum(_right(rb[i]) for i in both), n)} | {_diff(ra, rb, both)} "
+        f"| {w2r} | {r2w} | {p_cell} |"
+    )
+
+
+def _verify_rows(root: Path, names: list[str], by_id: dict, has_set: bool) -> list[str]:
+    out: list[str] = []
+    for name in names:
+        data = _load(root / name / "verify" / "results.json")
+        if data is not None:
+            rows = data["rows"]
+            out.append(_verify_row(name, summarize_rows(rows), rows, by_id, has_set))
+    return out
+
+
+def _like_for_like_section(root: Path, set_entries: list[dict] | None = None) -> list[str]:
+    """Two tests of our model against base Qwen3-4B (spec section 12). Each part shows only
+    what is present. Absent when the base contestant has no result file."""
+    if not (root / BASE / "verify").exists() and not (root / BASE / "mcq").exists():
+        return []
+    by_id = {e["id"]: e for e in set_entries or []}
+    has_set = bool(set_entries)
+    mcq_head = [
+        "| Benchmark | n paired | Unpaired | Accuracy % {a} | Accuracy % {b} "
+        "| Difference (points) | Wrong to right | Right to wrong | McNemar p (exact, two-sided) |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    tests: list[str] = []
+    for title, ours, label, sampled in (
+        ("Test 1: Base Qwen3-4B against our model without lookups", OURS, "ours-r3", False),
+        ("Test 2: Base Qwen3-4B against our model with lookups", LOOKUPS, "with lookups", True),
+    ):
+        verify = _verify_rows(root, [ours, BASE], by_id, has_set)
+        mcq: list[str] = []
+        for bench in BENCHMARKS:
+            ids = None
+            if sampled:
+                sample = _load(root / "lookup-sample" / f"{bench}.json")
+                ids = set((sample or {}).get("ids") or _ok_rows(root, ours, bench))
+            row = _paired_row(root, bench, ours, BASE, ids)
+            if row:
+                mcq.append(row)
+        if not any(r.startswith(f"| {ours} |") for r in verify) and not mcq:
+            continue
+        tests += [f"### {title}", ""]
+        if verify:
+            tests += ["Verify set (no tools for the base model):", "", _VERIFY_HEAD, _VERIFY_SEP]
+            tests += [*verify, ""]
+        if mcq:
+            head = [h.format(a=label, b=BASE) for h in mcq_head]
+            note = (
+                "MCQ on the sample ids of the lookup run, paired:"
+                if sampled
+                else "MCQ on all ids of each set, paired:"
+            )
+            tests += [note, "", *head, *mcq, ""]
+    if not tests:
+        return []
+    return [
+        "## Like for like: our model against base Qwen3-4B",
+        "",
+        "Base model: `Qwen/Qwen3-4B` (revision `1cfa9a72`), GGUF `Qwen3-4B-Q4_K_M.gguf`. Our "
+        "model is this base with our training. Same quantization, same items, same method: "
+        "only our training (and the lookups in test 2) differ. Only ok rows count in the "
+        "paired rows. A row with no answer counts as wrong. An id with no ok row on one side "
+        "is left out of both and counted as unpaired. The McNemar test uses only the items where "
+        "the two answers differ. A p below 0.05 means the difference is unlikely to be chance.",
+        "",
+        *tests,
+    ]
+
+
 def render_report(
     root: Path, *, set_entries: list[dict] | None = None, logprob_dir: Path | None = None
 ) -> str:
@@ -351,16 +465,18 @@ def render_report(
         if root.exists()
         else []
     )
-    if OURS in names:
-        names.remove(OURS)
-        names.insert(0, OURS)
+    # Order: ours, ours with lookups, the base model, then the others sorted.
+    first = [n for n in (OURS, LOOKUPS, BASE) if n in names]
+    names = first + [n for n in names if n not in first]
     lines = ["# Comparison with contemporary models", ""]
-    # The headline tables are model-only and cover whole sets: the lookup contestant (a sample
-    # with lookups) has its own section and the stopped-runs list only.
-    headline = [n for n in names if n != LOOKUPS]
-    lines += _verify_section(root, headline, set_entries)
-    lines += _unclear_section(root, headline)
-    lines += _mcq_section(root, headline, logprob_dir)
+    lines += _like_for_like_section(root, set_entries)
+    lines += ["## Contemporary models", ""]
+    # The verify table covers a whole set for every contestant. The MCQ table leaves out the
+    # lookup contestant: it ran a sample, and has its own section.
+    mcq_names = [n for n in names if n != LOOKUPS]
+    lines += _verify_section(root, names, set_entries)
+    lines += _unclear_section(root, names)
+    lines += _mcq_section(root, mcq_names, logprob_dir)
     lines += _lookups_section(root, names)
     lines += _stopped_section(root, names)
     lines += ["## Notes", "", JUDGE_NOTE, ""]

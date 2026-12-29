@@ -233,3 +233,143 @@ def test_report_headline_mcq_table_leaves_out_the_lookup_contestant(tmp_path):
     assert "| ours-r3-lookups |" not in head
     assert "| ours-r3 | medqa |" in head
     assert "Not yet ok" in rest
+
+
+# -- like for like: our model against base Qwen3-4B -----------------------------------
+
+LFL = "## Like for like: our model against base Qwen3-4B"
+T1 = "### Test 1: Base Qwen3-4B against our model without lookups"
+T2 = "### Test 2: Base Qwen3-4B against our model with lookups"
+
+
+def _lfl(text):
+    return text.split(LFL)[1].split("## Contemporary")[0]
+
+
+def _lfl_verify(root):
+    _write(
+        root, "ours-r3", [_row("db-01", "db_only", "correct"), _row("db-02", "db_only", "wrong")]
+    )
+    _write(
+        root,
+        "ours-r3-lookups",
+        [_row("db-01", "db_only", "correct"), _row("db-02", "db_only", "correct")],
+    )
+    _write(
+        root,
+        "qwen3-4b-base",
+        [_row("db-01", "db_only", "correct"), _row("db-02", "db_only", "abstain")],
+    )
+    _write(root, "haiku-5.5", [_row("db-01", "db_only", "wrong")])
+
+
+def test_like_for_like_section_comes_first_with_two_tests(tmp_path):
+    _lfl_verify(tmp_path)
+    text = render_report(tmp_path, set_entries=SET)
+    assert (
+        text.index(LFL)
+        < text.index(T1)
+        < text.index(T2)
+        < text.index("## Contemporary models")
+        < text.index("## Verify set (own knowledge only)")
+    )
+
+
+def test_like_for_like_verify_rows_per_test(tmp_path):
+    _lfl_verify(tmp_path)
+    section = _lfl(render_report(tmp_path, set_entries=SET))
+    t1, t2 = section.split(T2)
+    assert "| qwen3-4b-base | 1 | 0 | 1 | 0 | 0 | 0 | 2 | 0 |" in t1
+    assert "| ours-r3 | 1 | 1 | 0 | 0 | 0 | 0 | 2 | 0 |" in t1
+    assert "ours-r3-lookups" not in t1
+    assert "| qwen3-4b-base | 1 | 0 | 1 | 0 | 0 | 0 | 2 | 0 |" in t2
+    assert "| ours-r3-lookups | 2 | 0 | 0 | 0 | 0 | 0 | 2 | 0 |" in t2
+    assert "haiku-5.5" not in section
+
+
+def test_like_for_like_test1_mcq_paired_on_all_ids(tmp_path):
+    _lfl_verify(tmp_path)
+    _mcq(tmp_path, "ours-r3", "medqa", [_m("a", "A"), _m("b", "A"), _m("c", "B"), _m("e", "A")])
+    _mcq(
+        tmp_path, "qwen3-4b-base", "medqa", [_m("a", "A"), _m("b", "B"), _m("c", "A"), _m("d", "A")]
+    )
+    t1 = _lfl(render_report(tmp_path, set_entries=SET)).split(T2)[0]
+    assert (
+        "| Benchmark | n paired | Unpaired | Accuracy % ours-r3 | Accuracy % qwen3-4b-base |" in t1
+    )
+    # paired a, b, c; unpaired d, e; ours 2/3, base 2/3; wrong to right: b; right to wrong: c
+    assert "| medqa | 3 | 2 | 66.7 | 66.7 | +0.0 | 1 | 1 | 1 |" in t1
+
+
+def test_like_for_like_test2_paired_with_lookups(tmp_path):
+    _lfl_verify(tmp_path)
+    _mcq(
+        tmp_path,
+        "ours-r3-lookups",
+        "medqa",
+        [_m("a", "A"), _m("b", "A"), _m("c", "A"), _m("d", "B")],
+    )
+    _mcq(
+        tmp_path,
+        "qwen3-4b-base",
+        "medqa",
+        [_m("a", "A"), _m("b", "B"), _m("c", "A", status="error", error="x"), _m("d", "A")],
+    )
+    (tmp_path / "lookup-sample").mkdir()
+    (tmp_path / "lookup-sample" / "medqa.json").write_text(json.dumps({"ids": list("abcd")}))
+    t2 = _lfl(render_report(tmp_path, set_entries=SET)).split(T2)[1]
+    assert "Accuracy % qwen3-4b-base" in t2
+    assert "| medqa | 3 | 1 | 66.7 | 66.7 | +0.0 | 1 | 1 | 1 |" in t2
+
+
+def test_like_for_like_absent_without_base(tmp_path):
+    _write(tmp_path, "ours-r3", [_row("db-01", "db_only", "correct")])
+    text = render_report(tmp_path, set_entries=SET)
+    assert LFL not in text
+    assert "## Contemporary models" in text
+
+
+def test_like_for_like_base_without_mcq_or_lookups(tmp_path):
+    _write(tmp_path, "ours-r3", [_row("db-01", "db_only", "correct")])
+    _write(tmp_path, "qwen3-4b-base", [_row("db-01", "db_only", "correct")])
+    section = _lfl(render_report(tmp_path, set_entries=SET))
+    assert T1 in section and T2 not in section
+    assert "Benchmark" not in section
+
+
+def test_verify_table_includes_lookups_but_mcq_table_does_not(tmp_path):
+    _lfl_verify(tmp_path)
+    _mcq(tmp_path, "ours-r3-lookups", "medqa", [_m("a", "A")])
+    rest = render_report(tmp_path, set_entries=SET).split("## Contemporary models")[1]
+    verify, mcq = rest.split("## MCQ (letter method)")
+    assert "| ours-r3-lookups | 2 |" in verify
+    assert "| ours-r3-lookups | medqa |" not in mcq.split("## Lookups")[0]
+
+
+def test_headline_order(tmp_path):
+    _lfl_verify(tmp_path)
+    verify = render_report(tmp_path, set_entries=SET).split("## Verify set (own knowledge only)")[1]
+    names = ("ours-r3", "ours-r3-lookups", "qwen3-4b-base", "haiku-5.5")
+    order = [verify.index(f"| {n} |") for n in names]
+    assert order == sorted(order)
+
+
+def test_mcnemar_exact():
+    import pytest
+
+    from episteme.compare.report import mcnemar_exact
+
+    assert mcnemar_exact(0, 0) is None
+    assert mcnemar_exact(1, 1) == 1.0
+    assert mcnemar_exact(0, 6) == pytest.approx(0.03125)
+    assert mcnemar_exact(2, 10) == pytest.approx(0.0386, abs=1e-4)
+
+
+def test_like_for_like_paired_tables_have_mcnemar_column(tmp_path):
+    _lfl_verify(tmp_path)
+    _mcq(tmp_path, "ours-r3", "medqa", [_m("a", "A"), _m("b", "A"), _m("c", "B")])
+    _mcq(tmp_path, "qwen3-4b-base", "medqa", [_m("a", "A"), _m("b", "B"), _m("c", "A")])
+    t1 = _lfl(render_report(tmp_path, set_entries=SET)).split(T2)[0]
+    assert "| Right to wrong | McNemar p (exact, two-sided) |" in t1
+    assert "| medqa | 3 | 0 | 66.7 | 66.7 | +0.0 | 1 | 1 | 1 |" in t1
+    assert "differ" in t1

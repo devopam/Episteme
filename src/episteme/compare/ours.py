@@ -9,6 +9,8 @@ from episteme.compare.score import label_row
 from episteme.compare.verify import summarize_rows
 
 CONTESTANT = "ours-r3"
+RESCORED = "ours-r3-lookups"  # the A40 traces hold the runs with lookups (spec section 12)
+MODEL = "qwen3-4b-r3"
 _NO_ANSWER_LINE = "No supported answer."
 
 
@@ -73,8 +75,8 @@ def rescore_ours(results_path: Path, set_entries: list[dict]) -> dict:
             }
         )
     return {
-        "contestant": CONTESTANT,
-        "model": CONTESTANT,
+        "contestant": RESCORED,
+        "model": MODEL,
         "rows": rows,
         "summary": summarize_rows(rows),
     }

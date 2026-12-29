@@ -328,7 +328,7 @@ def _cmd_mcq_lookups(args: argparse.Namespace, settings: Any, out: TextIO) -> in
 
 def _cmd_ours(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
     payload = rescore_ours(Path(args.results), load_set(args.set))
-    dest = Path(args.root) / OURS / "verify"
+    dest = Path(args.root) / LOOKUPS / "verify"  # the A40 runs used lookups
     write_results(dest, payload)
     print(f"ours: wrote {dest / 'results.json'}: {payload['summary']}", file=out)
     return 0

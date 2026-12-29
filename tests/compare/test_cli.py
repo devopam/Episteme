@@ -183,7 +183,9 @@ def test_cli_ours(env, tmp_path):
     res.write_text(json.dumps({"rows": [{"id": "db-01", "trace": str(trace)}]}))
     code, _, _ = _run(["ours", "--results", str(res), "--set", str(setp), "--root", str(root)])
     assert code == 0
-    data = json.loads((root / "ours-r3" / "verify" / "results.json").read_text())
+    data = json.loads((root / "ours-r3-lookups" / "verify" / "results.json").read_text())
+    assert data["contestant"] == "ours-r3-lookups" and data["model"] == "qwen3-4b-r3"
+    assert not (root / "ours-r3").exists()
     assert data["rows"][0]["label"] == "correct"
 
 
