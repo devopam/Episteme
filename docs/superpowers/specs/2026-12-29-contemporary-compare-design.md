@@ -82,4 +82,21 @@ The harness scores (`element_ok`, `no_answer_ok`) need an evidence store and too
 
 ## 10. Out of scope
 
-- Speed. Tool use by the other models. Models above about 10 B parameters on the laptop. A public release of the results (that comes with the demo work).
+- Speed. Tool use by the other models (section 11 adds lookups for ours only). Models above about 10 B parameters on the laptop. A public release of the results (that comes with the demo work).
+
+## 11. Our model with lookups on an MCQ sample (owner 2026-12-29)
+
+In section 5, our model answers the MCQ sets as a plain chat model, with no lookups. Section 11 measures what the database lookups add on MCQ, on a sample first. The owner decides about a full run (on a rented GPU) after reading the result.
+
+- **Sample.** 100 items per benchmark (setting `EPISTEME_COMPARE_LOOKUP_SAMPLE`, default 100), drawn with a fixed seed (setting `EPISTEME_COMPARE_LOOKUP_SEED`, default 20261229) from the loaded items. Before the first call, the chosen ids go to `ROOT/lookup-sample/<benchmark>.json`. A rerun uses the stored ids. When the stored file does not match the sample size, the seed or the data, the run refuses.
+- **Step 1, lookups.** The harness runs `format_prompt(item)` (question and options) as one question in `verify` mode: plan, tool calls on the reader database, `finalize`. The settings are those of the round 3 laptop verify run (llama-server with the round 3 GGUF, `harness_model`). The trace goes to `ROOT/ours-r3-lookups/traces/<benchmark>/<id>.json`.
+- **Own article left out (owner 2026-12-29, option B).** A PubMedQA item id is the PMID of its source article, and the database holds every one of these articles. For PubMedQA, the tools of each item leave out that PMID: passage search by the article `pmid`, the literature tools by the PMID of a `pubmed` row. Each result left out adds the trace note `excluded: own article`; the row counts them in `excluded_own`. MedQA and MedMCQA exclude nothing. An empty exclusion changes nothing in the harness. Limit: a `pmc` or `openalex` row of the literature tools has no PMID, so it stays; these rows give only the title and year.
+- **Step 2, letter.** One chat call to the same model, with no tools and thinking off. The user message is `format_prompt(item)`, then a blank line, then `Findings from the database lookups:` and the final answer text of step 1. When step 1 has no final answer (any status other than `answered` or `no_supported_answer`), the findings line is `The lookups found nothing.`. `max_tokens` is `EPISTEME_COMPARE_MCQ_MAX_TOKENS`. `parse_choice` reads the answer. The retry rule for replies cut at the token limit (runbook step 6) applies.
+- **Rows.** Contestant `ours-r3-lookups`, file `ROOT/ours-r3-lookups/mcq/<benchmark>.json`, the same row fields as section 5, plus `harness_status`, `tool_calls`, `tool_errors` (tool calls with a `tool error:` note), `excluded_own`, `harness_seconds` and `findings` (the text given in step 2). A row whose tool calls all errored counts as a harness error. Resume as in section 5: a rerun asks only for missing and error rows.
+- **Report.** A section "Lookups on MCQ (sample)". Per benchmark:
+  - n, accuracy with lookups, and the accuracy of `ours-r3` (no lookups) on the same ids;
+  - the difference, and the counts of answers changed wrong to right and right to wrong;
+  - the accuracy of every other contestant on the same ids, for reference;
+  - the counts of harness statuses.
+- **Run.** On the laptop, one benchmark per command, with the database used only by this run. No API cost. The `ours-r3` MCQ run without lookups (section 5) runs first. About 20 hours for 300 items.
+- **Out of scope.** Lookups for the other contestants. A fixed decision rule: the owner reads the section and decides.

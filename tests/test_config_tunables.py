@@ -213,6 +213,8 @@ _NEW_TUNABLES = [
     ("EPISTEME_COMPARE_MCQ_MAX_TOKENS", "compare_mcq_max_tokens", 256, 126),
     ("EPISTEME_COMPARE_MCQ_RETRY_MAX_TOKENS", "compare_mcq_retry_max_tokens", 1024, 128),
     ("EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS", "compare_max_consecutive_errors", 5, 127),
+    ("EPISTEME_COMPARE_LOOKUP_SAMPLE", "compare_lookup_sample", 100, 129),
+    ("EPISTEME_COMPARE_LOOKUP_SEED", "compare_lookup_seed", 20261229, 130),
 ]
 
 
