@@ -33,14 +33,19 @@ class FakeTrace:
         self.calls = calls
         self.errors = errors
 
+    excluded = 0
+
     def events(self, kind=None):
         if kind != "tool_call":
             return []
         bad = {"kind": "tool_call", "tool": "drug", "notes": ["tool error: drug: db gone"]}
         good = {"kind": "tool_call", "tool": "drug", "notes": ["period not given"]}
-        return [dict(bad) for _ in range(self.errors)] + [
+        out = [dict(bad) for _ in range(self.errors)] + [
             dict(good) for _ in range(self.calls - self.errors)
         ]
+        if out and self.excluded:
+            out[-1]["notes"] = out[-1]["notes"] + ["excluded: own article"] * self.excluded
+        return out
 
     def write(self, path):
         p = Path(path)
@@ -61,10 +66,14 @@ class FakeRun:
         self.default = default or _result()
         self.questions = []
         self.kwargs = []
+        self.excluded = []
 
     def __call__(self, question, **kwargs):
+        from episteme.harness.qa.evidence import EvidenceStore
+
         self.questions.append(question)
         self.kwargs.append(kwargs)
+        self.excluded.append(kwargs["tools_factory"](EvidenceStore()).exclude_pmids)
         r = self.results.get(question, self.default)
         if isinstance(r, BaseException):
             raise r
@@ -99,12 +108,12 @@ class FakeClient:
         return Reply(r, 10, 2, 0.0, None, not r)
 
 
-def _go(items, client, root, run=None, db=None, **kw):
+def _go(items, client, root, run=None, db=None, benchmark="medqa", **kw):
     db = db or FakeDB()
     run = run or FakeRun()
     checks = []
     out = run_mcq_lookups(
-        "medqa",
+        benchmark,
         items,
         client,
         root,
@@ -397,3 +406,30 @@ def test_run_mcq_lookups_rerun_asks_again_rows_where_every_tool_call_errored(tmp
     assert second.calls == ["q1"] and len(run.questions) == 1
     rows = {r["id"]: r for r in out["rows"]}
     assert rows["q1"]["tool_errors"] == 0 and out["n"] == 3
+
+
+# -- own article left out (PubMedQA ids are PMIDs) --------------------------------------
+
+
+def test_run_mcq_lookups_excludes_the_item_pmid_for_pubmedqa_only(tmp_path):
+    items = _items(2)
+    _, run, _ = _go(items, FakeClient(), tmp_path / "p", benchmark="pubmedqa")
+    assert run.excluded == [frozenset({"q0"}), frozenset({"q1"})]
+    _, run, _ = _go(items, FakeClient(), tmp_path / "m", benchmark="medqa")
+    assert run.excluded == [frozenset(), frozenset()]
+    _, run, _ = _go(items, FakeClient(), tmp_path / "c", benchmark="medmcqa")
+    assert run.excluded == [frozenset(), frozenset()]
+
+
+def test_run_mcq_lookups_stores_excluded_own(tmp_path):
+    result = _result(calls=2)
+    result.trace.excluded = 3
+    out, _, _ = _go(_items(1), FakeClient(), tmp_path, run=FakeRun(default=result))
+    assert out["rows"][0]["excluded_own"] == 3
+
+
+def test_excluded_note_matches_the_harness():
+    from episteme.compare.lookups import EXCLUDED_NOTE
+    from episteme.harness.qa.tools import EXCLUDED_NOTE as HARNESS_NOTE
+
+    assert EXCLUDED_NOTE == HARNESS_NOTE

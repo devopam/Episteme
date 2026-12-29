@@ -10,14 +10,16 @@ import json
 import re
 from pathlib import Path
 
-from episteme.compare.lookups import all_tool_calls_failed, harness_failed
+from episteme.compare.lookups import (
+    OWN_ARTICLE_BENCHMARKS,
+    all_tool_calls_failed,
+    harness_failed,
+)
 from episteme.compare.score import LABELS, stated_ids
 from episteme.compare.verify import summarize_rows
 
 OURS = "ours-r3"
 LOOKUPS = "ours-r3-lookups"  # same name as episteme.compare.lookups.LOOKUPS
-# Benchmarks whose item id names the source article (PubMedQA ids are PMIDs).
-OWN_ARTICLE_BENCHMARKS = ("pubmedqa",)
 LOGPROB_MODEL = "qwen3-4b-r3"
 BENCHMARKS = ("medqa", "medmcqa", "pubmedqa")
 
@@ -316,9 +318,9 @@ def _lookups_section(root: Path, names: list[str]) -> list[str]:
         "Harness answered: the paired rows with harness status `answered` or "
         "`no_supported_answer` where not every tool call failed. Own article seen (PubMedQA "
         "only): the paired rows whose trace names the item id (a PMID) as a whole number. The "
-        "lookups may have read the item's own article, which holds the answer. The next column "
-        "gives the difference with these rows left out. Trace missing: rows with no trace "
-        "file; they count as not seen.",
+        "run leaves out the item's own article (it holds the answer), so this column is a "
+        "check and should be 0. The next column gives the difference with these rows left "
+        "out. Trace missing: rows with no trace file; they count as not seen.",
         "",
         "Other contestants on the same sample ids (ok rows among them):",
         "",

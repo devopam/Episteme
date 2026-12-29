@@ -218,7 +218,7 @@ def test_report_lookups_pubmedqa_own_article_seen(tmp_path):
     # all: 3 of 4 vs 1 of 4 = +50.0; without the seen row: 2 of 3 vs 1 of 3 = +33.3
     want = "| pubmedqa | 4 | 0 | 0 | 75.0 | 75.0 (4) | 25.0 | +50.0 | 2 | 0 | 1 | +33.3 | 1 |"
     assert want in text
-    assert "Own article seen" in text and "PMID" in text
+    assert "Own article seen" in text and "PMID" in text and "should be 0" in text
 
 
 def test_report_without_lookups_folder_has_no_lookups_section(tmp_path):

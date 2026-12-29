@@ -17,6 +17,10 @@ again), ``findings``, ``harness_status``, ``tool_calls``, ``tool_errors``,
 ``harness_seconds`` and ``trace``. A tool exception does not end the harness run: it becomes
 a ``tool error:`` note of that call (harness ruling R6). ``tool_errors`` counts these calls, and
 a row whose tool calls all errored counts as a harness failure (``harness_failed``).
+For PubMedQA (``OWN_ARTICLE_BENCHMARKS``: the item ids are PMIDs) the tools of each item
+leave out the item's own article (``QATools.exclude_pmids = {item.id}``); ``excluded_own``
+counts the results left out (``excluded: own article`` notes). Other benchmarks exclude
+nothing.
 The harness parts (``check``, ``model_factory``, ``db_factory``, ``run``) are injected.
 """
 
@@ -40,6 +44,9 @@ FINDINGS_HEADER = "\n\nFindings from the database lookups:\n"
 NOTHING_FOUND = "The lookups found nothing."
 _FINDING_STATUSES = frozenset({"answered", "no_supported_answer"})
 _TOOL_ERROR = "tool error:"  # the gap prefix of a tool exception (harness tools.py, R6)
+EXCLUDED_NOTE = "excluded: own article"  # same text as episteme.harness.qa.tools.EXCLUDED_NOTE
+# Benchmarks whose item id is the PMID of the source article.
+OWN_ARTICLE_BENCHMARKS = ("pubmedqa",)
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -105,6 +112,11 @@ def _is_tool_error(note: Any) -> bool:
 def count_tool_errors(events: list[dict[str, Any]]) -> int:
     """The ``tool_call`` events with at least one ``tool error:`` note."""
     return sum(any(_is_tool_error(n) for n in e.get("notes") or []) for e in events)
+
+
+def count_excluded(events: list[dict[str, Any]]) -> int:
+    """The ``excluded: own article`` notes of the ``tool_call`` events."""
+    return sum(n == EXCLUDED_NOTE for e in events for n in e.get("notes") or [])
 
 
 def all_tool_calls_failed(row: dict[str, Any]) -> bool:
@@ -183,11 +195,20 @@ def run_mcq_lookups(
     try:
         from episteme.harness.qa.run import reader_tools_factory
 
-        tools = reader_tools_factory(db, settings, today, root / LOOKUPS / "_question_log")
+        # One factory (one QuestionService: the re-rank model loads once) for the run.
+        base = reader_tools_factory(db, settings, today, root / LOOKUPS / "_question_log")
+        own_article = benchmark in OWN_ARTICLE_BENCHMARKS
         for item in items:
             if item.id in rows:
                 continue
             question = format_prompt(item)
+            exclude = frozenset({item.id}) if own_article else frozenset()
+
+            def tools(store: Any, _exclude: frozenset[str] = exclude) -> Any:
+                t = base(store)
+                t.exclude_pmids = _exclude
+                return t
+
             step1: dict[str, Any] = {}
             try:
                 # A new model per question: run_question runs its own event loop.
@@ -210,6 +231,7 @@ def run_mcq_lookups(
                     "harness_status": result.status,
                     "tool_calls": len(calls),
                     "tool_errors": count_tool_errors(calls),
+                    "excluded_own": count_excluded(calls),
                     "harness_seconds": result.seconds,
                     "trace": str(trace),
                 }
