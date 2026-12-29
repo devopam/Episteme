@@ -13,6 +13,7 @@ from episteme.compare.score import LABELS, stated_ids
 from episteme.compare.verify import summarize_rows
 
 OURS = "ours-r3"
+LOOKUPS = "ours-r3-lookups"  # same name as episteme.compare.lookups.LOOKUPS
 LOGPROB_MODEL = "qwen3-4b-r3"
 BENCHMARKS = ("medqa", "medmcqa", "pubmedqa")
 
@@ -185,6 +186,89 @@ def _mcq_section(root: Path, names: list[str], logprob_dir: Path | None) -> list
     return lines
 
 
+def _ok_rows(root: Path, name: str, bench: str) -> dict[str, dict]:
+    data = _load(root / name / "mcq" / f"{bench}.json")
+    return {r["id"]: r for r in (data or {}).get("rows", []) if r.get("status") == "ok"}
+
+
+def _right(row: dict) -> bool:
+    """A row with no answer (``pred`` None) counts as wrong, as in section 5."""
+    return row.get("pred") is not None and row.get("pred") == row.get("answer")
+
+
+def _pct(right: int, n: int) -> str:
+    return f"{100.0 * right / n:.1f}" if n else "-"
+
+
+def _lookups_section(root: Path, names: list[str]) -> list[str]:
+    """Our model with lookups against the same model without, on the same sample ids (spec
+    section 11). Present only when ``ROOT/ours-r3-lookups/mcq`` exists. Only ok rows count; an
+    id with no ok row on one side is left out of both and counted as unpaired."""
+    if not (root / LOOKUPS / "mcq").exists():
+        return []
+    paired = [
+        "| Benchmark | n paired | Unpaired | Accuracy % with lookups | Accuracy % `ours-r3` "
+        "| Difference (points) | Wrong to right | Right to wrong |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    others = ["| Contestant | Benchmark | n | Accuracy % |", "|---|---|---|---|"]
+    statuses = ["| Benchmark | Harness status (rows) |", "|---|---|"]
+    for bench in BENCHMARKS:
+        look = _ok_rows(root, LOOKUPS, bench)
+        if not look and not (root / LOOKUPS / "mcq" / f"{bench}.json").exists():
+            continue
+        sample = _load(root / "lookup-sample" / f"{bench}.json")
+        ids = set((sample or {}).get("ids") or look)
+        plain = _ok_rows(root, OURS, bench)
+        both = sorted(i for i in ids if i in look and i in plain)
+        unpaired = len([i for i in ids if i in look and i not in plain])
+        n = len(both)
+        with_lookups = sum(_right(look[i]) for i in both)
+        without = sum(_right(plain[i]) for i in both)
+        w2r = sum(_right(look[i]) and not _right(plain[i]) for i in both)
+        r2w = sum(_right(plain[i]) and not _right(look[i]) for i in both)
+        diff = f"{(100.0 * (with_lookups - without) / n):+.1f}" if n else "-"
+        paired.append(
+            f"| {bench} | {n} | {unpaired} | {_pct(with_lookups, n)} | {_pct(without, n)} "
+            f"| {diff} | {w2r} | {r2w} |"
+        )
+        for name in names:
+            if name in (LOOKUPS, OURS):
+                continue
+            rows = [r for i, r in _ok_rows(root, name, bench).items() if i in ids]
+            if rows:
+                right = sum(_right(r) for r in rows)
+                others.append(f"| {name} | {bench} | {len(rows)} | {_pct(right, len(rows))} |")
+        count: dict[str, int] = {}
+        for r in look.values():
+            s = r.get("harness_status")
+            if s:
+                count[s] = count.get(s, 0) + 1
+        if count:
+            statuses.append(
+                f"| {bench} | " + ", ".join(f"{k}: {v}" for k, v in sorted(count.items())) + " |"
+            )
+    return [
+        "## Lookups on MCQ (sample)",
+        "",
+        "Our model with database lookups against the same model with none, on the same sample "
+        "ids. Only ok rows count. A row with no answer counts as wrong. An id with no ok row on "
+        "one side is left out of both and counted as unpaired.",
+        "",
+        *paired,
+        "",
+        "Other contestants on the same sample ids (ok rows among them):",
+        "",
+        *others,
+        "",
+        "Harness status of the lookup rows (`limit`, `over_context` and `error` rows are scored "
+        "with no findings):",
+        "",
+        *statuses,
+        "",
+    ]
+
+
 def render_report(
     root: Path, *, set_entries: list[dict] | None = None, logprob_dir: Path | None = None
 ) -> str:
@@ -205,6 +289,7 @@ def render_report(
     lines += _verify_section(root, names, set_entries)
     lines += _unclear_section(root, names)
     lines += _mcq_section(root, names, logprob_dir)
+    lines += _lookups_section(root, names)
     lines += _stopped_section(root, names)
     lines += ["## Notes", "", JUDGE_NOTE, ""]
     by = spend_by_contestant(root / "spend.jsonl")

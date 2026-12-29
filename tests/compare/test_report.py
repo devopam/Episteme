@@ -108,3 +108,71 @@ def test_report_mcq_table_shows_retried_rows(tmp_path):
     text = render_report(tmp_path, set_entries=SET)
     assert "Retried (cut at the token limit)" in text
     assert "| haiku-5.5 | medqa | 80.0 | 2 | 0 | 20 | 7 |" in text
+
+
+# -- lookups on MCQ (sample) -------------------------------------------------------
+
+
+def _mcq(root, name, bench, rows):
+    d = root / name / "mcq"
+    d.mkdir(parents=True, exist_ok=True)
+    payload = {"rows": rows, "accuracy_percent": 0.0, "no_answer": 0, "errors": 0, "n": len(rows)}
+    (d / f"{bench}.json").write_text(json.dumps(payload))
+
+
+def _m(i, pred, answer="A", status="ok", **extra):
+    return {"id": i, "pred": pred, "answer": answer, "status": status, **extra}
+
+
+def _lookups_fixture(root):
+    _mcq(
+        root,
+        "ours-r3-lookups",
+        "medqa",
+        [
+            _m("q1", "A", harness_status="answered"),  # right, plain right: same
+            _m("q2", "A", harness_status="answered"),  # right, plain wrong: wrong to right
+            _m("q3", "B", harness_status="limit"),  # wrong, plain right: right to wrong
+            _m("q4", None, harness_status="error"),  # no answer = wrong; plain wrong: same
+            _m("q5", "A", harness_status="answered"),  # not on the plain side: unpaired
+            _m("q6", "A", status="error", error="boom"),  # error rows do not count
+        ],
+    )
+    _mcq(
+        root,
+        "ours-r3",
+        "medqa",
+        [_m("q1", "A"), _m("q2", "B"), _m("q3", "A"), _m("q4", "C"), _m("q9", "A")],
+    )
+    _mcq(root, "haiku-5.5", "medqa", [_m("q1", "A"), _m("q2", "A"), _m("q3", "B"), _m("q9", "A")])
+    sample = root / "lookup-sample"
+    sample.mkdir()
+    ids = ["q1", "q2", "q3", "q4", "q5", "q6"]
+    (sample / "medqa.json").write_text(json.dumps({"benchmark": "medqa", "ids": ids}))
+
+
+def test_report_lookups_section_pairs_the_same_ids(tmp_path):
+    _lookups_fixture(tmp_path)
+    text = render_report(tmp_path, set_entries=SET)
+    assert "## Lookups on MCQ (sample)" in text
+    # n paired 4 (q1-q4); lookups right 2 of 4 = 50.0; plain right 2 of 4 = 50.0 (q1, q3); +0.0
+    assert "| medqa | 4 | 1 | 50.0 | 50.0 | +0.0 | 1 | 1 |" in text
+    assert "unpaired" in text.lower()
+
+
+def test_report_lookups_section_other_contestants_on_the_sample_ids(tmp_path):
+    _lookups_fixture(tmp_path)
+    text = render_report(tmp_path, set_entries=SET)
+    # haiku on the sample ids q1-q3 (q9 is outside): 2 of 3 right
+    assert "| haiku-5.5 | medqa | 3 | 66.7 |" in text
+
+
+def test_report_lookups_section_counts_harness_status(tmp_path):
+    _lookups_fixture(tmp_path)
+    text = render_report(tmp_path, set_entries=SET)
+    assert "| medqa | answered: 3, error: 1, limit: 1 |" in text
+
+
+def test_report_without_lookups_folder_has_no_lookups_section(tmp_path):
+    _mcq(tmp_path, "ours-r3", "medqa", [_m("q1", "A")])
+    assert "Lookups on MCQ" not in render_report(tmp_path, set_entries=SET)

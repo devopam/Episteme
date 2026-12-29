@@ -116,7 +116,8 @@ def run_mcq_lookups(
 ) -> dict:
     """Ask every item not yet ok in two steps (module doc) and return the file payload.
     Resume, stops and the file follow ``run_mcq_letter``: ok rows are kept, missing and error
-    rows are asked again; a file of another contestant or model is refused (ValueError);
+    rows (and ok rows with ``harness_status`` ``"error"``) are asked again; a file of another
+    contestant or model is refused (ValueError);
     ``BudgetStop`` gives ``stopped: "budget"``, ``stop_reason`` gives ``"errors"`` or
     ``"auth"``, and ``max_consecutive_errors`` rows in a row with ``harness_status``
     ``"error"`` give ``"errors"`` (the rows stay scored). Any exception of step 1 or step 2
@@ -132,7 +133,12 @@ def run_mcq_lookups(
     old_ok: list[dict] = []
     if path.exists():
         old = _load_own(path, LOOKUPS, model_name)
-        old_ok = [r for r in old.get("rows", []) if r.get("status") == "ok"]
+        # An ok row whose harness ended in ``error`` had no lookups: ask it again.
+        old_ok = [
+            r
+            for r in old.get("rows", [])
+            if r.get("status") == "ok" and r.get("harness_status") != "error"
+        ]
         rows = {r["id"]: r for r in old_ok}
     current = {i.id for i in items}
     extra = [r for r in old_ok if r["id"] not in current]

@@ -298,3 +298,16 @@ def test_run_mcq_lookups_step2_error_keeps_the_trace(tmp_path):
     assert row["status"] == "error" and "server gone" in row["error"]
     assert Path(row["trace"]).exists() and row["harness_status"] == "answered"
     assert row["findings"] == "HP:0001 found"
+
+
+def test_run_mcq_lookups_rerun_asks_again_ok_rows_with_a_harness_error(tmp_path):
+    items = _items(3)
+    first = FakeRun({format_prompt(items[1]): _result("error", None)})
+    _go(items, FakeClient(), tmp_path, run=first)
+    second_run, second = FakeRun(), FakeClient()
+    out, run, _ = _go(items, second, tmp_path, run=second_run)
+    assert second.calls == ["q1"] and len(run.questions) == 1
+    assert out["n"] == 3
+    path = tmp_path / LOOKUPS / "mcq" / "medqa.json"
+    rows = {r["id"]: r for r in json.loads(path.read_text(encoding="utf-8"))["rows"]}
+    assert rows["q1"]["harness_status"] == "answered"
