@@ -376,17 +376,17 @@ class _LookupRun:
         )
 
 
-def _lookup_env(env, monkeypatch, check=None, n=3):
+_SAME_MODEL = dict(harness_model="qwen3-4b-r3", harness_base_url="http://127.0.0.1:8080/v1")
+
+
+def _lookup_env(env, monkeypatch, check=None, n=3, **settings):
     root, _ = env
     from episteme.train.mcq import MCQItem
 
     items = [MCQItem(f"q{i}", "Q?", {"A": "x", "B": "y"}, "A") for i in range(n)]
     monkeypatch.setattr(cli, "load_items", lambda b, p, **kw: items)
-    monkeypatch.setattr(
-        cli.config,
-        "get_settings",
-        lambda: _settings(compare_lookup_sample=2, compare_lookup_seed=11),
-    )
+    kw = {"compare_lookup_sample": 2, "compare_lookup_seed": 11, **_SAME_MODEL, **settings}
+    monkeypatch.setattr(cli.config, "get_settings", lambda: _settings(**kw))
     run = _LookupRun()
     closed = []
     parts = {
@@ -424,6 +424,7 @@ def test_cli_mcq_lookups_wires_settings_and_contestant(env, monkeypatch):
     data = json.loads((root / "ours-r3-lookups" / "mcq" / "medqa.json").read_text())
     assert data["contestant"] == "ours-r3-lookups" and data["model"] == "qwen3-4b-r3"
     assert "mcq ours-r3-lookups medqa: n=2" in out
+    assert "harness=answered:2,no_supported_answer:0,limit:0,over_context:0,error:0" in out
 
 
 def test_cli_mcq_lookups_server_not_ready_exits_3(env, monkeypatch):
@@ -496,3 +497,29 @@ def test_open_reader_db_refuses_a_database_that_cannot_open():
 
     db = UpDB()
     assert cli._open_reader_db(SimpleNamespace(), make=lambda s: db) is db
+
+
+@pytest.mark.parametrize(
+    ("settings", "names"),
+    [
+        ({"harness_model": "qwen3-4b"}, "EPISTEME_HARNESS_MODEL"),
+        ({"harness_base_url": "http://127.0.0.1:8081/v1"}, "EPISTEME_HARNESS_BASE_URL"),
+    ],
+)
+def test_cli_mcq_lookups_refuses_another_step1_model(env, monkeypatch, settings, names):
+    root, argv, run, seen, closed = _lookup_env(env, monkeypatch, **settings)
+    code, _, err = _run(argv)
+    assert code == 3 and names in err and "ours-r3" in err
+    assert len(err.strip().splitlines()) == 1
+    assert run.questions == [] and closed == [] and "client" not in seen
+    assert not (root / "lookup-sample").exists()
+
+
+@pytest.mark.parametrize(
+    "url", ["http://LOCALHOST:8080/v1/", "http://127.0.0.1:8080/v1", "HTTP://localhost:8080/V1"]
+)
+def test_check_same_model_accepts_the_same_server(url):
+    from episteme.compare.client import load_contestants
+
+    c = load_contestants()["ours-r3"]
+    cli.check_same_model(SimpleNamespace(harness_model="qwen3-4b-r3", harness_base_url=url), c)

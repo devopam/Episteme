@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections import Counter
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
@@ -144,6 +145,33 @@ def _open_reader_db(settings: Any, make: Callable[[Any], Any] | None = None) -> 
     return db
 
 
+def _norm_url(url: str | None) -> str:
+    """A base URL for comparison: no trailing "/", lower case, ``localhost`` as 127.0.0.1."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit((url or "").strip().rstrip("/").lower())
+    host = parts.hostname or ""
+    if host == "localhost":
+        host = "127.0.0.1"
+    netloc = f"{host}:{parts.port}" if parts.port else host
+    return urlunsplit((parts.scheme, netloc, parts.path.rstrip("/"), parts.query, ""))
+
+
+def check_same_model(settings: Any, contestant: Any) -> None:
+    """Refuse (ValueError, exit 3) when step 1 (harness settings) and step 2 (the contestant)
+    of ``mcq-lookups`` would not ask the same model on the same server."""
+    if settings.harness_model != contestant.model:
+        raise ValueError(
+            f"EPISTEME_HARNESS_MODEL is {settings.harness_model!r} but contestant "
+            f"{contestant.name} uses model {contestant.model!r}; set them the same"
+        )
+    if _norm_url(settings.harness_base_url) != _norm_url(contestant.base_url):
+        raise ValueError(
+            f"EPISTEME_HARNESS_BASE_URL is {settings.harness_base_url!r} but contestant "
+            f"{contestant.name} uses base_url {contestant.base_url!r}; set them the same"
+        )
+
+
 def _harness() -> dict[str, Callable[..., Any]]:
     """The harness parts of ``mcq-lookups`` (imported here: the harness pulls in its model
     and database stack)."""
@@ -189,13 +217,25 @@ def _mcq_items(args: argparse.Namespace) -> list:
     return load_items(args.benchmark, Path(args.data), **kwargs)
 
 
-def _print_mcq(name: str, payload: dict, benchmark: str, out: TextIO) -> None:
-    print(
+_HARNESS_STATUSES = ("answered", "no_supported_answer", "limit", "over_context", "error")
+
+
+def _print_mcq(
+    name: str, payload: dict, benchmark: str, out: TextIO, *, harness: bool = False
+) -> None:
+    line = (
         f"mcq {name} {benchmark}: n={payload['n']}"
         f" accuracy={payload['accuracy_percent']}% no_answer={payload['no_answer']}"
-        f" retried={payload.get('retried', 0)}",
-        file=out,
+        f" retried={payload.get('retried', 0)}"
     )
+    if harness:
+        counts = Counter(r.get("harness_status") for r in payload["rows"] if "harness_status" in r)
+        names = list(_HARNESS_STATUSES) + sorted(
+            str(k) for k in counts if k not in _HARNESS_STATUSES
+        )
+        line += " harness=" + ",".join(f"{k}:{counts.get(k, 0)}" for k in names)
+        line += f" stopped={payload.get('stopped')}"
+    print(line, file=out)
 
 
 def _cmd_mcq(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
@@ -248,6 +288,7 @@ def _cmd_mcq_lookups(args: argparse.Namespace, settings: Any, out: TextIO) -> in
 
     root = Path(args.root)
     contestant = _contestant(OURS)
+    check_same_model(settings, contestant)
     items = draw_sample(
         args.benchmark,
         _mcq_items(args),
@@ -271,7 +312,7 @@ def _cmd_mcq_lookups(args: argparse.Namespace, settings: Any, out: TextIO) -> in
         )
     except ServerNotReady as exc:
         raise RuntimeError(f"model server not ready: {exc}") from None
-    _print_mcq(LOOKUPS, payload, args.benchmark, out)
+    _print_mcq(LOOKUPS, payload, args.benchmark, out, harness=True)
     return _STOP_EXIT.get(payload.get("stopped"), 0)
 
 

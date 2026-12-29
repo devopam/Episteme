@@ -266,3 +266,35 @@ def test_run_mcq_lookups_closes_db_when_run_raises(tmp_path):
         _go(_items(1), FakeClient(), tmp_path, run=run, db=db)
     assert db.closed
     assert (tmp_path / LOOKUPS / "mcq" / "medqa.json").exists()
+
+
+def test_run_mcq_lookups_stops_after_harness_errors_in_a_row(tmp_path):
+    client = FakeClient()
+    run = FakeRun(default=_result("error", None))
+    out, _, db = _go(_items(7), client, tmp_path, run=run)
+    assert out["stopped"] == "errors" and len(client.calls) == 5
+    assert len(out["rows"]) == 5 and out["n"] == 5 and out["errors"] == 0
+    assert all(r["findings"] == NOTHING and r["harness_status"] == "error" for r in out["rows"])
+    assert db.closed
+
+
+def test_run_mcq_lookups_answered_resets_the_harness_error_count(tmp_path):
+    items = _items(8)
+    statuses = ["error", "error", "error", "error", "answered", "error", "limit", "error"]
+    run = FakeRun(
+        {
+            format_prompt(i): _result(s, None if s == "error" else "found")
+            for i, s in zip(items, statuses, strict=True)
+        }
+    )
+    out, _, _ = _go(items, FakeClient(), tmp_path, run=run)
+    assert out["stopped"] is None and out["n"] == 8
+
+
+def test_run_mcq_lookups_step2_error_keeps_the_trace(tmp_path):
+    client = FakeClient({"q0": RuntimeError("server gone")})
+    out, _, _ = _go(_items(1), client, tmp_path)
+    row = out["rows"][0]
+    assert row["status"] == "error" and "server gone" in row["error"]
+    assert Path(row["trace"]).exists() and row["harness_status"] == "answered"
+    assert row["findings"] == "HP:0001 found"

@@ -118,9 +118,11 @@ def run_mcq_lookups(
     Resume, stops and the file follow ``run_mcq_letter``: ok rows are kept, missing and error
     rows are asked again; a file of another contestant or model is refused (ValueError);
     ``BudgetStop`` gives ``stopped: "budget"``, ``stop_reason`` gives ``"errors"`` or
-    ``"auth"``. Any exception of step 1 or step 2 gives an error row. ``check`` raises
-    (``ServerNotReady``) and ``db_factory`` raises (``ConfigError``) before any row is asked;
-    the database is closed in ``finally``."""
+    ``"auth"``, and ``max_consecutive_errors`` rows in a row with ``harness_status``
+    ``"error"`` give ``"errors"`` (the rows stay scored). Any exception of step 1 or step 2
+    gives an error row; a step 2 error row keeps the step 1 fields (``trace`` among them).
+    ``check`` raises (``ServerNotReady``) and ``db_factory`` raises (``ConfigError``) before
+    any row is asked; the database is closed in ``finally``."""
     root = Path(root)
     out = root / LOOKUPS / "mcq"
     traces = root / LOOKUPS / "traces" / benchmark
@@ -142,6 +144,7 @@ def run_mcq_lookups(
     server = check(settings)
     db = db_factory(settings)
     errors_in_row = 0
+    harness_errors_in_row = 0
     try:
         from episteme.harness.qa.run import reader_tools_factory
 
@@ -150,6 +153,7 @@ def run_mcq_lookups(
             if item.id in rows:
                 continue
             question = format_prompt(item)
+            step1: dict[str, Any] = {}
             try:
                 # A new model per question: run_question runs its own event loop.
                 result = run(
@@ -164,17 +168,24 @@ def run_mcq_lookups(
                 trace = result.trace.write(traces / _trace_name(item.id))
                 findings = _findings(result)
                 prompt = question + FINDINGS_HEADER + findings
+                step1 = {
+                    "prompt": prompt,
+                    "findings": findings,
+                    "harness_status": result.status,
+                    "tool_calls": len(result.trace.events("tool_call")),
+                    "harness_seconds": result.seconds,
+                    "trace": str(trace),
+                }
                 messages = [{"role": "user", "content": prompt}]
                 reply = client.chat(messages, max_tokens=max_tokens, item_id=item.id)
             except BudgetStop:
                 stopped = "budget"
                 break
             except Exception as exc:
-                rows[item.id] = _error_row(item, exc)
+                # A step 2 error keeps what step 1 found (and its trace path).
+                rows[item.id] = {**_error_row(item, exc), **step1}
                 errors_in_row += 1
                 stopped = stop_reason(exc, errors_in_row, max_consecutive_errors)
-                if stopped:
-                    break
             else:
                 errors_in_row = 0
                 rows[item.id] = {
@@ -189,14 +200,20 @@ def run_mcq_lookups(
                     "input_tokens": reply.input_tokens,
                     "output_tokens": reply.output_tokens,
                     "cost_usd": reply.cost_usd,
-                    "prompt": prompt,
-                    "findings": findings,
-                    "harness_status": result.status,
-                    "tool_calls": len(result.trace.events("tool_call")),
-                    "harness_seconds": result.seconds,
-                    "trace": str(trace),
+                    **step1,
                 }
+            # A harness that fails on every question gives scored rows with no lookups:
+            # stop after ``max_consecutive_errors`` harness errors in a row. ``limit`` and
+            # ``over_context`` are outcomes of one question and reset the count.
+            if "harness_status" in step1:
+                harness_errors_in_row = (
+                    harness_errors_in_row + 1 if step1["harness_status"] == "error" else 0
+                )
+                if not stopped and harness_errors_in_row >= max_consecutive_errors:
+                    stopped = "errors"
             _write(out, benchmark, snapshot())  # one item takes minutes: write each row
+            if stopped:
+                break
     finally:
         try:
             db.close()
