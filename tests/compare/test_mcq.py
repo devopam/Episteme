@@ -276,7 +276,8 @@ def test_retry_cut_mcq_asks_only_cut_rows_with_no_answer(tmp_path):
     assert c.calls == ["q1", "q3"] and c.max_tokens == [1024, 1024]
     rows = {r["id"]: r for r in out["rows"]}
     assert rows["q1"]["pred"] == "B" and rows["q1"]["retried"] is True
-    assert rows["q1"]["text"].endswith("Answer: B") and rows["q1"]["output_tokens"] == 400
+    assert rows["q1"]["text"].endswith("Answer: B") and rows["q1"]["output_tokens"] == 656
+    assert rows["q1"]["first_output_tokens"] == 256 and rows["q1"]["input_tokens"] == 10
     assert rows["q1"]["cost_usd"] == pytest.approx(0.02)  # first call + retry
     assert rows["q3"]["pred"] is None and rows["q3"]["retried"] is True
     assert "retried" not in rows["q2"] and rows["q2"]["text"] == "I cannot say"
@@ -321,3 +322,13 @@ def test_retry_cut_mcq_refuses_other_contestant_file(tmp_path):
     other.contestant = Contestant("other", "m/y", "api", None, 0.1, 0.2)
     with pytest.raises(ValueError, match="belongs to contestant"):
         retry_cut_mcq("medqa", items, other, tmp_path, cut_tokens=256, max_tokens=1024)
+
+
+def test_retry_cut_mcq_keeps_the_stop_of_the_mcq_run(tmp_path):
+    items = _items()
+    first = CutClient({"q0": ("Thinking", 256), "q1": BudgetStop("cap")})
+    run_mcq_letter("medqa", items, first, tmp_path, max_tokens=256)
+    out = retry_cut_mcq(
+        "medqa", items, CutClient({"q0": ("A", 2)}), tmp_path, cut_tokens=256, max_tokens=1024
+    )
+    assert out["stopped"] == "budget" and out["retried"] == 1 and out["correct"] == 1

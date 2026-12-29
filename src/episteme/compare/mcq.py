@@ -252,9 +252,11 @@ def retry_cut_mcq(
 ) -> dict:
     """Ask once more, with ``max_tokens``, every ok row of ``items`` with no answer whose
     ``output_tokens`` reached ``cut_tokens`` and that was not retried before. A new reply
-    replaces the text, the tokens and the answer, adds its cost and marks the row
-    ``retried``. A failed retry keeps the first row unchanged (counted in ``retry_errors``),
-    so a rerun asks it again. Stops as ``run_mcq_letter`` does."""
+    replaces the text and the answer, adds its tokens and its cost to those of the first
+    call (``first_output_tokens`` keeps the first count) and marks the row ``retried``. A
+    ``stopped`` reason of the MCQ run stays unless this run stops. A failed retry keeps the
+    first row unchanged (counted in ``retry_errors``), so a rerun asks it again. Stops as
+    ``run_mcq_letter`` does."""
     out = Path(out)
     path = out / f"{benchmark}.json"
     contestant = client.contestant
@@ -262,7 +264,7 @@ def retry_cut_mcq(
     current = {i.id for i in items}
     rows = {r["id"]: r for r in old.get("rows", []) if r["id"] in current}
     extra = [r for r in old.get("rows", []) if r["id"] not in current]
-    stopped: str | None = None
+    stopped: str | None = old.get("stopped")  # a stop of the MCQ run stays visible
     retry_errors = 0
     errors_in_row = 0
     asked = 0
@@ -292,8 +294,9 @@ def retry_cut_mcq(
             except Exception as exc:
                 retry_errors += 1
                 errors_in_row += 1
-                stopped = stop_reason(exc, errors_in_row, max_consecutive_errors)
-                if stopped:
+                reason = stop_reason(exc, errors_in_row, max_consecutive_errors)
+                if reason:
+                    stopped = reason
                     break
             else:
                 errors_in_row = 0
@@ -304,7 +307,8 @@ def retry_cut_mcq(
                     "empty": reply.empty,
                     "provider": reply.provider,
                     "input_tokens": (row.get("input_tokens") or 0) + reply.input_tokens,
-                    "output_tokens": reply.output_tokens,
+                    "output_tokens": (row.get("output_tokens") or 0) + reply.output_tokens,
+                    "first_output_tokens": row.get("output_tokens") or 0,
                     "cost_usd": (row.get("cost_usd") or 0.0) + reply.cost_usd,
                     "retried": True,
                 }

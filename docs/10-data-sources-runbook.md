@@ -3569,7 +3569,12 @@ python -m episteme.compare spent --root ROOT
 
 4. Report the full-run estimate to the owner. Wait for the owner's yes. Do not start a full paid run before.
 5. Run the full runs for the API contestants. Use the same commands without `--limit`. A rerun asks again only for missing and error rows. Add `--no-judge` to skip the judge; the rows of the judged kinds then stay `unjudged` and the next run judges them.
-6. Ask again the MCQ rows cut at the token limit. Some models reason before the letter. When the reply reaches `EPISTEME_COMPARE_MCQ_MAX_TOKENS` with no answer, `mcq-retry` asks that item once more with `EPISTEME_COMPARE_MCQ_RETRY_MAX_TOKENS`. Run it for every contestant and every benchmark, the local contestants too, after their MCQ run. The same rule holds for all. The report shows the number of these rows (column "Retried"). A failed retry keeps the first row. A rerun asks it again.
+6. Ask again the MCQ rows cut at the token limit. Some models reason before the letter. When the reply reaches `EPISTEME_COMPARE_MCQ_MAX_TOKENS` with no answer, `mcq-retry` asks that item once more with `EPISTEME_COMPARE_MCQ_RETRY_MAX_TOKENS`. The same rule holds for every contestant, the local contestants too.
+   - Run it once for each contestant and each benchmark (3 benchmarks). Run it for the API contestants here, and for each local contestant after its MCQ run in step 7.
+   - Keep `EPISTEME_COMPARE_MCQ_MAX_TOKENS` equal to the limit of the MCQ run. A row with a lower count is not asked again.
+   - After a change of the answer parser, run `mcq-reparse` first. Then no retry is paid for a row that the parser now reads.
+   - The new reply replaces the text and the answer. Its tokens and its cost are added to those of the first call (`first_output_tokens` keeps the first count). A failed retry keeps the first row; a rerun asks it again. A stop of the MCQ run (`stopped`) stays in the file.
+   - The report shows the number of these rows (column "Retried").
 
 ```bash
 python -m episteme.compare mcq-retry --contestant haiku-5.5 --benchmark medqa --data D:/episteme/eval/medqa_test.jsonl --root ROOT
