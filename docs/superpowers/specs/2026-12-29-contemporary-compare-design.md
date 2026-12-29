@@ -100,3 +100,17 @@ In section 5, our model answers the MCQ sets as a plain chat model, with no look
   - the counts of harness statuses.
 - **Run.** On the laptop, one benchmark per command, with the database used only by this run. No API cost. The `ours-r3` MCQ run without lookups (section 5) runs first. About 20 hours for 300 items.
 - **Out of scope.** Lookups for the other contestants. A fixed decision rule: the owner reads the section and decides.
+
+## 12. Like for like: our model against base Qwen3-4B (owner 2026-12-29)
+
+Our model is base `Qwen/Qwen3-4B` (revision `1cfa9a72`) with round 1 continued pretraining and round 3 fine-tuning. The owner's main claim is a 1:1 test: the same base model, the same quantization, the same items and the same method, with our training and the lookups as the only difference. Qwen3.5-4B is a newer base model; a test against it is a separate claim (our trained model against a newer untrained model) and stays in the contemporary comparison.
+
+- **Contestant `qwen3-4b-base`.** Laptop llama.cpp, the GGUF pinned in round 1: `Qwen/Qwen3-4B-GGUF@bc640142`, `Qwen3-4B-Q4_K_M.gguf`, sha256 `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`. Server alias `qwen3-4b`. Settings as `ours-r3`: same server flags, `chat_template_kwargs.enable_thinking` false, temperature 0.
+- **Runs.** The verify set with no tools (section 3), and the three MCQ sets by the letter method (section 5), with the retry rule of runbook step 6. No lookups for the base model.
+- **Report.** A first section "Like for like: our model against base Qwen3-4B", before the other tables:
+  - Verify set: `qwen3-4b-base` (own knowledge) and ours (re-scored A40 traces, with lookups), the same columns as the verify table.
+  - MCQ, per benchmark: `qwen3-4b-base` and `ours-r3` (no lookups) on the whole set.
+  - MCQ with lookups, per benchmark, paired on the sample ids of section 11: n, accuracy of `ours-r3-lookups`, accuracy of `qwen3-4b-base` on the same ids, the difference, and the counts of answers changed wrong to right and right to wrong. Only ok rows count; an id with no ok row on one side is left out of both and counted as unpaired.
+  - The section shows only what is present: a missing run leaves its rows out.
+- The other tables move under a heading "Contemporary models". `qwen3-4b-base` also appears in them, after `ours-r3`.
+- **Run order.** On the laptop, after the lookup sample of section 11 and before MedGemma 2 E4B and Qwen3.5-4B.
