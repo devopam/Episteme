@@ -130,8 +130,10 @@ def _lookups_fixture(root):
         "ours-r3-lookups",
         "medqa",
         [
-            _m("q1", "A", harness_status="answered"),  # right, plain right: same
-            _m("q2", "A", harness_status="answered"),  # right, plain wrong: wrong to right
+            # right, plain right: same; 1 of 3 tool calls errored
+            _m("q1", "A", harness_status="answered", tool_calls=3, tool_errors=1),
+            # right, plain wrong: wrong to right; every tool call errored
+            _m("q2", "A", harness_status="answered", tool_calls=2, tool_errors=2),
             _m("q3", "B", harness_status="limit"),  # wrong, plain right: right to wrong
             _m("q4", None, harness_status="error"),  # no answer = wrong; plain wrong: same
             _m("q5", "A", harness_status="answered"),  # not on the plain side: unpaired
@@ -156,7 +158,9 @@ def test_report_lookups_section_pairs_the_same_ids(tmp_path):
     text = render_report(tmp_path, set_entries=SET)
     assert "## Lookups on MCQ (sample)" in text
     # n paired 4 (q1-q4); lookups right 2 of 4 = 50.0; plain right 2 of 4 = 50.0 (q1, q3); +0.0
-    assert "| medqa | 4 | 1 | 1 | 50.0 | 50.0 | +0.0 | 1 | 1 |" in text
+    # harness answered: q1 only (q2 every tool call failed; q3 limit; q4 error) = 100.0 (1)
+    # own article columns: pubmedqa only
+    assert "| medqa | 4 | 1 | 1 | 50.0 | 100.0 (1) | 50.0 | +0.0 | 1 | 1 | - | - | - |" in text
     assert "unpaired" in text.lower()
 
 
@@ -170,7 +174,51 @@ def test_report_lookups_section_other_contestants_on_the_sample_ids(tmp_path):
 def test_report_lookups_section_counts_harness_status(tmp_path):
     _lookups_fixture(tmp_path)
     text = render_report(tmp_path, set_entries=SET)
-    assert "| medqa | answered: 3, error: 1, limit: 1 |" in text
+    # tool calls: q1 1 of 3 errored, q2 2 of 2: 3 of 5; one row where every call failed
+    assert "| medqa | answered: 3, error: 1, limit: 1 | 3/5 | 1 |" in text
+
+
+def test_report_lookups_section_caption_of_other_contestants(tmp_path):
+    _lookups_fixture(tmp_path)
+    text = render_report(tmp_path, set_entries=SET)
+    assert "its own ok rows among the sample ids" in text
+
+
+def _trace(root, name, text):
+    d = root / "traces"
+    d.mkdir(exist_ok=True)
+    path = d / name
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
+def test_report_lookups_pubmedqa_own_article_seen(tmp_path):
+    seen = _trace(tmp_path, "a.json", '{"args": {"pmid": "12345678"}}')
+    longer = _trace(tmp_path, "b.json", '{"args": {"query": "123456789"}}')  # not a token
+    none = _trace(tmp_path, "d.json", '{"events": []}')
+    gone = str(tmp_path / "traces" / "missing.json")
+    _mcq(
+        tmp_path,
+        "ours-r3-lookups",
+        "pubmedqa",
+        [
+            _m("12345678", "A", harness_status="answered", trace=seen),  # right, plain wrong
+            _m("23456789", "A", harness_status="answered", trace=longer),  # right, plain right
+            _m("34567890", "B", harness_status="answered", trace=gone),  # wrong, plain wrong
+            _m("45678901", "A", harness_status="answered", trace=none),  # right, plain wrong
+        ],
+    )
+    _mcq(
+        tmp_path,
+        "ours-r3",
+        "pubmedqa",
+        [_m("12345678", "B"), _m("23456789", "A"), _m("34567890", "B"), _m("45678901", "B")],
+    )
+    text = render_report(tmp_path, set_entries=SET)
+    # all: 3 of 4 vs 1 of 4 = +50.0; without the seen row: 2 of 3 vs 1 of 3 = +33.3
+    want = "| pubmedqa | 4 | 0 | 0 | 75.0 | 75.0 (4) | 25.0 | +50.0 | 2 | 0 | 1 | +33.3 | 1 |"
+    assert want in text
+    assert "Own article seen" in text and "PMID" in text
 
 
 def test_report_without_lookups_folder_has_no_lookups_section(tmp_path):

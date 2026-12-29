@@ -7,13 +7,17 @@ Folder layout under the comparison root: ``<contestant>/verify/results.json``,
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
+from episteme.compare.lookups import all_tool_calls_failed, harness_failed
 from episteme.compare.score import LABELS, stated_ids
 from episteme.compare.verify import summarize_rows
 
 OURS = "ours-r3"
 LOOKUPS = "ours-r3-lookups"  # same name as episteme.compare.lookups.LOOKUPS
+# Benchmarks whose item id names the source article (PubMedQA ids are PMIDs).
+OWN_ARTICLE_BENCHMARKS = ("pubmedqa",)
 LOGPROB_MODEL = "qwen3-4b-r3"
 BENCHMARKS = ("medqa", "medmcqa", "pubmedqa")
 
@@ -200,6 +204,31 @@ def _pct(right: int, n: int) -> str:
     return f"{100.0 * right / n:.1f}" if n else "-"
 
 
+def _diff(look: dict, plain: dict, ids: list[str]) -> str:
+    """The accuracy difference (points) of ``look`` against ``plain`` on ``ids``."""
+    if not ids:
+        return "-"
+    gain = sum(_right(look[i]) for i in ids) - sum(_right(plain[i]) for i in ids)
+    return f"{100.0 * gain / len(ids):+.1f}"
+
+
+def _own_article(look: dict, ids: list[str]) -> tuple[set[str], int]:
+    """The ids whose trace file names the id as a whole number (the lookups may have read
+    the item's own article), and the count of rows with no trace file."""
+    seen: set[str] = set()
+    missing = 0
+    for i in ids:
+        trace = look[i].get("trace")
+        path = Path(trace) if trace else None
+        if path is None or not path.is_file():
+            missing += 1
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if re.search(rf"(?<!\d){re.escape(i)}(?!\d)", text):
+            seen.add(i)
+    return seen, missing
+
+
 def _lookups_section(root: Path, names: list[str]) -> list[str]:
     """Our model with lookups against the same model without, on the same sample ids (spec
     section 11). Present only when ``ROOT/ours-r3-lookups/mcq`` exists. Only ok rows count; an
@@ -208,12 +237,17 @@ def _lookups_section(root: Path, names: list[str]) -> list[str]:
         return []
     paired = [
         "| Benchmark | n paired | Unpaired | Not yet ok | Accuracy % with lookups "
-        "| Accuracy % `ours-r3` "
-        "| Difference (points) | Wrong to right | Right to wrong |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Accuracy % with lookups, harness answered (n) | Accuracy % `ours-r3` "
+        "| Difference (points) | Wrong to right | Right to wrong "
+        "| Own article seen | Difference without them (points) | Trace missing |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     others = ["| Contestant | Benchmark | n | Accuracy % |", "|---|---|---|---|"]
-    statuses = ["| Benchmark | Harness status (rows) |", "|---|---|"]
+    statuses = [
+        "| Benchmark | Harness status (rows) | Tool calls with an error / tool calls "
+        "| Rows where every tool call failed |",
+        "|---|---|---|---|",
+    ]
     for bench in BENCHMARKS:
         look = _ok_rows(root, LOOKUPS, bench)
         if not look and not (root / LOOKUPS / "mcq" / f"{bench}.json").exists():
@@ -229,11 +263,24 @@ def _lookups_section(root: Path, names: list[str]) -> list[str]:
         without = sum(_right(plain[i]) for i in both)
         w2r = sum(_right(look[i]) and not _right(plain[i]) for i in both)
         r2w = sum(_right(plain[i]) and not _right(look[i]) for i in both)
-        diff = f"{(100.0 * (with_lookups - without) / n):+.1f}" if n else "-"
+        diff = _diff(look, plain, both)
+        # Harness answered: the lookups ran (no harness error, not every tool call failed).
+        ran = [
+            i
+            for i in both
+            if look[i].get("harness_status") in ("answered", "no_supported_answer")
+            and not harness_failed(look[i])
+        ]
+        ran_cell = f"{_pct(sum(_right(look[i]) for i in ran), len(ran))} ({len(ran)})"
+        own = ["-", "-", "-"]
+        if bench in OWN_ARTICLE_BENCHMARKS:
+            seen, missing = _own_article(look, both)
+            rest = [i for i in both if i not in seen]
+            own = [str(len(seen)), _diff(look, plain, rest), str(missing)]
         paired.append(
             f"| {bench} | {n} | {unpaired} | {not_ok} | {_pct(with_lookups, n)} "
-            f"| {_pct(without, n)} "
-            f"| {diff} | {w2r} | {r2w} |"
+            f"| {ran_cell} | {_pct(without, n)} "
+            f"| {diff} | {w2r} | {r2w} | " + " | ".join(own) + " |"
         )
         for name in names:
             if name in (LOOKUPS, OURS):
@@ -248,8 +295,14 @@ def _lookups_section(root: Path, names: list[str]) -> list[str]:
             if s:
                 count[s] = count.get(s, 0) + 1
         if count:
+            steps = [r for r in look.values() if "harness_status" in r]
+            calls = sum(int(r.get("tool_calls") or 0) for r in steps)
+            errored = sum(int(r.get("tool_errors") or 0) for r in steps)
+            failed = sum(all_tool_calls_failed(r) for r in steps)
             statuses.append(
-                f"| {bench} | " + ", ".join(f"{k}: {v}" for k, v in sorted(count.items())) + " |"
+                f"| {bench} | "
+                + ", ".join(f"{k}: {v}" for k, v in sorted(count.items()))
+                + f" | {errored}/{calls} | {failed} |"
             )
     return [
         "## Lookups on MCQ (sample)",
@@ -260,12 +313,22 @@ def _lookups_section(root: Path, names: list[str]) -> list[str]:
         "",
         *paired,
         "",
+        "Harness answered: the paired rows with harness status `answered` or "
+        "`no_supported_answer` where not every tool call failed. Own article seen (PubMedQA "
+        "only): the paired rows whose trace names the item id (a PMID) as a whole number. The "
+        "lookups may have read the item's own article, which holds the answer. The next column "
+        "gives the difference with these rows left out. Trace missing: rows with no trace "
+        "file; they count as not seen.",
+        "",
         "Other contestants on the same sample ids (ok rows among them):",
         "",
         *others,
         "",
+        "Each contestant's n counts its own ok rows among the sample ids, so n can differ per row.",
+        "",
         "Harness status of the lookup rows (`limit`, `over_context` and `error` rows are scored "
-        "with no findings):",
+        "with no findings). A tool error does not stop the harness: it becomes a gap of that "
+        "call. A row where every tool call failed is a harness failure, as `error` is:",
         "",
         *statuses,
         "",
