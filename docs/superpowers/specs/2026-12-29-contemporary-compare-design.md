@@ -8,7 +8,7 @@ Compare the **accuracy** of our target model (`episteme-qwen3-4b-r3` Q4_K_M with
 
 Owner decisions (2026-12-29):
 
-- The other models answer from their own knowledge only. They get no tools and no database.
+- The other models answer from their own knowledge only (`ours-r3` too in its no-tools run, section 12). They get no tools and no database.
 - MCQ: every model, ours too, is scored by the same method: the model writes the answer letter.
 - API calls go through OpenRouter. The budget is USD 6, judge calls included. Estimate first.
 
@@ -16,7 +16,7 @@ Owner decisions (2026-12-29):
 
 | Contestant | Where it runs | Verify set | MCQ |
 |---|---|---|---|
-| `episteme-qwen3-4b-r3` Q4_K_M + lookups (ours) | Existing A40 traces (verify); laptop llama.cpp (MCQ) | Re-score the A40 run 1 traces (2026-12-28) with the scorer of section 4. No new run. | New run, letter method |
+| `episteme-qwen3-4b-r3` Q4_K_M + lookups (ours) | Existing A40 traces (verify); laptop llama.cpp (MCQ) | Re-score the A40 run 1 traces (2026-12-28) with the scorer of section 4. No new run. These rows are `ours-r3-lookups` (section 12). A new no-tools verify run of `ours-r3` is added (section 12). | New run, letter method |
 | Claude Haiku 5.5 | OpenRouter | New run, no tools | New run |
 | DeepSeek V4.1 Flash | OpenRouter | New run, no tools | New run |
 | Qwen3.7-Flash | OpenRouter | New run, no tools | New run |
@@ -45,7 +45,7 @@ The harness scores (`element_ok`, `no_answer_ok`) need an evidence store and too
 
 - Id families (all expected ids of the verify set): `HP:`, `MONDO:`, `GO:` (7 digits; `_` or a space also accepted after the prefix), `R-HSA-<digits>`, MeSH `D<6 to 9 digits>`. Matching ignores case.
 - The abstain phrases are a fixed list (`ABSTAIN_PHRASES` in `compare/score.py`). An answer with both an abstain phrase and an id is labelled "unclear" and counted as wrong; the report lists these rows for a check by hand.
-- For our model: the text is the final answer (statements, background and gaps). A `no_supported_answer` result with no id counts as an abstain. The `model_only` and `no_answer_model` labels reuse the judge verdicts of the A40 run (`model_only_ok`, `no_answer_ok`). No new judge call for ours.
+- For our model: the text is the final answer (statements, background and gaps). A `no_supported_answer` result with no id counts as an abstain. The `model_only` and `no_answer_model` labels reuse the judge verdicts of the A40 run (`model_only_ok`, `no_answer_ok`). No new judge call for the re-scored A40 rows (`ours-r3-lookups`). The no-tools verify run of `ours-r3` (section 12) calls the judge like the other contestants.
 - Headline measures per contestant: correct count, wrong-or-invented count, abstain count and unclear count, by kind.
 
 ## 5. MCQ by the letter method

@@ -271,7 +271,7 @@ def test_like_for_like_section_comes_first_with_two_tests(tmp_path):
         < text.index(T1)
         < text.index(T2)
         < text.index("## Contemporary models")
-        < text.index("## Verify set (own knowledge only)")
+        < text.index("## Verify set")
     )
 
 
@@ -348,7 +348,7 @@ def test_verify_table_includes_lookups_but_mcq_table_does_not(tmp_path):
 
 def test_headline_order(tmp_path):
     _lfl_verify(tmp_path)
-    verify = render_report(tmp_path, set_entries=SET).split("## Verify set (own knowledge only)")[1]
+    verify = render_report(tmp_path, set_entries=SET).split("## Verify set")[1]
     names = ("ours-r3", "ours-r3-lookups", "qwen3-4b-base", "haiku-5.5")
     order = [verify.index(f"| {n} |") for n in names]
     assert order == sorted(order)
@@ -373,3 +373,36 @@ def test_like_for_like_paired_tables_have_mcnemar_column(tmp_path):
     assert "| Right to wrong | McNemar p (exact, two-sided) |" in t1
     assert "| medqa | 3 | 0 | 66.7 | 66.7 | +0.0 | 1 | 1 | 1 |" in t1
     assert "differ" in t1
+
+
+def test_like_for_like_leaves_out_a_benchmark_when_one_side_has_no_mcq(tmp_path):
+    _lfl_verify(tmp_path)
+    _mcq(tmp_path, "ours-r3", "medqa", [_m("a", "A"), _m("b", "A")])
+    _mcq(tmp_path, "ours-r3-lookups", "medqa", [_m("a", "A")])
+    section = _lfl(render_report(tmp_path, set_entries=SET))
+    assert "| medqa |" not in section and "| Benchmark |" not in section
+    assert "| ours-r3 | 1 |" in section  # the verify rows stay
+
+
+def test_like_for_like_leaves_out_a_benchmark_when_ours_has_no_mcq(tmp_path):
+    _lfl_verify(tmp_path)
+    _mcq(tmp_path, "qwen3-4b-base", "medqa", [_m("a", "A"), _m("b", "A")])
+    (tmp_path / "lookup-sample").mkdir()
+    (tmp_path / "lookup-sample" / "medqa.json").write_text(json.dumps({"ids": ["a", "b"]}))
+    section = _lfl(render_report(tmp_path, set_entries=SET))
+    assert "| medqa |" not in section and "| Benchmark |" not in section
+
+
+def test_contemporary_verify_heading_and_caption(tmp_path):
+    _lfl_verify(tmp_path)
+    text = render_report(tmp_path, set_entries=SET)
+    assert "own knowledge only)" not in text
+    rest = text.split("## Verify set\n")[1]
+    assert "`ours-r3-lookups` used the database lookups (re-scored A40 traces)" in rest
+
+
+def test_like_for_like_captions(tmp_path):
+    _lfl_verify(tmp_path)
+    t1, t2 = _lfl(render_report(tmp_path, set_entries=SET)).split(T2)
+    assert "Verify set (no tools on either side):" in t1
+    assert "Verify set (ours with lookups, base own knowledge, no tools):" in t2

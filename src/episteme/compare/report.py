@@ -131,7 +131,7 @@ def _verify_row(name: str, s: dict, rows: list[dict], by_id: dict, has_set: bool
 
 def _verify_section(root: Path, names: list[str], set_entries: list[dict] | None) -> list[str]:
     by_id = {e["id"]: e for e in set_entries or []}
-    lines = ["## Verify set (own knowledge only)", "", _VERIFY_HEAD, _VERIFY_SEP]
+    lines = ["## Verify set", "", _VERIFY_HEAD, _VERIFY_SEP]
     kinds: dict[str, dict[str, str]] = {}
     for name in names:
         data = _load(root / name / "verify" / "results.json")
@@ -151,6 +151,9 @@ def _verify_section(root: Path, names: list[str], set_entries: list[dict] | None
         for kind in sorted(kinds):
             lines.append(f"| {kind} | " + " | ".join(kinds[kind].get(n, "-") for n in shown) + " |")
     lines += [
+        "",
+        "`ours-r3-lookups` used the database lookups (re-scored A40 traces); every other row "
+        "answered from its own knowledge, with no tools.",
         "",
         "Wrong includes the unclear rows (an answer with an id and an abstain phrase). "
         "Check the unclear rows by hand. Extra ids: rows labelled correct that also state an id "
@@ -356,11 +359,14 @@ def _paired(
     root: Path, a: str, b: str, bench: str, ids: set[str] | None
 ) -> tuple[list[str], int] | None:
     """The ids with an ok row on both sides, and the count of unpaired ids. ``ids`` None means
-    every id with an ok row on either side. None when neither side has an ok row."""
+    every id with an ok row on either side. None when a side has no ok row at all for the
+    benchmark (a missing run leaves its row out)."""
     ra, rb = _ok_rows(root, a, bench), _ok_rows(root, b, bench)
+    if not ra or not rb:
+        return None
     if ids is None:
         ids = set(ra) | set(rb)
-    if not ids or not (set(ra) | set(rb)) & ids:
+    if not ids:
         return None
     both = sorted(i for i in ids if i in ra and i in rb)
     return both, len(ids) - len(both)
@@ -408,9 +414,21 @@ def _like_for_like_section(root: Path, set_entries: list[dict] | None = None) ->
         "|---|---|---|---|---|---|---|---|---|",
     ]
     tests: list[str] = []
-    for title, ours, label, sampled in (
-        ("Test 1: Base Qwen3-4B against our model without lookups", OURS, "ours-r3", False),
-        ("Test 2: Base Qwen3-4B against our model with lookups", LOOKUPS, "with lookups", True),
+    for title, ours, label, sampled, vcap in (
+        (
+            "Test 1: Base Qwen3-4B against our model without lookups",
+            OURS,
+            "ours-r3",
+            False,
+            "Verify set (no tools on either side):",
+        ),
+        (
+            "Test 2: Base Qwen3-4B against our model with lookups",
+            LOOKUPS,
+            "with lookups",
+            True,
+            "Verify set (ours with lookups, base own knowledge, no tools):",
+        ),
     ):
         verify = _verify_rows(root, [ours, BASE], by_id, has_set)
         mcq: list[str] = []
@@ -426,7 +444,7 @@ def _like_for_like_section(root: Path, set_entries: list[dict] | None = None) ->
             continue
         tests += [f"### {title}", ""]
         if verify:
-            tests += ["Verify set (no tools for the base model):", "", _VERIFY_HEAD, _VERIFY_SEP]
+            tests += [vcap, "", _VERIFY_HEAD, _VERIFY_SEP]
             tests += [*verify, ""]
         if mcq:
             head = [h.format(a=label, b=BASE) for h in mcq_head]
@@ -442,8 +460,9 @@ def _like_for_like_section(root: Path, set_entries: list[dict] | None = None) ->
         "## Like for like: our model against base Qwen3-4B",
         "",
         "Base model: `Qwen/Qwen3-4B` (revision `1cfa9a72`), GGUF `Qwen3-4B-Q4_K_M.gguf`. Our "
-        "model is this base with our training. Same quantization, same items, same method: "
-        "only our training (and the lookups in test 2) differ. Only ok rows count in the "
+        "model is this base with our training. Same quantization (Q4_K_M) and same items. "
+        "Test 1 differs by our training only. Test 2 differs by our training, the lookups and "
+        "the harness prompt. Only ok rows count in the "
         "paired rows. A row with no answer counts as wrong. An id with no ok row on one side "
         "is left out of both and counted as unpaired. The McNemar test uses only the items where "
         "the two answers differ. A p below 0.05 means the difference is unlikely to be chance.",
