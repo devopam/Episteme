@@ -249,6 +249,7 @@ def retry_cut_mcq(
     cut_tokens: int,
     max_tokens: int,
     max_consecutive_errors: int = 5,
+    name: str | None = None,
 ) -> dict:
     """Ask once more, with ``max_tokens``, every ok row of ``items`` with no answer whose
     ``output_tokens`` reached ``cut_tokens`` and that was not retried before. A new reply
@@ -256,11 +257,15 @@ def retry_cut_mcq(
     call (``first_output_tokens`` keeps the first count) and marks the row ``retried``. A
     ``stopped`` reason of the MCQ run stays unless this run stops. A failed retry keeps the
     first row unchanged (counted in ``retry_errors``), so a rerun asks it again. Stops as
-    ``run_mcq_letter`` does."""
+    ``run_mcq_letter`` does. A row with a stored ``prompt`` (the lookup rows of spec section
+    11) is asked with that prompt, else with ``format_prompt(item)``. ``name`` is the
+    contestant of the file when it is not the contestant of the client (``ours-r3-lookups``
+    asked through ``ours-r3``)."""
     out = Path(out)
     path = out / f"{benchmark}.json"
     contestant = client.contestant
-    old = _load_own(path, contestant.name, contestant.model)
+    name = name or contestant.name
+    old = _load_own(path, name, contestant.model)
     current = {i.id for i in items}
     rows = {r["id"]: r for r in old.get("rows", []) if r["id"] in current}
     extra = [r for r in old.get("rows", []) if r["id"] not in current]
@@ -271,7 +276,7 @@ def retry_cut_mcq(
 
     def snapshot() -> dict:
         return _summary(
-            benchmark, contestant.name, contestant.model, items, rows, extra, stopped, retry_errors
+            benchmark, name, contestant.model, items, rows, extra, stopped, retry_errors
         )
 
     try:
@@ -285,7 +290,8 @@ def retry_cut_mcq(
                 or (row.get("output_tokens") or 0) < cut_tokens
             ):
                 continue
-            messages = [{"role": "user", "content": format_prompt(item)}]
+            prompt = row.get("prompt") or format_prompt(item)
+            messages = [{"role": "user", "content": prompt}]
             try:
                 reply = client.chat(messages, max_tokens=max_tokens, item_id=item.id)
             except BudgetStop:

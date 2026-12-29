@@ -353,3 +353,146 @@ def test_cli_mcq_retry_uses_cut_and_retry_limits(env, monkeypatch):
     assert fake.max_tokens == [48]  # compare_mcq_retry_max_tokens; cut = compare_mcq_max_tokens
     data = json.loads((out_dir / "medqa.json").read_text())
     assert data["retried"] == 1 and "retried=1" in out
+
+
+class _Trace:
+    def events(self, kind=None):
+        return []
+
+    def write(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+        return path
+
+
+class _LookupRun:
+    def __init__(self):
+        self.questions = []
+
+    def __call__(self, question, **kwargs):
+        self.questions.append(question)
+        return SimpleNamespace(
+            status="answered", final=SimpleNamespace(text="found"), trace=_Trace(), seconds=1.0
+        )
+
+
+def _lookup_env(env, monkeypatch, check=None, n=3):
+    root, _ = env
+    from episteme.train.mcq import MCQItem
+
+    items = [MCQItem(f"q{i}", "Q?", {"A": "x", "B": "y"}, "A") for i in range(n)]
+    monkeypatch.setattr(cli, "load_items", lambda b, p, **kw: items)
+    monkeypatch.setattr(
+        cli.config,
+        "get_settings",
+        lambda: _settings(compare_lookup_sample=2, compare_lookup_seed=11),
+    )
+    run = _LookupRun()
+    closed = []
+    parts = {
+        "check": check or (lambda s: {}),
+        "model_factory": lambda s: "model",
+        "db_factory": lambda s: SimpleNamespace(close=lambda: closed.append(True)),
+        "run": run,
+    }
+    monkeypatch.setattr(cli, "_harness", lambda: parts)
+    seen = {}
+
+    def fake_client_for(c, s, ledger, session=None):
+        seen["contestant"] = c
+        fake = FakeClient()
+        fake.contestant = c
+        seen["client"] = fake
+        return fake
+
+    monkeypatch.setattr(cli, "client_for", fake_client_for)
+    data = root / "d.jsonl"
+    data.write_text("data\n")
+    argv = ["mcq-lookups", "--benchmark", "medqa", "--data", str(data), "--root", str(root)]
+    return root, argv, run, seen, closed
+
+
+def test_cli_mcq_lookups_wires_settings_and_contestant(env, monkeypatch):
+    root, argv, run, seen, closed = _lookup_env(env, monkeypatch)
+    code, out, err = _run(argv)
+    assert code == 0, err
+    assert seen["contestant"].name == "ours-r3"
+    assert seen["client"].max_tokens == [16, 16]  # compare_mcq_max_tokens, sample of 2
+    assert len(run.questions) == 2 and closed == [True]
+    sample = json.loads((root / "lookup-sample" / "medqa.json").read_text())
+    assert sample["size"] == 2 and sample["seed"] == 11 and len(sample["ids"]) == 2
+    data = json.loads((root / "ours-r3-lookups" / "mcq" / "medqa.json").read_text())
+    assert data["contestant"] == "ours-r3-lookups" and data["model"] == "qwen3-4b-r3"
+    assert "mcq ours-r3-lookups medqa: n=2" in out
+
+
+def test_cli_mcq_lookups_server_not_ready_exits_3(env, monkeypatch):
+    from episteme.harness.qa.model import ServerNotReady
+
+    def down(settings):
+        raise ServerNotReady("model server not reachable")
+
+    root, argv, run, _, closed = _lookup_env(env, monkeypatch, check=down)
+    code, _, err = _run(argv)
+    assert code == 3 and "not reachable" in err
+    assert run.questions == [] and closed == []
+
+
+def test_cli_mcq_lookups_db_config_error_exits_3(env, monkeypatch):
+    root, argv, run, _, _ = _lookup_env(env, monkeypatch)
+
+    def no_db(settings):
+        raise cli.config.ConfigError("reader database settings incomplete")
+
+    cli._harness()["db_factory"] = no_db
+    code, _, err = _run(argv)
+    assert code == 3 and "reader database" in err and run.questions == []
+
+
+def test_cli_mcq_retry_of_lookup_rows_uses_ours_r3_client(env, monkeypatch):
+    root, argv, _, seen, _ = _lookup_env(env, monkeypatch)
+    out_dir = root / "ours-r3-lookups" / "mcq"
+    out_dir.mkdir(parents=True)
+    row = {
+        "id": "q1",
+        "pred": None,
+        "answer": "A",
+        "status": "ok",
+        "text": "long",
+        "output_tokens": 16,
+        "prompt": "stored prompt",
+    }
+    (out_dir / "medqa.json").write_text(
+        json.dumps({"contestant": "ours-r3-lookups", "model": "qwen3-4b-r3", "rows": [row]})
+    )
+    retry = ["mcq-retry", "--contestant", "ours-r3-lookups", "--benchmark", "medqa"]
+    code, out, err = _run(retry + ["--data", str(root / "d.jsonl"), "--root", str(root)])
+    assert code == 0, err
+    assert seen["contestant"].name == "ours-r3" and seen["client"].max_tokens == [48]
+    data = json.loads((out_dir / "medqa.json").read_text())
+    assert data["contestant"] == "ours-r3-lookups" and data["retried"] == 1
+    reparse = ["mcq-reparse", "--contestant", "ours-r3-lookups", "--benchmark", "medqa"]
+    code, _, err = _run(reparse + ["--data", str(root / "d.jsonl"), "--root", str(root)])
+    assert code == 0, err
+
+
+def test_open_reader_db_refuses_a_database_that_cannot_open():
+    closed = []
+
+    class DownDB:
+        def _rows(self, query, params):
+            raise OSError("connection refused\nmore detail")
+
+        def close(self):
+            closed.append(True)
+
+    with pytest.raises(RuntimeError, match="reader database cannot open: connection refused$"):
+        cli._open_reader_db(SimpleNamespace(), make=lambda s: DownDB())
+    assert closed == [True]
+
+    class UpDB(DownDB):
+        def _rows(self, query, params):
+            return [{"?column?": 1}]
+
+    db = UpDB()
+    assert cli._open_reader_db(SimpleNamespace(), make=lambda s: db) is db

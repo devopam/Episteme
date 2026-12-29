@@ -332,3 +332,46 @@ def test_retry_cut_mcq_keeps_the_stop_of_the_mcq_run(tmp_path):
         "medqa", items, CutClient({"q0": ("A", 2)}), tmp_path, cut_tokens=256, max_tokens=1024
     )
     assert out["stopped"] == "budget" and out["retried"] == 1 and out["correct"] == 1
+
+
+def test_retry_cut_mcq_sends_the_stored_prompt_of_a_row(tmp_path):
+    items = _cut_file(tmp_path)
+    path = tmp_path / "medqa.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for row in data["rows"]:
+        if row["id"] == "q1":
+            row["prompt"] = "stored prompt with findings"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    seen = {}
+
+    class Recorder(CutClient):
+        def chat(self, messages, *, max_tokens, item_id):
+            seen[item_id] = messages
+            return super().chat(messages, max_tokens=max_tokens, item_id=item_id)
+
+    c = Recorder({"q1": ("B", 1), "q3": ("C", 1)})
+    out = retry_cut_mcq("medqa", items, c, tmp_path, cut_tokens=256, max_tokens=1024)
+    assert seen["q1"] == [{"role": "user", "content": "stored prompt with findings"}]
+    assert seen["q3"] == [{"role": "user", "content": format_prompt(items[3])}]
+    rows = {r["id"]: r for r in out["rows"]}
+    assert rows["q1"]["prompt"] == "stored prompt with findings"
+
+
+def test_retry_cut_mcq_file_name_other_than_the_client(tmp_path):
+    items = _items()
+    first = CutClient({"q0": ("Thinking", 256), "q1": ("A", 1), "q2": ("B", 1), "q3": ("C", 1)})
+    run_mcq_letter("medqa", items, first, tmp_path, max_tokens=256)
+    path = tmp_path / "medqa.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["contestant"] = "fake-lookups"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    out = retry_cut_mcq(
+        "medqa",
+        items,
+        CutClient({"q0": ("A", 2)}),
+        tmp_path,
+        cut_tokens=256,
+        max_tokens=1024,
+        name="fake-lookups",
+    )
+    assert out["contestant"] == "fake-lookups" and out["retried"] == 1

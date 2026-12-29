@@ -220,6 +220,10 @@ DEFAULT_COMPARE_MCQ_RETRY_MAX_TOKENS = 1024
 # Error rows in a row after which a comparison run stops with ``stopped: "errors"``
 # (EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS).
 DEFAULT_COMPARE_MAX_CONSECUTIVE_ERRORS = 5
+# Lookups on an MCQ sample (spec section 11): items drawn per benchmark and the seed of the
+# draw (EPISTEME_COMPARE_LOOKUP_SAMPLE, EPISTEME_COMPARE_LOOKUP_SEED).
+DEFAULT_COMPARE_LOOKUP_SAMPLE = 100
+DEFAULT_COMPARE_LOOKUP_SEED = 20261229
 DEFAULT_HARNESS_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_HARNESS_MAX_TOOL_CALLS = 24
 # Question-answering harness (src/episteme/harness/qa).
@@ -945,6 +949,8 @@ class Settings:
     compare_mcq_max_tokens: int = DEFAULT_COMPARE_MCQ_MAX_TOKENS
     compare_mcq_retry_max_tokens: int = DEFAULT_COMPARE_MCQ_RETRY_MAX_TOKENS
     compare_max_consecutive_errors: int = DEFAULT_COMPARE_MAX_CONSECUTIVE_ERRORS
+    compare_lookup_sample: int = DEFAULT_COMPARE_LOOKUP_SAMPLE
+    compare_lookup_seed: int = DEFAULT_COMPARE_LOOKUP_SEED
     # SFT teacher and tool harness (spec sections 9.3 and 10). The API key is a secret:
     # it stays out of repr and logs.
     teacher_base_url: str | None = None
@@ -1349,6 +1355,12 @@ def get_settings() -> Settings:
         ),
         compare_max_consecutive_errors=_get_positive_int_or_default(
             "EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS", DEFAULT_COMPARE_MAX_CONSECUTIVE_ERRORS
+        ),
+        compare_lookup_sample=_get_positive_int_or_default(
+            "EPISTEME_COMPARE_LOOKUP_SAMPLE", DEFAULT_COMPARE_LOOKUP_SAMPLE
+        ),
+        compare_lookup_seed=_get_positive_int_or_default(
+            "EPISTEME_COMPARE_LOOKUP_SEED", DEFAULT_COMPARE_LOOKUP_SEED
         ),
         teacher_base_url=_get("TEACHER_BASE_URL"),
         teacher_api_key=_get("EPISTEME_TEACHER_API_KEY"),

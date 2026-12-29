@@ -6,10 +6,14 @@
 
 Commands: ``models`` (list the API model ids and prices, no key, no cost), ``verify``,
 ``mcq``, ``mcq-reparse`` (read the stored MCQ replies again, no call), ``mcq-retry`` (ask
-again the MCQ rows cut at the token limit with no answer), ``ours`` (re-score the
-traces of our own run), ``report`` and ``spent``.
+again the MCQ rows cut at the token limit with no answer), ``mcq-lookups`` (our model with
+database lookups on an MCQ sample, spec section 11; rows of contestant ``ours-r3-lookups``),
+``ours`` (re-score the traces of our own run), ``report`` and ``spent``.
+``mcq-reparse`` and ``mcq-retry`` accept ``--contestant ours-r3-lookups``: the retry asks
+through the ``ours-r3`` endpoint and sends the stored prompt with the findings.
 Exit codes: 0 done; 1 ``models`` found a missing id; 2 budget stop; 3 input error (one
-line on stderr that names no secret); 4 the run stopped on repeated errors
+line on stderr that names no secret; for ``mcq-lookups`` also a model server that is not
+ready or a reader database that cannot open); 4 the run stopped on repeated errors
 (``EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS`` in a row) or on HTTP 401, 402 or 403.
 """
 
@@ -18,11 +22,13 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 from typing import Any, TextIO
 
 from episteme import config
 from episteme.compare.client import BudgetStop, Ledger, client_for, load_contestants
+from episteme.compare.lookups import LOOKUPS, draw_sample, run_mcq_lookups
 from episteme.compare.mcq import reparse_mcq, retry_cut_mcq, run_mcq_letter
 from episteme.compare.ours import CONTESTANT as OURS
 from episteme.compare.ours import rescore_ours
@@ -114,6 +120,44 @@ def _contestant(name: str) -> Any:
     return table[name]
 
 
+def _mcq_target(name: str) -> tuple[str, Any]:
+    """(file contestant, client contestant): the lookup rows are asked through ``ours-r3``."""
+    if name == LOOKUPS:
+        return LOOKUPS, _contestant(OURS)
+    contestant = _contestant(name)
+    return contestant.name, contestant
+
+
+def _open_reader_db(settings: Any, make: Callable[[Any], Any] | None = None) -> Any:
+    """The reader database of the harness, opened now: ``ReaderDB`` connects only at its
+    first call, and a database that cannot open would turn every harness run into an error
+    row. A failed open raises ``RuntimeError`` (exit 3) with the first line of the error."""
+    if make is None:
+        from episteme.harness.qa.__main__ import _default_db as make
+    db = make(settings)
+    try:
+        db._rows("SELECT 1", ())
+    except Exception as exc:
+        db.close()
+        line = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
+        raise RuntimeError(f"reader database cannot open: {line}") from None
+    return db
+
+
+def _harness() -> dict[str, Callable[..., Any]]:
+    """The harness parts of ``mcq-lookups`` (imported here: the harness pulls in its model
+    and database stack)."""
+    from episteme.harness.qa.model import build_model, check_server
+    from episteme.harness.qa.run import run_question
+
+    return {
+        "check": check_server,
+        "model_factory": build_model,
+        "db_factory": _open_reader_db,
+        "run": run_question,
+    }
+
+
 def _ledger(root: Path, settings: Any) -> Ledger:
     return Ledger(root / "spend.jsonl", settings.compare_budget_usd)
 
@@ -174,29 +218,60 @@ def _cmd_mcq(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
 
 def _cmd_mcq_reparse(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
     root = Path(args.root)
-    contestant = _contestant(args.contestant)
-    payload = reparse_mcq(
-        args.benchmark, _mcq_items(args), root / contestant.name / "mcq", contestant=contestant.name
-    )
-    _print_mcq(contestant.name, payload, args.benchmark, out)
+    name, _ = _mcq_target(args.contestant)
+    payload = reparse_mcq(args.benchmark, _mcq_items(args), root / name / "mcq", contestant=name)
+    _print_mcq(name, payload, args.benchmark, out)
     return 0
 
 
 def _cmd_mcq_retry(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
     root = Path(args.root)
-    contestant = _contestant(args.contestant)
+    name, contestant = _mcq_target(args.contestant)
     items = _mcq_items(args)
     client = client_for(contestant, settings, _ledger(root, settings))
     payload = retry_cut_mcq(
         args.benchmark,
         items,
         client,
-        root / contestant.name / "mcq",
+        root / name / "mcq",
         cut_tokens=settings.compare_mcq_max_tokens,
         max_tokens=settings.compare_mcq_retry_max_tokens,
         max_consecutive_errors=settings.compare_max_consecutive_errors,
+        name=name,
     )
-    _print_mcq(contestant.name, payload, args.benchmark, out)
+    _print_mcq(name, payload, args.benchmark, out)
+    return _STOP_EXIT.get(payload.get("stopped"), 0)
+
+
+def _cmd_mcq_lookups(args: argparse.Namespace, settings: Any, out: TextIO) -> int:
+    from episteme.harness.qa.model import ServerNotReady
+
+    root = Path(args.root)
+    contestant = _contestant(OURS)
+    items = draw_sample(
+        args.benchmark,
+        _mcq_items(args),
+        Path(args.data),
+        root,
+        size=settings.compare_lookup_sample,
+        seed=settings.compare_lookup_seed,
+    )
+    client = client_for(contestant, settings, _ledger(root, settings))
+    try:
+        payload = run_mcq_lookups(
+            args.benchmark,
+            items,
+            client,
+            root,
+            settings=settings,
+            **_harness(),
+            today=date.today(),
+            max_tokens=settings.compare_mcq_max_tokens,
+            max_consecutive_errors=settings.compare_max_consecutive_errors,
+        )
+    except ServerNotReady as exc:
+        raise RuntimeError(f"model server not ready: {exc}") from None
+    _print_mcq(LOOKUPS, payload, args.benchmark, out)
     return _STOP_EXIT.get(payload.get("stopped"), 0)
 
 
@@ -299,6 +374,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--data", required=True)
     p.add_argument("--root", required=True)
     p.add_argument("--cop-base", type=int, default=1, choices=[0, 1])
+    p = sub.add_parser(
+        "mcq-lookups", help="our model with database lookups on an MCQ sample (local only)"
+    )
+    p.add_argument("--benchmark", required=True, choices=["medqa", "medmcqa", "pubmedqa"])
+    p.add_argument("--data", required=True)
+    p.add_argument("--root", required=True)
+    p.add_argument("--cop-base", type=int, default=1, choices=[0, 1])
     p = sub.add_parser("ours", help="re-score our own harness results")
     p.add_argument("--results", required=True)
     p.add_argument("--set", required=True)
@@ -318,6 +400,7 @@ _COMMANDS = {
     "mcq": _cmd_mcq,
     "mcq-reparse": _cmd_mcq_reparse,
     "mcq-retry": _cmd_mcq_retry,
+    "mcq-lookups": _cmd_mcq_lookups,
     "ours": _cmd_ours,
     "report": _cmd_report,
     "spent": _cmd_spent,
