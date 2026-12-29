@@ -425,6 +425,22 @@ def test_cli_mcq_lookups_wires_settings_and_contestant(env, monkeypatch):
     assert data["contestant"] == "ours-r3-lookups" and data["model"] == "qwen3-4b-r3"
     assert "mcq ours-r3-lookups medqa: n=2" in out
     assert "harness=answered:2,no_supported_answer:0,limit:0,over_context:0,error:0" in out
+    assert "tool_errors=0/0 all_tool_calls_failed=0" in out
+
+
+def test_print_mcq_counts_tool_errors():
+    import io
+
+    rows = [
+        {"harness_status": "no_supported_answer", "tool_calls": 2, "tool_errors": 2},
+        {"harness_status": "answered", "tool_calls": 3, "tool_errors": 1},
+        {"harness_status": "answered", "tool_calls": 1},  # an old row with no count
+        {"status": "error"},
+    ]
+    payload = {"n": 3, "accuracy_percent": 50.0, "no_answer": 0, "rows": rows}
+    buf = io.StringIO()
+    cli._print_mcq("ours-r3-lookups", payload, "medqa", buf, harness=True)
+    assert "tool_errors=3/6 all_tool_calls_failed=1" in buf.getvalue()
 
 
 def test_cli_mcq_lookups_server_not_ready_exits_3(env, monkeypatch):

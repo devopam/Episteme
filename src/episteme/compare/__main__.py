@@ -29,7 +29,12 @@ from typing import Any, TextIO
 
 from episteme import config
 from episteme.compare.client import BudgetStop, Ledger, client_for, load_contestants
-from episteme.compare.lookups import LOOKUPS, draw_sample, run_mcq_lookups
+from episteme.compare.lookups import (
+    LOOKUPS,
+    all_tool_calls_failed,
+    draw_sample,
+    run_mcq_lookups,
+)
 from episteme.compare.mcq import reparse_mcq, retry_cut_mcq, run_mcq_letter
 from episteme.compare.ours import CONTESTANT as OURS
 from episteme.compare.ours import rescore_ours
@@ -234,6 +239,11 @@ def _print_mcq(
             str(k) for k in counts if k not in _HARNESS_STATUSES
         )
         line += " harness=" + ",".join(f"{k}:{counts.get(k, 0)}" for k in names)
+        steps = [r for r in payload["rows"] if "harness_status" in r]
+        calls = sum(int(r.get("tool_calls") or 0) for r in steps)
+        errored = sum(int(r.get("tool_errors") or 0) for r in steps)
+        failed = sum(all_tool_calls_failed(r) for r in steps)
+        line += f" tool_errors={errored}/{calls} all_tool_calls_failed={failed}"
         line += f" stopped={payload.get('stopped')}"
     print(line, file=out)
 

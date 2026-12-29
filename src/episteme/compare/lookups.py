@@ -13,7 +13,10 @@ size, seed or data file. ``run_mcq_lookups`` asks each item in two steps:
 
 The rows go to ``ROOT/ours-r3-lookups/mcq/<benchmark>.json`` with the fields of
 ``run_mcq_letter`` and ``prompt`` (the step 2 user message, which ``retry_cut_mcq`` sends
-again), ``findings``, ``harness_status``, ``tool_calls``, ``harness_seconds`` and ``trace``.
+again), ``findings``, ``harness_status``, ``tool_calls``, ``tool_errors``,
+``harness_seconds`` and ``trace``. A tool exception does not end the harness run: it becomes
+a ``tool error:`` note of that call (harness ruling R6). ``tool_errors`` counts these calls, and
+a row whose tool calls all errored counts as a harness failure (``harness_failed``).
 The harness parts (``check``, ``model_factory``, ``db_factory``, ``run``) are injected.
 """
 
@@ -36,6 +39,7 @@ LOOKUPS = "ours-r3-lookups"
 FINDINGS_HEADER = "\n\nFindings from the database lookups:\n"
 NOTHING_FOUND = "The lookups found nothing."
 _FINDING_STATUSES = frozenset({"answered", "no_supported_answer"})
+_TOOL_ERROR = "tool error:"  # the gap prefix of a tool exception (harness tools.py, R6)
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -91,6 +95,33 @@ def _trace_name(item_id: str) -> str:
     return f"{safe}-{hashlib.sha256(item_id.encode('utf-8')).hexdigest()[:10]}.json"
 
 
+def _is_tool_error(note: Any) -> bool:
+    """A ``tool error:`` note: plain text (``verify`` mode) or redacted ``{label, hmac}``."""
+    if isinstance(note, dict):
+        return note.get("label") == _TOOL_ERROR
+    return isinstance(note, str) and _TOOL_ERROR in note
+
+
+def count_tool_errors(events: list[dict[str, Any]]) -> int:
+    """The ``tool_call`` events with at least one ``tool error:`` note."""
+    return sum(any(_is_tool_error(n) for n in e.get("notes") or []) for e in events)
+
+
+def all_tool_calls_failed(row: dict[str, Any]) -> bool:
+    """True when the row made tool calls and every one errored."""
+    calls = int(row.get("tool_calls") or 0)
+    return calls > 0 and int(row.get("tool_errors") or 0) >= calls
+
+
+def harness_failed(row: dict[str, Any]) -> bool:
+    """True when step 1 gave no lookups: ``harness_status`` ``"error"``, or tool calls were
+    made and every one errored. Such a row counts toward the harness-error stop, and a
+    rerun asks it again. A row with no step 1 fields is False."""
+    if "harness_status" not in row:
+        return False
+    return row["harness_status"] == "error" or all_tool_calls_failed(row)
+
+
 def _findings(result: Any) -> str:
     final = getattr(result, "final", None)
     text = getattr(final, "text", None) if final is not None else None
@@ -116,11 +147,11 @@ def run_mcq_lookups(
 ) -> dict:
     """Ask every item not yet ok in two steps (module doc) and return the file payload.
     Resume, stops and the file follow ``run_mcq_letter``: ok rows are kept, missing and error
-    rows (and ok rows with ``harness_status`` ``"error"``) are asked again; a file of another
+    rows (and ok rows that ``harness_failed``) are asked again; a file of another
     contestant or model is refused (ValueError);
     ``BudgetStop`` gives ``stopped: "budget"``, ``stop_reason`` gives ``"errors"`` or
-    ``"auth"``, and ``max_consecutive_errors`` rows in a row with ``harness_status``
-    ``"error"`` give ``"errors"`` (the rows stay scored). Any exception of step 1 or step 2
+    ``"auth"``, and ``max_consecutive_errors`` rows in a row that ``harness_failed`` give
+    ``"errors"`` (the rows stay scored). Any exception of step 1 or step 2
     gives an error row; a step 2 error row keeps the step 1 fields (``trace`` among them).
     ``check`` raises (``ServerNotReady``) and ``db_factory`` raises (``ConfigError``) before
     any row is asked; the database is closed in ``finally``."""
@@ -133,11 +164,9 @@ def run_mcq_lookups(
     old_ok: list[dict] = []
     if path.exists():
         old = _load_own(path, LOOKUPS, model_name)
-        # An ok row whose harness ended in ``error`` had no lookups: ask it again.
+        # An ok row whose harness failed had no lookups: ask it again.
         old_ok = [
-            r
-            for r in old.get("rows", [])
-            if r.get("status") == "ok" and r.get("harness_status") != "error"
+            r for r in old.get("rows", []) if r.get("status") == "ok" and not harness_failed(r)
         ]
         rows = {r["id"]: r for r in old_ok}
     current = {i.id for i in items}
@@ -172,13 +201,15 @@ def run_mcq_lookups(
                     server=server,
                 )
                 trace = result.trace.write(traces / _trace_name(item.id))
+                calls = result.trace.events("tool_call")
                 findings = _findings(result)
                 prompt = question + FINDINGS_HEADER + findings
                 step1 = {
                     "prompt": prompt,
                     "findings": findings,
                     "harness_status": result.status,
-                    "tool_calls": len(result.trace.events("tool_call")),
+                    "tool_calls": len(calls),
+                    "tool_errors": count_tool_errors(calls),
                     "harness_seconds": result.seconds,
                     "trace": str(trace),
                 }
@@ -208,13 +239,12 @@ def run_mcq_lookups(
                     "cost_usd": reply.cost_usd,
                     **step1,
                 }
-            # A harness that fails on every question gives scored rows with no lookups:
-            # stop after ``max_consecutive_errors`` harness errors in a row. ``limit`` and
-            # ``over_context`` are outcomes of one question and reset the count.
+            # A harness that fails on every question (or a database whose every tool call
+            # errors) gives scored rows with no lookups: stop after ``max_consecutive_errors``
+            # such rows in a row. ``limit`` and ``over_context`` are outcomes of one question
+            # and reset the count.
             if "harness_status" in step1:
-                harness_errors_in_row = (
-                    harness_errors_in_row + 1 if step1["harness_status"] == "error" else 0
-                )
+                harness_errors_in_row = harness_errors_in_row + 1 if harness_failed(step1) else 0
                 if not stopped and harness_errors_in_row >= max_consecutive_errors:
                     stopped = "errors"
             _write(out, benchmark, snapshot())  # one item takes minutes: write each row

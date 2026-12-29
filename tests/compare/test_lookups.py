@@ -6,7 +6,13 @@ from types import SimpleNamespace
 import pytest
 
 from episteme.compare.client import BudgetStop, Contestant, Reply
-from episteme.compare.lookups import LOOKUPS, draw_sample, run_mcq_lookups
+from episteme.compare.lookups import (
+    LOOKUPS,
+    count_tool_errors,
+    draw_sample,
+    harness_failed,
+    run_mcq_lookups,
+)
 from episteme.train.mcq import MCQItem, format_prompt
 
 LETTERS = ("A", "B", "C", "D")
@@ -21,11 +27,20 @@ def _items(n=4, answers=None):
 
 
 class FakeTrace:
-    def __init__(self, calls=2):
+    """``errors`` of the ``calls`` tool calls carry a ``tool error:`` note (tools.py R6)."""
+
+    def __init__(self, calls=2, errors=0):
         self.calls = calls
+        self.errors = errors
 
     def events(self, kind=None):
-        return [{"kind": "tool_call"}] * self.calls if kind == "tool_call" else []
+        if kind != "tool_call":
+            return []
+        bad = {"kind": "tool_call", "tool": "drug", "notes": ["tool error: drug: db gone"]}
+        good = {"kind": "tool_call", "tool": "drug", "notes": ["period not given"]}
+        return [dict(bad) for _ in range(self.errors)] + [
+            dict(good) for _ in range(self.calls - self.errors)
+        ]
 
     def write(self, path):
         p = Path(path)
@@ -34,9 +49,10 @@ class FakeTrace:
         return p
 
 
-def _result(status="answered", text="HP:0001 found", calls=2):
+def _result(status="answered", text="HP:0001 found", calls=2, errors=0):
     final = None if text is None else SimpleNamespace(text=text)
-    return SimpleNamespace(status=status, final=final, trace=FakeTrace(calls), seconds=1.5)
+    trace = FakeTrace(calls, errors)
+    return SimpleNamespace(status=status, final=final, trace=trace, seconds=1.5)
 
 
 class FakeRun:
@@ -311,3 +327,73 @@ def test_run_mcq_lookups_rerun_asks_again_ok_rows_with_a_harness_error(tmp_path)
     path = tmp_path / LOOKUPS / "mcq" / "medqa.json"
     rows = {r["id"]: r for r in json.loads(path.read_text(encoding="utf-8"))["rows"]}
     assert rows["q1"]["harness_status"] == "answered"
+
+
+# -- tool errors (every tool exception is a ``tool error:`` gap, not a harness error) ----
+
+
+def test_count_tool_errors_reads_plain_and_redacted_notes():
+    events = [
+        {"kind": "tool_call", "notes": ["period not given", "tool error: drug: boom"]},
+        {"kind": "tool_call", "notes": [{"label": "tool error:", "hmac": "x"}]},
+        {"kind": "tool_call", "notes": ["period not given"]},
+        {"kind": "tool_call"},
+    ]
+    assert count_tool_errors(events) == 2
+
+
+@pytest.mark.parametrize(
+    ("row", "failed"),
+    [
+        ({"harness_status": "error", "tool_calls": 0, "tool_errors": 0}, True),
+        ({"harness_status": "no_supported_answer", "tool_calls": 2, "tool_errors": 2}, True),
+        ({"harness_status": "no_supported_answer", "tool_calls": 3, "tool_errors": 1}, False),
+        ({"harness_status": "no_supported_answer", "tool_calls": 0, "tool_errors": 0}, False),
+        ({"harness_status": "answered", "tool_calls": 2}, False),  # an old row
+        ({"status": "error"}, False),  # no step 1 fields
+    ],
+)
+def test_harness_failed(row, failed):
+    assert harness_failed(row) is failed
+
+
+def test_run_mcq_lookups_stores_tool_errors(tmp_path):
+    run = FakeRun(default=_result(calls=3, errors=1))
+    out, _, _ = _go(_items(1), FakeClient(), tmp_path, run=run)
+    row = out["rows"][0]
+    assert row["tool_calls"] == 3 and row["tool_errors"] == 1
+
+
+def test_run_mcq_lookups_stops_when_every_tool_call_errors(tmp_path):
+    client = FakeClient()
+    run = FakeRun(default=_result("no_supported_answer", "nothing found", calls=2, errors=2))
+    out, _, db = _go(_items(7), client, tmp_path, run=run)
+    assert out["stopped"] == "errors" and len(client.calls) == 5
+    assert len(out["rows"]) == 5 and out["errors"] == 0
+    assert all(r["tool_errors"] == 2 and r["tool_calls"] == 2 for r in out["rows"])
+    assert db.closed
+
+
+def test_run_mcq_lookups_some_tool_calls_ok_is_not_a_harness_error(tmp_path):
+    run = FakeRun(default=_result("no_supported_answer", "nothing found", calls=3, errors=1))
+    out, _, _ = _go(_items(7), FakeClient(), tmp_path, run=run)
+    assert out["stopped"] is None and out["n"] == 7
+
+
+def test_run_mcq_lookups_step2_error_keeps_tool_errors(tmp_path):
+    client = FakeClient({"q0": RuntimeError("server gone")})
+    run = FakeRun(default=_result(calls=2, errors=1))
+    out, _, _ = _go(_items(1), client, tmp_path, run=run)
+    row = out["rows"][0]
+    assert row["status"] == "error" and row["tool_errors"] == 1
+
+
+def test_run_mcq_lookups_rerun_asks_again_rows_where_every_tool_call_errored(tmp_path):
+    items = _items(3)
+    bad = _result("no_supported_answer", "nothing found", calls=2, errors=2)
+    _go(items, FakeClient(), tmp_path, run=FakeRun({format_prompt(items[1]): bad}))
+    second = FakeClient()
+    out, run, _ = _go(items, second, tmp_path, run=FakeRun())
+    assert second.calls == ["q1"] and len(run.questions) == 1
+    rows = {r["id"]: r for r in out["rows"]}
+    assert rows["q1"]["tool_errors"] == 0 and out["n"] == 3
