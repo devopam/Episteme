@@ -87,6 +87,7 @@ def _summary(
     rows: dict[str, dict],
     extra: list[dict],
     stopped: str | None,
+    retry_errors: int = 0,
 ) -> dict:
     """The file payload: the summary covers the rows of ``items``; ``extra`` (old ok rows of
     items outside this run) is kept after them and is not counted."""
@@ -102,6 +103,8 @@ def _summary(
         "accuracy_percent": round(100 * correct / len(ok), 1) if ok else 0.0,
         "no_answer": sum(1 for r in ok if r["pred"] is None),
         "errors": sum(1 for r in ordered if r["status"] == "error"),
+        "retried": sum(1 for r in ordered if r.get("retried")),
+        "retry_errors": retry_errors,
         "cost_usd": sum(r.get("cost_usd", 0.0) for r in ordered),
         "stopped": stopped,
         "rows": ordered + extra,
@@ -235,3 +238,84 @@ def reparse_mcq(benchmark: str, items: list[MCQItem], out: Path, *, contestant: 
     )
     _write(out, benchmark, payload)
     return payload
+
+
+def retry_cut_mcq(
+    benchmark: str,
+    items: list[MCQItem],
+    client: Client,
+    out: Path,
+    *,
+    cut_tokens: int,
+    max_tokens: int,
+    max_consecutive_errors: int = 5,
+) -> dict:
+    """Ask once more, with ``max_tokens``, every ok row of ``items`` with no answer whose
+    ``output_tokens`` reached ``cut_tokens`` and that was not retried before. A new reply
+    replaces the text and the answer, adds its tokens and its cost to those of the first
+    call (``first_output_tokens`` keeps the first count) and marks the row ``retried``. A
+    ``stopped`` reason of the MCQ run stays unless this run stops. A failed retry keeps the
+    first row unchanged (counted in ``retry_errors``), so a rerun asks it again. Stops as
+    ``run_mcq_letter`` does."""
+    out = Path(out)
+    path = out / f"{benchmark}.json"
+    contestant = client.contestant
+    old = _load_own(path, contestant.name, contestant.model)
+    current = {i.id for i in items}
+    rows = {r["id"]: r for r in old.get("rows", []) if r["id"] in current}
+    extra = [r for r in old.get("rows", []) if r["id"] not in current]
+    stopped: str | None = old.get("stopped")  # a stop of the MCQ run stays visible
+    retry_errors = 0
+    errors_in_row = 0
+    asked = 0
+
+    def snapshot() -> dict:
+        return _summary(
+            benchmark, contestant.name, contestant.model, items, rows, extra, stopped, retry_errors
+        )
+
+    try:
+        for item in items:
+            row = rows.get(item.id)
+            if (
+                row is None
+                or row.get("status") != "ok"
+                or row.get("pred") is not None
+                or row.get("retried")
+                or (row.get("output_tokens") or 0) < cut_tokens
+            ):
+                continue
+            messages = [{"role": "user", "content": format_prompt(item)}]
+            try:
+                reply = client.chat(messages, max_tokens=max_tokens, item_id=item.id)
+            except BudgetStop:
+                stopped = "budget"
+                break
+            except Exception as exc:
+                retry_errors += 1
+                errors_in_row += 1
+                reason = stop_reason(exc, errors_in_row, max_consecutive_errors)
+                if reason:
+                    stopped = reason
+                    break
+            else:
+                errors_in_row = 0
+                rows[item.id] = {
+                    **row,
+                    "pred": parse_choice(reply.text, tuple(item.options)),
+                    "text": reply.text,
+                    "empty": reply.empty,
+                    "provider": reply.provider,
+                    "input_tokens": (row.get("input_tokens") or 0) + reply.input_tokens,
+                    "output_tokens": (row.get("output_tokens") or 0) + reply.output_tokens,
+                    "first_output_tokens": row.get("output_tokens") or 0,
+                    "cost_usd": (row.get("cost_usd") or 0.0) + reply.cost_usd,
+                    "retried": True,
+                }
+            asked += 1
+            if asked % _CHECKPOINT_EVERY == 0:
+                _write(out, benchmark, snapshot())
+    finally:
+        final = snapshot()
+        _write(out, benchmark, final)
+    return final

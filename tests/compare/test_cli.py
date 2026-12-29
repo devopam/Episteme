@@ -37,6 +37,7 @@ def _settings(**kw):
         compare_budget_usd=6.0,
         compare_max_tokens=64,
         compare_mcq_max_tokens=16,
+        compare_mcq_retry_max_tokens=48,
         compare_max_consecutive_errors=5,
         judge_max_tokens=100,
         judge_temperature=0.0,
@@ -322,3 +323,33 @@ def test_cli_error_stop_exits_4(env, monkeypatch):
     monkeypatch.setattr(cli, "load_items", lambda b, p, **kw: items)
     argv = ["mcq", "--contestant", "haiku-5.5", "--benchmark", "medqa", "--data", "d"]
     assert _run(argv + ["--root", str(root)])[0] == 4
+
+
+def test_cli_mcq_retry_uses_cut_and_retry_limits(env, monkeypatch):
+    root, _ = env
+    from episteme.train.mcq import MCQItem
+
+    items = [MCQItem("q1", "Q?", {"A": "x", "B": "y"}, "A")]
+    monkeypatch.setattr(cli, "load_items", lambda b, p, **kw: items)
+    out_dir = root / "haiku-5.5" / "mcq"
+    out_dir.mkdir(parents=True)
+    row = {
+        "id": "q1",
+        "pred": None,
+        "answer": "A",
+        "status": "ok",
+        "text": "long",
+        "output_tokens": 16,
+        "cost_usd": 0.001,
+    }
+    (out_dir / "medqa.json").write_text(
+        json.dumps({"contestant": "haiku-5.5", "model": "m/x", "rows": [row]})
+    )
+    fake = FakeClient()
+    monkeypatch.setattr(cli, "client_for", lambda c, s, ledger, session=None: fake)
+    argv = ["mcq-retry", "--contestant", "haiku-5.5", "--benchmark", "medqa"]
+    code, out, _ = _run(argv + ["--data", str(root / "d.jsonl"), "--root", str(root)])
+    assert code == 0
+    assert fake.max_tokens == [48]  # compare_mcq_retry_max_tokens; cut = compare_mcq_max_tokens
+    data = json.loads((out_dir / "medqa.json").read_text())
+    assert data["retried"] == 1 and "retried=1" in out

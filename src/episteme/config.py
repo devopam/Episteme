@@ -212,8 +212,11 @@ DEFAULT_COMPARE_BUDGET_USD = 6.0
 DEFAULT_COMPARE_MAX_TOKENS = 1024
 DEFAULT_COMPARE_REQUEST_TIMEOUT_S = 600
 # Completion tokens of one MCQ reply of the comparison (EPISTEME_COMPARE_MCQ_MAX_TOKENS): the
-# answer is one letter or word.
-DEFAULT_COMPARE_MCQ_MAX_TOKENS = 64
+# answer is one letter or word, but some models reason first (256 after the 2026-12-29 pilot).
+DEFAULT_COMPARE_MCQ_MAX_TOKENS = 256
+# Completion tokens of the one retry of an MCQ reply cut at the limit above with no answer
+# (EPISTEME_COMPARE_MCQ_RETRY_MAX_TOKENS).
+DEFAULT_COMPARE_MCQ_RETRY_MAX_TOKENS = 1024
 # Error rows in a row after which a comparison run stops with ``stopped: "errors"``
 # (EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS).
 DEFAULT_COMPARE_MAX_CONSECUTIVE_ERRORS = 5
@@ -940,6 +943,7 @@ class Settings:
     compare_max_tokens: int = DEFAULT_COMPARE_MAX_TOKENS
     compare_request_timeout_s: int = DEFAULT_COMPARE_REQUEST_TIMEOUT_S
     compare_mcq_max_tokens: int = DEFAULT_COMPARE_MCQ_MAX_TOKENS
+    compare_mcq_retry_max_tokens: int = DEFAULT_COMPARE_MCQ_RETRY_MAX_TOKENS
     compare_max_consecutive_errors: int = DEFAULT_COMPARE_MAX_CONSECUTIVE_ERRORS
     # SFT teacher and tool harness (spec sections 9.3 and 10). The API key is a secret:
     # it stays out of repr and logs.
@@ -1339,6 +1343,9 @@ def get_settings() -> Settings:
         ),
         compare_mcq_max_tokens=_get_positive_int_or_default(
             "EPISTEME_COMPARE_MCQ_MAX_TOKENS", DEFAULT_COMPARE_MCQ_MAX_TOKENS
+        ),
+        compare_mcq_retry_max_tokens=_get_positive_int_or_default(
+            "EPISTEME_COMPARE_MCQ_RETRY_MAX_TOKENS", DEFAULT_COMPARE_MCQ_RETRY_MAX_TOKENS
         ),
         compare_max_consecutive_errors=_get_positive_int_or_default(
             "EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS", DEFAULT_COMPARE_MAX_CONSECUTIVE_ERRORS

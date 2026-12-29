@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from episteme.compare.client import BudgetStop, Contestant, Reply
-from episteme.compare.mcq import parse_choice, reparse_mcq, run_mcq_letter
+from episteme.compare.mcq import parse_choice, reparse_mcq, retry_cut_mcq, run_mcq_letter
 from episteme.train.mcq import PUBMEDQA_OPTIONS, MCQItem, format_prompt
 
 LETTERS = ("A", "B", "C", "D")
@@ -218,3 +218,117 @@ def test_run_mcq_letter_stops_at_once_on_auth_error(tmp_path):
     out = run_mcq_letter("medqa", _items(), c, tmp_path, max_tokens=8)
     assert c.calls == ["q0", "q1"]
     assert out["stopped"] == "auth" and out["rows"][1]["status"] == "error"
+
+
+class CutClient:
+    """Replies by item id; each reply is (text, output_tokens) or an exception."""
+
+    contestant = Contestant("fake", "m/x", "api", None, 0.1, 0.2)
+
+    def __init__(self, replies):
+        self.replies = replies
+        self.calls = []
+        self.max_tokens = []
+
+    def chat(self, messages, *, max_tokens, item_id):
+        self.calls.append(item_id)
+        self.max_tokens.append(max_tokens)
+        r = self.replies[item_id]
+        if isinstance(r, BaseException):
+            raise r
+        text, out_tokens = r
+        return Reply(
+            text=text,
+            input_tokens=5,
+            output_tokens=out_tokens,
+            cost_usd=0.01,
+            provider="p",
+            empty=not text,
+        )
+
+
+def _cut_file(tmp_path):
+    """q0 answered; q1 cut at the limit with no answer; q2 short with no answer; q3 cut."""
+    items = _items()
+    first = CutClient(
+        {
+            "q0": ("A", 1),
+            "q1": ("Step 1: the long", 256),
+            "q2": ("I cannot say", 4),
+            "q3": ("Thinking about it", 256),
+        }
+    )
+    run_mcq_letter("medqa", items, first, tmp_path, max_tokens=256)
+    return items
+
+
+def test_run_mcq_letter_summary_counts_retried(tmp_path):
+    out = run_mcq_letter("medqa", _items(("A",)), FakeClient({"q0": "A"}), tmp_path, max_tokens=8)
+    assert out["retried"] == 0
+
+
+def test_retry_cut_mcq_asks_only_cut_rows_with_no_answer(tmp_path):
+    items = _cut_file(tmp_path)
+    c = CutClient(
+        {"q1": ("Step 1: the long reasoning. Answer: B", 400), "q3": ("Still going", 1024)}
+    )
+    out = retry_cut_mcq("medqa", items, c, tmp_path, cut_tokens=256, max_tokens=1024)
+    assert c.calls == ["q1", "q3"] and c.max_tokens == [1024, 1024]
+    rows = {r["id"]: r for r in out["rows"]}
+    assert rows["q1"]["pred"] == "B" and rows["q1"]["retried"] is True
+    assert rows["q1"]["text"].endswith("Answer: B") and rows["q1"]["output_tokens"] == 656
+    assert rows["q1"]["first_output_tokens"] == 256 and rows["q1"]["input_tokens"] == 10
+    assert rows["q1"]["cost_usd"] == pytest.approx(0.02)  # first call + retry
+    assert rows["q3"]["pred"] is None and rows["q3"]["retried"] is True
+    assert "retried" not in rows["q2"] and rows["q2"]["text"] == "I cannot say"
+    assert rows["q0"]["pred"] == "A" and "retried" not in rows["q0"]
+    assert out["retried"] == 2 and out["correct"] == 2 and out["no_answer"] == 2
+    assert out["n"] == 4 and out["stopped"] is None
+    on_disk = json.loads((tmp_path / "medqa.json").read_text(encoding="utf-8"))
+    assert on_disk["retried"] == 2
+    again = CutClient({})
+    retry_cut_mcq("medqa", items, again, tmp_path, cut_tokens=256, max_tokens=1024)
+    assert again.calls == []  # a retried row is not asked a third time
+
+
+def test_retry_cut_mcq_error_keeps_the_first_row(tmp_path):
+    items = _cut_file(tmp_path)
+    c = CutClient({"q1": RuntimeError("boom"), "q3": ("Answer: C", 3)})
+    out = retry_cut_mcq("medqa", items, c, tmp_path, cut_tokens=256, max_tokens=1024)
+    rows = {r["id"]: r for r in out["rows"]}
+    assert rows["q1"]["text"] == "Step 1: the long" and "retried" not in rows["q1"]
+    assert rows["q1"]["status"] == "ok" and rows["q3"]["pred"] == "C"
+    assert out["retry_errors"] == 1 and out["retried"] == 1
+    c2 = CutClient({"q1": ("B", 1)})
+    retry_cut_mcq("medqa", items, c2, tmp_path, cut_tokens=256, max_tokens=1024)
+    assert c2.calls == ["q1"]
+
+
+def test_retry_cut_mcq_budget_and_error_stops(tmp_path):
+    items = _cut_file(tmp_path)
+    c = CutClient({"q1": BudgetStop("cap"), "q3": ("C", 1)})
+    out = retry_cut_mcq("medqa", items, c, tmp_path, cut_tokens=256, max_tokens=1024)
+    assert c.calls == ["q1"] and out["stopped"] == "budget"
+    c2 = CutClient({"q1": RuntimeError("x"), "q3": RuntimeError("y")})
+    out2 = retry_cut_mcq(
+        "medqa", items, c2, tmp_path, cut_tokens=256, max_tokens=1024, max_consecutive_errors=2
+    )
+    assert out2["stopped"] == "errors"
+
+
+def test_retry_cut_mcq_refuses_other_contestant_file(tmp_path):
+    items = _cut_file(tmp_path)
+    other = CutClient({})
+    other.contestant = Contestant("other", "m/y", "api", None, 0.1, 0.2)
+    with pytest.raises(ValueError, match="belongs to contestant"):
+        retry_cut_mcq("medqa", items, other, tmp_path, cut_tokens=256, max_tokens=1024)
+
+
+def test_retry_cut_mcq_keeps_the_stop_of_the_mcq_run(tmp_path):
+    items = _items()
+    first = CutClient({"q0": ("Thinking", 256), "q1": BudgetStop("cap")})
+    run_mcq_letter("medqa", items, first, tmp_path, max_tokens=256)
+    out = retry_cut_mcq(
+        "medqa", items, CutClient({"q0": ("A", 2)}), tmp_path, cut_tokens=256, max_tokens=1024
+    )
+    assert out["stopped"] == "budget" and out["retried"] == 1 and out["correct"] == 1

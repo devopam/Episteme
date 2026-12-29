@@ -151,8 +151,11 @@ def _verify_section(root: Path, names: list[str], set_entries: list[dict] | None
 
 def _mcq_section(root: Path, names: list[str], logprob_dir: Path | None) -> list[str]:
     show_lp = logprob_dir is not None
-    head = "| Contestant | Benchmark | Letter-method accuracy % | No answer | Errors | n |"
-    sep = "|---|---|---|---|---|---|"
+    head = (
+        "| Contestant | Benchmark | Letter-method accuracy % | No answer | Errors | n |"
+        " Retried (cut at the token limit) |"
+    )
+    sep = "|---|---|---|---|---|---|---|"
     if show_lp:
         head += " Log-prob accuracy % (round 3, separate method) |"
         sep += "---|"
@@ -169,6 +172,7 @@ def _mcq_section(root: Path, names: list[str], logprob_dir: Path | None) -> list
                 str(data["no_answer"]),
                 str(data.get("errors", 0)),
                 str(data["n"]),
+                str(data.get("retried", 0)),
             ]
             if show_lp:
                 lp = ""
