@@ -3588,11 +3588,15 @@ python -m episteme.compare mcq-retry --contestant haiku-5.5 --benchmark medqa --
 8. Run our model with lookups on a sample of the MCQ items (`mcq-lookups`, spec section 11). For each item the harness looks up facts in the database. The model then answers the letter with the findings. Run it after the `ours-r3` MCQ run of step 7. Do these steps:
    1. Start `llama-server` with the round 3 GGUF and the alias `qwen3-4b-r3` (section 5.23.1).
    2. Set `EPISTEME_HARNESS_MODEL=qwen3-4b-r3`. Set `EPISTEME_HARNESS_BASE_URL` too when the server is not at the default address. `mcq-lookups` exits 3 when the harness model or base URL differs from the `ours-r3` contestant.
-   3. Keep the database for this run only. Run nothing else on it.
-   4. Run one benchmark per command. Give `--cop-base 0` for MedMCQA. The sample (`EPISTEME_COMPARE_LOOKUP_SAMPLE` items, seed `EPISTEME_COMPARE_LOOKUP_SEED`) is drawn once into `ROOT/lookup-sample/<benchmark>.json`. A rerun uses the stored ids and refuses another size, seed or data file.
-   5. After an exit 4 (the run stopped on harness errors), find the cause and fix it. Then run the same command again. A rerun asks again the error rows and the ok rows whose `harness_status` is `error`. It keeps the other ok rows.
-   6. Ask again the rows cut at the token limit. The retry sends the stored prompt with the findings.
-   7. Write the report (step 10). It has the section "Lookups on MCQ (sample)": the paired accuracy of `ours-r3-lookups` and `ours-r3` on the same ids, the other contestants on these ids, and the harness status counts.
+   3. Keep `EPISTEME_HARNESS_DISABLE_THINKING=1` (the default), as in section 5.23.1.
+   4. Confirm that PostgreSQL is up. The disk E: must be on its UAS port. Run the check of section 2.2 on `episteme`: `select current_setting('server_version')` must give `19.x`.
+   5. Confirm that the reader keys are set: `EPISTEME_API_READER_PASSWORD`, `PGHOST`, `PGPORT` and `PGDATABASE`. Check the names only. Do not show the values.
+   6. Keep the database for this run only. Run nothing else on it.
+   7. Run one benchmark per command. Give `--cop-base 0` for MedMCQA. The sample (`EPISTEME_COMPARE_LOOKUP_SAMPLE` items, seed `EPISTEME_COMPARE_LOOKUP_SEED`) is drawn once into `ROOT/lookup-sample/<benchmark>.json`. A rerun uses the stored ids and refuses another size, seed or data file.
+   8. Read the output line. `tool_errors=X/Y` gives the tool calls with an error and all tool calls. `all_tool_calls_failed` gives the rows where every tool call failed. A tool error does not stop the harness: it becomes a gap of that call. A row where every tool call failed counts as a harness error.
+   9. After an exit 4 (the run stopped on harness errors), find the cause and fix it. Then run the same command again. A rerun asks again the error rows and the ok rows whose harness failed (`harness_status` `error`, or every tool call failed). It keeps the other ok rows.
+   10. Ask again the rows cut at the token limit. The retry sends the stored prompt with the findings.
+   11. Write the report (step 10). It has the section "Lookups on MCQ (sample)": the paired accuracy of `ours-r3-lookups` and `ours-r3` on the same ids, the accuracy over the rows where the harness answered, the other contestants on these ids, and the harness status and tool-error counts. For PubMedQA it also gives "Own article seen": the rows whose trace names the item PMID. Read the PubMedQA difference with these rows left out too.
 
 ```bash
 python -m episteme.compare mcq-lookups --benchmark medqa --data D:/episteme/eval/medqa_test.jsonl --root ROOT
