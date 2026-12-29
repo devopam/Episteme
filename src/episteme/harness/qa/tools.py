@@ -161,6 +161,11 @@ def compact(
     return keep([], out), (0, total)
 
 
+# The note of one result left out by ``QATools.exclude_pmids`` (no id: a trace that names
+# the PMID would count as "own article seen" in the comparison report).
+EXCLUDED_NOTE = "excluded: own article"
+
+
 def drop_note(kept: int, total: int) -> str:
     """The gap note of a result whose items were dropped to meet the size cap."""
     return f"capped: {kept} of {total} items shown (result size)"
@@ -190,7 +195,10 @@ def term_evidence_text(t: dict[str, Any]) -> str:
 
 class QATools:
     """The tools of one question run. ``question`` is the run's question: the passage
-    search re-ranks against it."""
+    search re-ranks against it. ``exclude_pmids`` (empty by default; set by the caller, as
+    ``question`` is) names PMIDs whose articles the article tools leave out: passage search
+    by the article ``pmid``, the literature tools by a ``pubmed`` row's PMID. Each result
+    left out adds the note ``excluded: own article``. An empty set changes nothing."""
 
     def __init__(
         self,
@@ -208,6 +216,7 @@ class QATools:
         self._settings = settings
         self._today = today
         self.question = question
+        self.exclude_pmids: frozenset[str] = frozenset()
 
     # -- argument checks -------------------------------------------------------------
     def _descriptors(self, descriptor_uis: list[str]) -> list[str]:
@@ -378,6 +387,14 @@ class QATools:
         claims = result.claims
         if any(n.startswith(NOT_RUN_PREFIXES) for n in notes):
             claims = ()  # never partial (question_mcp decision 2a)
+        if self.exclude_pmids:
+            kept = [
+                c
+                for c in claims
+                if not (c.provenance.source == "pubmed" and c.value in self.exclude_pmids)
+            ]
+            notes += [EXCLUDED_NOTE] * (len(claims) - len(kept))
+            claims = tuple(kept)
         items: list[dict[str, Any]] = []
         for c in claims:
             eid = c.provenance.record_key or c.value
@@ -503,7 +520,16 @@ class QATools:
                 "rerank_model": prov.get("rerank_model"),
                 "rerank_revision": prov.get("rerank_revision"),
             }
-            items = [self._store_article(a, common) for a in out.get("articles") or []]
+            articles = list(out.get("articles") or [])
+            if self.exclude_pmids:
+                kept = [
+                    a
+                    for a in articles
+                    if str(a.get("pmid") or "").strip() not in self.exclude_pmids
+                ]
+                notes += [EXCLUDED_NOTE] * (len(articles) - len(kept))
+                articles = kept
+            items = [self._store_article(a, common) for a in articles]
             status = out.get("status")
             if status == "searched" and len(items) < self._settings.qa_min_articles:
                 notes.append(self._few_results(uis))

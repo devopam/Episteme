@@ -815,3 +815,59 @@ def test_tools_from_threads_store_every_claim():
     assert len(set(outs.values())) == 8
     for name, eid in outs.items():
         assert store.get(eid).text == f"text of {name}"
+
+
+# -- own-article exclusion (compare mcq-lookups on PubMedQA) ------------------------------
+
+OTHER = {**ARTICLE, "article_id": "pubmed:22", "source": "pubmed", "pmid": 22, "pmcid": None}
+
+
+def test_search_passages_drops_an_excluded_pmid_and_keeps_the_others():
+    tools, store = _tools(service=FakeService(articles=[ARTICLE, OTHER]))
+    tools.exclude_pmids = frozenset({"11"})
+    tools.translate_question("q")
+    out = tools.search_passages(["D1"])
+    assert [i["id"] for i in out["items"]] == ["pubmed:22"]
+    assert store.get("pmcid:PMC1") is None and store.get("pmcid:PMC1#4") is None
+    assert out["notes"].count("excluded: own article") == 1
+    assert store.calls()[-1]["notes"].count("excluded: own article") == 1
+
+
+def test_search_passages_matches_an_int_pmid():
+    tools, _ = _tools(service=FakeService(articles=[ARTICLE, OTHER]))
+    tools.exclude_pmids = frozenset({"22"})
+    tools.translate_question("q")
+    assert [i["id"] for i in tools.search_passages(["D1"])["items"]] == ["pmcid:PMC1"]
+
+
+def test_literature_tools_drop_an_excluded_pmid_and_keep_the_others():
+    reader = FakeReader(
+        {
+            "search_terms": [article("pubmed:7"), article("pubmed:8"), article_note("terms used")],
+            "literature_by_mesh": [article("pubmed:7"), article("pubmed:9")],
+        }
+    )
+    tools, store = _resolved(reader)
+    tools.exclude_pmids = frozenset({"7"})
+    tools.translate_question("q")
+    out = tools.literature_by_terms(["D1"])
+    assert [i["id"] for i in out["items"]] == ["pmid:8"]
+    assert "excluded: own article" in out["notes"] and store.get("pmid:7") is None
+    out = tools.literature_by_substance(1)
+    assert [i["id"] for i in out["items"]] == ["pmid:9"]
+    assert out["notes"].count("excluded: own article") == 1
+
+
+def test_empty_exclusion_changes_nothing():
+    reader = FakeReader({"search_terms": [article("pubmed:7")]})
+
+    def outputs(set_it):
+        tools, store = _tools(reader=reader, service=FakeService(articles=[ARTICLE, OTHER]))
+        if set_it:
+            tools.exclude_pmids = frozenset()
+        tools.translate_question("q")
+        return tools.search_passages(["D1"]), tools.literature_by_terms(["D1"]), store.notes()
+
+    assert _tools()[0].exclude_pmids == frozenset()
+    assert outputs(True) == outputs(False)
+    assert not any("excluded" in str(o) for o in outputs(True))
