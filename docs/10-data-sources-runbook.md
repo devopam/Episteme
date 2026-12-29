@@ -122,7 +122,7 @@ Values are never shown in this document. Put them in `.env` (gitignored) or the 
 | `EPISTEME_HARNESS_MODEL`, `EPISTEME_QA_MAX_DESCRIPTORS`, `EPISTEME_QA_MIN_ARTICLES`, `EPISTEME_QA_TOOL_RESULT_CHARS`, `EPISTEME_QA_TOOL_TEXT_FLOOR_CHARS`, `EPISTEME_QA_MAX_REQUESTS`, `EPISTEME_QA_QUESTION_TIME_S`, `EPISTEME_QA_MAX_SUBQUESTIONS`, `EPISTEME_QA_MAX_HOPS`, `EPISTEME_QA_ANSWER_RETRIES`, `EPISTEME_QA_SUPPORT_MIN_OVERLAP`, `EPISTEME_QA_TRACE_DIR` | Optional tunables of the question-answering harness (section 5.23.2): model name (default `qwen3-4b`), descriptor cap, article minimum, tool result size, text floor of a capped result, request limit, wall clock, sub-question cap, hop cap, answer retries, support overlap and trace folder. |
 | `EPISTEME_QA_HMAC_KEY` | Secret key (at least 32 characters) of `python -m episteme.harness.qa ask` (section 5.23.5). No default: `ask` refuses without it. |
 | `EPISTEME_COMPARE_API_KEY` | Secret key of the OpenRouter account for `python -m episteme.compare` (section 5.23.7). No default; never shown. |
-| `EPISTEME_COMPARE_BUDGET_USD`, `EPISTEME_COMPARE_MAX_TOKENS`, `EPISTEME_COMPARE_MCQ_MAX_TOKENS`, `EPISTEME_COMPARE_REQUEST_TIMEOUT_S`, `EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS` | Optional tunables of the comparison: USD cap of the one ledger (default 6.0), `max_tokens` of one verify reply (default 1024), `max_tokens` of one MCQ reply (default 64), seconds per request (default 600), error rows in a row that stop a run (default 5). |
+| `EPISTEME_COMPARE_BUDGET_USD`, `EPISTEME_COMPARE_MAX_TOKENS`, `EPISTEME_COMPARE_MCQ_MAX_TOKENS`, `EPISTEME_COMPARE_MCQ_RETRY_MAX_TOKENS`, `EPISTEME_COMPARE_REQUEST_TIMEOUT_S`, `EPISTEME_COMPARE_MAX_CONSECUTIVE_ERRORS` | Optional tunables of the comparison: USD cap of the one ledger (default 6.0), `max_tokens` of one verify reply (default 1024), `max_tokens` of one MCQ reply (default 256), `max_tokens` of the one retry of an MCQ reply cut at that limit (default 1024), seconds per request (default 600), error rows in a row that stop a run (default 5). |
 | `COMPARE_BASE_URL` | Endpoint of the comparison API. Set in `scripts/data/_lib/sources.env` only (default `OpenRouter` API root), not in `.env`. |
 | `MCPG_ALTER_SYSTEM_ALLOWLIST` | Optional. Comma-separated settings the MCPg admin server may change (default: the section 2.4 settings plus `max_parallel_maintenance_workers`). `scripts/mcpg-episteme.sh` sets `MCPG_ALLOW_ALTER_SYSTEM` itself: on for `--admin`, off otherwise. |
 | `EPISTEME_DATA_ROOT` | Base of the three roots below (default `.`). |
@@ -3569,17 +3569,23 @@ python -m episteme.compare spent --root ROOT
 
 4. Report the full-run estimate to the owner. Wait for the owner's yes. Do not start a full paid run before.
 5. Run the full runs for the API contestants. Use the same commands without `--limit`. A rerun asks again only for missing and error rows. Add `--no-judge` to skip the judge; the rows of the judged kinds then stay `unjudged` and the next run judges them.
-6. Run the local contestants (`medgemma-2-e4b`, `qwen3.5-4b`, and the MCQ run of `ours-r3`) on the laptop. Run one at a time. Keep the database idle.
+6. Ask again the MCQ rows cut at the token limit. Some models reason before the letter. When the reply reaches `EPISTEME_COMPARE_MCQ_MAX_TOKENS` with no answer, `mcq-retry` asks that item once more with `EPISTEME_COMPARE_MCQ_RETRY_MAX_TOKENS`. Run it for every contestant and every benchmark, the local contestants too, after their MCQ run. The same rule holds for all. The report shows the number of these rows (column "Retried"). A failed retry keeps the first row. A rerun asks it again.
+
+```bash
+python -m episteme.compare mcq-retry --contestant haiku-5.5 --benchmark medqa --data D:/episteme/eval/medqa_test.jsonl --root ROOT
+```
+
+7. Run the local contestants (`medgemma-2-e4b`, `qwen3.5-4b`, and the MCQ run of `ours-r3`) on the laptop. Run one at a time. Keep the database idle.
    - Pin each local GGUF file: record its source repository, revision, file name and sha256 in the round notes. `ours-r3` uses the round 3 file of section 5.23.1 (check its sha256).
    - Check that llama.cpp `b12402` loads MedGemma 2 E4B. If it does not, pin a newer llama.cpp build, check its sha256, and record the build in the round notes.
    - Start `llama-server` with the GGUF of the contestant (section 5.23.1) before each run.
-7. Re-score our own verify run. This makes no model call.
+8. Re-score our own verify run. This makes no model call.
 
 ```bash
 python -m episteme.compare ours --results RESULTS_JSON_OF_THE_A40_RUN --set tests/reference/data/qa_verification_r2.json --root ROOT
 ```
 
-8. Write the report. `--logprob-dir` is optional: the folder with the round 3 log-probability files `qwen3-4b-r3-<benchmark>.json`. They appear as a separate column for `ours-r3`. The report lists the unclear rows (an id and an abstain phrase: contestant, id, stated ids, the first 120 characters of the text). Check these rows by hand. The report also names each run that stopped, with the reason.
+9. Write the report. `--logprob-dir` is optional: the folder with the round 3 log-probability files `qwen3-4b-r3-<benchmark>.json`. They appear as a separate column for `ours-r3`. The report lists the unclear rows (an id and an abstain phrase: contestant, id, stated ids, the first 120 characters of the text). Check these rows by hand. The report also names each run that stopped, with the reason.
 
 ```bash
 python -m episteme.compare report --root ROOT --set tests/reference/data/qa_verification_r2.json --logprob-dir DIR

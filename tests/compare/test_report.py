@@ -98,3 +98,13 @@ def test_report_shows_stopped_runs(tmp_path):
     assert "haiku-5.5 verify: stopped (budget)" in text
     assert "haiku-5.5 mcq medqa: stopped (errors)" in text
     assert "pubmedqa: stopped" not in text
+
+
+def test_report_mcq_table_shows_retried_rows(tmp_path):
+    d = tmp_path / "haiku-5.5" / "mcq"
+    d.mkdir(parents=True)
+    payload = {"accuracy_percent": 80.0, "no_answer": 2, "errors": 0, "n": 20, "retried": 7}
+    (d / "medqa.json").write_text(json.dumps(payload))
+    text = render_report(tmp_path, set_entries=SET)
+    assert "Retried (cut at the token limit)" in text
+    assert "| haiku-5.5 | medqa | 80.0 | 2 | 0 | 20 | 7 |" in text
