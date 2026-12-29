@@ -317,10 +317,11 @@ def _lookups_section(root: Path, names: list[str]) -> list[str]:
         "",
         "Harness answered: the paired rows with harness status `answered` or "
         "`no_supported_answer` where not every tool call failed. Own article seen (PubMedQA "
-        "only): the paired rows whose trace names the item id (a PMID) as a whole number. The "
-        "run leaves out the item's own article (it holds the answer), so this column is a "
-        "check and should be 0. The next column gives the difference with these rows left "
-        "out. Trace missing: rows with no trace file; they count as not seen.",
+        "only): the paired rows whose trace cites or names the item id (a PMID) as a whole "
+        "number. The trace keeps no list of the articles read, so a read that is not cited "
+        "is not counted. The run leaves out the item's own article (it holds the answer), "
+        "so this column is a check and should be 0. The next column gives the difference "
+        "with these rows left out. Trace missing: rows with no trace file; they count as not seen.",
         "",
         "Other contestants on the same sample ids (ok rows among them):",
         "",
