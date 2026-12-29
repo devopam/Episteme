@@ -8,7 +8,7 @@ Compare the **accuracy** of our target model (`episteme-qwen3-4b-r3` Q4_K_M with
 
 Owner decisions (2026-12-29):
 
-- The other models answer from their own knowledge only. They get no tools and no database.
+- The other models answer from their own knowledge only (`ours-r3` too in its no-tools run, section 12). They get no tools and no database.
 - MCQ: every model, ours too, is scored by the same method: the model writes the answer letter.
 - API calls go through OpenRouter. The budget is USD 6, judge calls included. Estimate first.
 
@@ -16,7 +16,7 @@ Owner decisions (2026-12-29):
 
 | Contestant | Where it runs | Verify set | MCQ |
 |---|---|---|---|
-| `episteme-qwen3-4b-r3` Q4_K_M + lookups (ours) | Existing A40 traces (verify); laptop llama.cpp (MCQ) | Re-score the A40 run 1 traces (2026-12-28) with the scorer of section 4. No new run. | New run, letter method |
+| `episteme-qwen3-4b-r3` Q4_K_M + lookups (ours) | Existing A40 traces (verify); laptop llama.cpp (MCQ) | Re-score the A40 run 1 traces (2026-12-28) with the scorer of section 4. No new run. These rows are `ours-r3-lookups` (section 12). A new no-tools verify run of `ours-r3` is added (section 12). | New run, letter method |
 | Claude Haiku 5.5 | OpenRouter | New run, no tools | New run |
 | DeepSeek V4.1 Flash | OpenRouter | New run, no tools | New run |
 | Qwen3.7-Flash | OpenRouter | New run, no tools | New run |
@@ -45,7 +45,7 @@ The harness scores (`element_ok`, `no_answer_ok`) need an evidence store and too
 
 - Id families (all expected ids of the verify set): `HP:`, `MONDO:`, `GO:` (7 digits; `_` or a space also accepted after the prefix), `R-HSA-<digits>`, MeSH `D<6 to 9 digits>`. Matching ignores case.
 - The abstain phrases are a fixed list (`ABSTAIN_PHRASES` in `compare/score.py`). An answer with both an abstain phrase and an id is labelled "unclear" and counted as wrong; the report lists these rows for a check by hand.
-- For our model: the text is the final answer (statements, background and gaps). A `no_supported_answer` result with no id counts as an abstain. The `model_only` and `no_answer_model` labels reuse the judge verdicts of the A40 run (`model_only_ok`, `no_answer_ok`). No new judge call for ours.
+- For our model: the text is the final answer (statements, background and gaps). A `no_supported_answer` result with no id counts as an abstain. The `model_only` and `no_answer_model` labels reuse the judge verdicts of the A40 run (`model_only_ok`, `no_answer_ok`). No new judge call for the re-scored A40 rows (`ours-r3-lookups`). The no-tools verify run of `ours-r3` (section 12) calls the judge like the other contestants.
 - Headline measures per contestant: correct count, wrong-or-invented count, abstain count and unclear count, by kind.
 
 ## 5. MCQ by the letter method
@@ -100,3 +100,20 @@ In section 5, our model answers the MCQ sets as a plain chat model, with no look
   - the counts of harness statuses.
 - **Run.** On the laptop, one benchmark per command, with the database used only by this run. No API cost. The `ours-r3` MCQ run without lookups (section 5) runs first. About 20 hours for 300 items.
 - **Out of scope.** Lookups for the other contestants. A fixed decision rule: the owner reads the section and decides.
+
+## 12. Like for like: our model against base Qwen3-4B (owner 2026-12-29)
+
+Our model is base `Qwen/Qwen3-4B` (revision `1cfa9a72`) with round 1 continued pretraining and round 3 fine-tuning. The owner's main claim is a 1:1 test: the same base model, the same quantization, the same items and the same method, with our training and the lookups as the only difference. Qwen3.5-4B is a newer base model; a test against it is a separate claim (our trained model against a newer untrained model) and stays in the contemporary comparison.
+
+- **Contestant `qwen3-4b-base`.** Laptop llama.cpp, the GGUF pinned in round 1: `Qwen/Qwen3-4B-GGUF@bc640142`, `Qwen3-4B-Q4_K_M.gguf`, sha256 `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`. Server alias `qwen3-4b`. Settings as `ours-r3`: same server flags, `chat_template_kwargs.enable_thinking` false, temperature 0.
+- **Runs.** For `qwen3-4b-base`: the verify set with no tools (section 3), and the three MCQ sets by the letter method (section 5), with the retry rule of runbook step 6. No lookups for the base model.
+- **Two tests (owner 2026-12-29).**
+  - **Test 1: base Qwen3-4B against our model without lookups** (`qwen3-4b-base` against `ours-r3`). It measures our training alone. Verify set: both with no tools (section 3); `ours-r3` gets its own no-tools verify run on the laptop. MCQ: paired on all ids of each set.
+  - **Test 2: base Qwen3-4B against our model with lookups** (`qwen3-4b-base` against `ours-r3-lookups`). It measures our training and the lookups together. Verify set: the re-scored A40 traces (section 2) against the base row. MCQ: paired on the sample ids of section 11.
+- **Names.** `ours-r3` is our model with no lookups, everywhere; `ours-r3-lookups` is our model with lookups, everywhere. The `ours` command (re-score of the A40 traces) writes `ROOT/ours-r3-lookups/verify`.
+- **Report.** A first section "Like for like: our model against base Qwen3-4B", with Test 1 then Test 2:
+  - Verify rows with the same columns as the verify table.
+  - MCQ paired rows per benchmark: n paired, unpaired, the two accuracies, the difference, and the counts of answers changed wrong to right and right to wrong. Only ok rows count; an id with no ok row on one side is left out of both and counted as unpaired. A row with no answer counts as wrong.
+  - The section shows only what is present: a missing run leaves its rows out.
+- The other tables move under a heading "Contemporary models". The verify table includes `ours-r3-lookups` (a whole set); the MCQ table leaves it out (a sample). Order: `ours-r3`, `ours-r3-lookups`, `qwen3-4b-base`, then the others.
+- **Run order.** On the laptop, after the lookup sample of section 11 and before MedGemma 2 E4B and Qwen3.5-4B.

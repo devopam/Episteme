@@ -176,6 +176,7 @@ def test_load_contestants_reads_packaged_file():
         "qwen3.7-flash",
         "medgemma-2-e4b",
         "qwen3.5-4b",
+        "qwen3-4b-base",
     }
     assert cs["haiku-5.5"].endpoint == "api"
     assert cs["ours-r3"].base_url == "http://127.0.0.1:8080/v1"

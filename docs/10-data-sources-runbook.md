@@ -3581,7 +3581,9 @@ python -m episteme.compare spent --root ROOT
 python -m episteme.compare mcq-retry --contestant haiku-5.5 --benchmark medqa --data D:/episteme/eval/medqa_test.jsonl --root ROOT
 ```
 
-7. Run the local contestants (`medgemma-2-e4b`, `qwen3.5-4b`, and the MCQ run of `ours-r3`) on the laptop. Run one at a time. Keep the database idle.
+7. Run the local contestants (`qwen3-4b-base`, `medgemma-2-e4b`, `qwen3.5-4b`, and the verify and MCQ runs of `ours-r3`) on the laptop. Run one at a time. Keep the database idle. The order is: `ours-r3` (verify and MCQ, no tools), then step 8 (the lookup sample), then `qwen3-4b-base`, then `medgemma-2-e4b` and `qwen3.5-4b`.
+   - `qwen3-4b-base` is base Qwen3-4B, the 1:1 contestant of spec section 12 (our model is this base with our training). Pin its GGUF: `Qwen/Qwen3-4B-GGUF@bc640142`, file `Qwen3-4B-Q4_K_M.gguf`, sha256 `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`. Start `llama-server` with the same flags as for `ours-r3` and the alias `qwen3-4b`. Run `verify` and `mcq` for the three benchmarks with `--contestant qwen3-4b-base`. Use the retry rule of step 6. Run no lookups for this contestant.
+   - Run `verify --contestant ours-r3` once (no tools). It writes `ROOT/ours-r3/verify`. The re-scored A40 traces (step 9) are our model with lookups; they go to `ROOT/ours-r3-lookups/verify`.
    - Pin each local GGUF file: record its source repository, revision, file name and sha256 in the round notes. `ours-r3` uses the round 3 file of section 5.23.1 (check its sha256).
    - Check that llama.cpp `b12402` loads MedGemma 2 E4B. If it does not, pin a newer llama.cpp build, check its sha256, and record the build in the round notes.
    - Start `llama-server` with the GGUF of the contestant (section 5.23.1) before each run.
@@ -3607,13 +3609,13 @@ python -m episteme.compare mcq-retry --contestant ours-r3-lookups --benchmark me
 
    Run `mcq-retry` for each benchmark (give `--cop-base 0` for MedMCQA).
 
-9. Re-score our own verify run. This makes no model call.
+9. Re-score our own verify run with lookups (the A40 traces). This makes no model call. It writes `ROOT/ours-r3-lookups/verify/results.json`.
 
 ```bash
 python -m episteme.compare ours --results RESULTS_JSON_OF_THE_A40_RUN --set tests/reference/data/qa_verification_r2.json --root ROOT
 ```
 
-10. Write the report. `--logprob-dir` is optional: the folder with the round 3 log-probability files `qwen3-4b-r3-<benchmark>.json`. They appear as a separate column for `ours-r3`. The report lists the unclear rows (an id and an abstain phrase: contestant, id, stated ids, the first 120 characters of the text). Check these rows by hand. The report also names each run that stopped, with the reason.
+10. Write the report. `--logprob-dir` is optional: the folder with the round 3 log-probability files `qwen3-4b-r3-<benchmark>.json`. They appear as a separate column for `ours-r3`. The report lists the unclear rows (an id and an abstain phrase: contestant, id, stated ids, the first 120 characters of the text). Check these rows by hand. The report also names each run that stopped, with the reason. The first section, "Like for like: our model against base Qwen3-4B", holds two tests. Test 1 compares `qwen3-4b-base` with `ours-r3` (no lookups): the verify rows and the MCQ rows paired on all ids. Test 2 compares `qwen3-4b-base` with `ours-r3-lookups`: the verify rows and the MCQ rows paired on the lookup sample ids. Each paired table ends with the exact two-sided McNemar p. A part with no result file is left out. The other tables are under "Contemporary models"; the verify table lists `ours-r3-lookups` too.
 
 ```bash
 python -m episteme.compare report --root ROOT --set tests/reference/data/qa_verification_r2.json --logprob-dir DIR
@@ -3691,3 +3693,4 @@ Upstream cadence per source is in `docs/12-source-inventory.md`. Suggested rhyth
 | v19 | 2026-12-28 | Section 5.23.1: laptop server command for the round 3 SFT GGUF (`-np 1 -fa on --cache-ram 0`); section 5.23.4 round 3 steps 5 and 6: results and the laptop run without resume |
 | v20 | 2026-12-29 | Section 5.23.7: comparison with contemporary models (`python -m episteme.compare`: `models`, `verify`, `mcq`, `mcq-reparse`, `ours`, `report`, `spent`; owner steps, pilot on the three MCQ files, budget, local runs outside the ledger, exit 4 on repeated or auth errors, pinned local GGUF files, unclear rows); section 1.2 keys `EPISTEME_COMPARE_*` and `COMPARE_BASE_URL` |
 | v21 | 2026-12-29 | Section 5.23.7 step 8: `mcq-lookups` (our model with lookups on a stored MCQ sample), its retry and report section; section 1.2 keys `EPISTEME_COMPARE_LOOKUP_SAMPLE` and `EPISTEME_COMPARE_LOOKUP_SEED` |
+| v22 | 2026-12-29 | Section 5.23.7 steps 7, 9 and 10: contestant `qwen3-4b-base` (GGUF pin, alias `qwen3-4b`), the verify run of `ours-r3` with no tools, `ours` writes `ROOT/ours-r3-lookups/verify`, report section "Like for like" with two tests and the McNemar p |
