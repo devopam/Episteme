@@ -156,7 +156,7 @@ def test_report_lookups_section_pairs_the_same_ids(tmp_path):
     text = render_report(tmp_path, set_entries=SET)
     assert "## Lookups on MCQ (sample)" in text
     # n paired 4 (q1-q4); lookups right 2 of 4 = 50.0; plain right 2 of 4 = 50.0 (q1, q3); +0.0
-    assert "| medqa | 4 | 1 | 50.0 | 50.0 | +0.0 | 1 | 1 |" in text
+    assert "| medqa | 4 | 1 | 1 | 50.0 | 50.0 | +0.0 | 1 | 1 |" in text
     assert "unpaired" in text.lower()
 
 
@@ -176,3 +176,12 @@ def test_report_lookups_section_counts_harness_status(tmp_path):
 def test_report_without_lookups_folder_has_no_lookups_section(tmp_path):
     _mcq(tmp_path, "ours-r3", "medqa", [_m("q1", "A")])
     assert "Lookups on MCQ" not in render_report(tmp_path, set_entries=SET)
+
+
+def test_report_headline_mcq_table_leaves_out_the_lookup_contestant(tmp_path):
+    _lookups_fixture(tmp_path)
+    text = render_report(tmp_path, set_entries=SET)
+    head, _, rest = text.partition("## Lookups on MCQ (sample)")
+    assert "| ours-r3-lookups |" not in head
+    assert "| ours-r3 | medqa |" in head
+    assert "Not yet ok" in rest

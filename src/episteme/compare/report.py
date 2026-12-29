@@ -207,9 +207,10 @@ def _lookups_section(root: Path, names: list[str]) -> list[str]:
     if not (root / LOOKUPS / "mcq").exists():
         return []
     paired = [
-        "| Benchmark | n paired | Unpaired | Accuracy % with lookups | Accuracy % `ours-r3` "
+        "| Benchmark | n paired | Unpaired | Not yet ok | Accuracy % with lookups "
+        "| Accuracy % `ours-r3` "
         "| Difference (points) | Wrong to right | Right to wrong |",
-        "|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     others = ["| Contestant | Benchmark | n | Accuracy % |", "|---|---|---|---|"]
     statuses = ["| Benchmark | Harness status (rows) |", "|---|---|"]
@@ -222,6 +223,7 @@ def _lookups_section(root: Path, names: list[str]) -> list[str]:
         plain = _ok_rows(root, OURS, bench)
         both = sorted(i for i in ids if i in look and i in plain)
         unpaired = len([i for i in ids if i in look and i not in plain])
+        not_ok = len([i for i in ids if i not in look])
         n = len(both)
         with_lookups = sum(_right(look[i]) for i in both)
         without = sum(_right(plain[i]) for i in both)
@@ -229,7 +231,8 @@ def _lookups_section(root: Path, names: list[str]) -> list[str]:
         r2w = sum(_right(plain[i]) and not _right(look[i]) for i in both)
         diff = f"{(100.0 * (with_lookups - without) / n):+.1f}" if n else "-"
         paired.append(
-            f"| {bench} | {n} | {unpaired} | {_pct(with_lookups, n)} | {_pct(without, n)} "
+            f"| {bench} | {n} | {unpaired} | {not_ok} | {_pct(with_lookups, n)} "
+            f"| {_pct(without, n)} "
             f"| {diff} | {w2r} | {r2w} |"
         )
         for name in names:
@@ -286,9 +289,12 @@ def render_report(
         names.remove(OURS)
         names.insert(0, OURS)
     lines = ["# Comparison with contemporary models", ""]
-    lines += _verify_section(root, names, set_entries)
-    lines += _unclear_section(root, names)
-    lines += _mcq_section(root, names, logprob_dir)
+    # The headline tables are model-only and cover whole sets: the lookup contestant (a sample
+    # with lookups) has its own section and the stopped-runs list only.
+    headline = [n for n in names if n != LOOKUPS]
+    lines += _verify_section(root, headline, set_entries)
+    lines += _unclear_section(root, headline)
+    lines += _mcq_section(root, headline, logprob_dir)
     lines += _lookups_section(root, names)
     lines += _stopped_section(root, names)
     lines += ["## Notes", "", JUDGE_NOTE, ""]
